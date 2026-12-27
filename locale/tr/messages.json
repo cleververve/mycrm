@@ -197,6 +197,7 @@
  "in new records": "yeni kayıtlarda",
  "internal server error": "sunucu iç hatası",
  "invalid column: {e}": "geçersiz sütun: {e}",
+ "invalid after: {e}": "geçersiz after değeri: {e}",
  "invalid filter: {message}": "geçersiz filtre: {message}",
  "issue the invoice before recording its payment": "ödemesini kaydetmeden önce faturayı kesin",
  "issue the invoice first": "önce faturayı kesin",

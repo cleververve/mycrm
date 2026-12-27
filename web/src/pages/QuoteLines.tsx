@@ -1,15 +1,13 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useBlocker, useParams } from 'react-router-dom';
 
-import { api, ApiError, type ObjectDescribe, type PriceStep, type QuoteCalculation, type RecordData, type RuleMessage } from '../api';
-import { AttributeInput } from '../components/AttributeInput';
+import { api, ApiError, type BundleOffer, type ObjectDescribe, type QuoteCalculation, type RecordData, type RuleMessage } from '../api';
 import { BundleOptions } from '../components/BundleOptions';
 import { CutInput } from '../components/CutInput';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
+import { isCorrected, MarginCell, QuoteLineRow, type LineActions, type Sheet } from '../components/QuoteLineRow';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
-import { UsageTermsEditor } from '../components/Usage';
-import { attributeText, sameAttribute } from '../lib/attributes';
 import { formatDate, describeFor } from '../lib/fields';
 import { t } from '../lib/i18n';
 import {
@@ -33,10 +31,9 @@ import {
   QUOTE_LINE_OBJECT,
   QUOTE_OBJECT,
   adoptComponents,
+  amount,
   askedLine,
   calculatedLines,
-  correction,
-  describeChange,
   draftError,
   entryFilter,
   groupKeyOf,
@@ -53,13 +50,12 @@ import {
   ruleLines,
   seenLines,
   derivedHint,
-  surprising,
   termName,
   unlistedParts,
-  withoutBadTerm, withoutLine,
-  type DiscountKind,
+  withKept,
+  withoutBadTerm,
+  withoutLine,
   type LineDraft,
-  type TermKind,
 } from '../lib/quoteLines';
 import { isUncertain } from '../lib/uncertain';
 
@@ -175,10 +171,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const canEdit = open && describe.permissions.edit;
   const canAdd = open && describe.permissions.create;
   const canRemove = open && describe.permissions.delete;
-  const fields = useMemo(() => describeFor(describe, 'edit').fields, [describe]);
-  const writable = (name: string, line: LineDraft) => (line.id === null ? canAdd : canEdit) && fields.some((f) => f.name === name && !f.read_only);
-  const readable = (name: string) => fields.some((f) => f.name === name);
-  const settable = (name: string) => fields.some((f) => f.name === name && !f.read_only);
+  /** Поля строки, открытые роли, и можно ли их менять. */
+  const fields = useMemo(() => new Map(describeFor(describe, 'edit').fields.map((f) => [f.name, !f.read_only])), [describe]);
+  const readable = (name: string) => fields.has(name);
+  const settable = (name: string) => fields.get(name) === true;
   const rights = { place: canAdd && settable('parent_line_id') && settable('bundle_component_id'), quantity: settable('component_quantity') };
 
   const canGroup = open && canEdit && settable('quote_group_id');
@@ -189,11 +185,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const groupCutFields = (group: GroupDraft) =>
     new Set((groupDescribe?.fields ?? []).filter((f) => open && (group.id === null || groupRights?.edit === true) && !f.read_only).map((f) => f.name));
 
+  /** Строки, какими их загрузили. */
+  const originals = useMemo(() => new Map(loaded.drafts.map((line) => [line.key, line])), [loaded.drafts]);
+  const datedGroups = useMemo(() => new Set(groups.filter((g) => g.start !== '').map((g) => g.key)), [groups]);
   /** Даты строке даёт её группа. */
-  const isDated = (draft: LineDraft) => !draft.amendment && draft.groupKey !== null && Boolean(groups.find((g) => g.key === draft.groupKey)?.start);
+  const isDated = (draft: LineDraft) => !draft.amendment && draft.groupKey !== null && datedGroups.has(draft.groupKey);
   /** Запрос с этими строками: остальное — как на экране. */
   const requestFor = (lines: LineDraft[]) =>
-    linesRequest(lines.map((l) => (isDated(l) ? withoutBadTerm(l, loaded.drafts.find((old) => old.key === l.key)) : l)), loaded.drafts, reprice, {
+    linesRequest(lines.map((l) => (isDated(l) ? withoutBadTerm(l, originals.get(l.key)) : l)), loaded.drafts, reprice, {
       quote: cutChanges(cut, loaded.cut),
       groups: groups.filter((g) => isGroupEdited(g, loaded.groups)).map((g) => ({ key: g.key, id: g.id, values: groupChanges(g, loaded.groups.find((l) => l.key === g.key)) })),
       removedGroups: loaded.groups.filter((l) => !groups.some((g) => g.key === l.key)).map((l) => l.key),
@@ -205,7 +204,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     .filter((group) => isGroupEdited(group, loaded.groups))
     .map((group) => ({ key: group.key, message: groupError(group) })).find((g) => g.message !== null);
   const wrong = drafts
-    .filter((draft) => isEdited(draft, loaded.drafts))
+    .filter((draft) => isEdited(draft, originals.get(draft.key)))
     .map((draft) => ({ key: draft.key, message: draftError(draft, readable('start_date'), readable('component_quantity'), isDated(draft)) })).find((d) => d.message !== null);
   // Негодную строку не посылаем: сервер отказал бы всей квоте словами базы.
   const requestText = wrong || wrongGroup || wrongCut !== null ? 'null' : JSON.stringify(request);
@@ -214,9 +213,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const due = settled === requestText ? settled : 'null';
 
   /** Что на экране к приходу ответа: пока он шёл, могли править дальше. */
-  const latest = useRef({ drafts, requestText, rights, requestFor });
+  const latest = useRef({ drafts, requestText, rights, requestFor, answer: loaded.answer });
   useEffect(() => {
-    latest.current = { drafts, requestText, rights, requestFor };
+    latest.current = { drafts, requestText, rights, requestFor, answer };
   });
   const nextKey = () => {
     created.current += 1;
@@ -229,9 +228,11 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     const { body, keys, groupKeys } = JSON.parse(due) as NonNullable<typeof request>;
     const controller = new AbortController();
     api.calculateQuote(id, { ...body, preview: true }, controller.signal).then(
-      (answer) => {
+      (fresh) => {
         if (controller.signal.aborted) return;
         const now = latest.current;
+        // Сам ответ — всегда новый: по нему повторяют сорвавшийся запрос названий.
+        const answer = { ...withKept(now.answer, fresh) };
         const adopted = adoptComponents(now.drafts, answer, keys, now.rights, nextKey);
         if (!adopted) {
           setPreview({ request: due, answer, keys, groupKeys, error: null, shown: { answer, keys, groupKeys } });
@@ -301,19 +302,33 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   /** Посчитанные группы по ключам экрана. */
   const calculatedGroups = new Map((answer.groups ?? []).map((group) => [groupKeyIn(group.id), group]));
 
-  const change = (key: string, patch: Partial<LineDraft>) => {
+  const change = useCallback((key: string, patch: Partial<LineDraft>) => {
     setStatus('');
     setDrafts((list) => list.map((line) => (line.key === key ? { ...line, ...patch } : line)));
-  };
-  const remove = (key: string) => {
+  }, []);
+  const remove = useCallback((key: string) => {
     setStatus('');
+    const { drafts } = latest.current;
     const next = withoutLine(drafts, key);
     const at = drafts.findIndex((line) => line.key === key);
     // У обязательного компонента своей кнопки нет.
     const buttons = [...next.slice(at), ...next.slice(0, at).reverse()].map((line) => `remove-${line.key}`);
     nextFocus.current = buttons.find((button) => document.getElementById(button) !== null) ?? 'add-line';
     setDrafts((list) => withoutLine(list, key));
-  };
+  }, []);
+  const actions = useMemo<LineActions>(() => {
+    const toggled = (key: string) => (now: string | null) => (now === key ? null : key);
+    return {
+      change,
+      remove,
+      regroup: (key, groupKey) => {
+        setStatus('');
+        setDrafts((list) => inTreeOrder(list.map((line) => (line.key === key ? { ...line, groupKey } : line))));
+      },
+      configure: (key) => setConfigured(toggled(key)),
+      explain: (key) => setExplained(toggled(key)),
+    };
+  }, [change, remove]);
   const add = (entryId: string, name: string) => {
     if (entryId === '' || saving) return;
     setStatus('');
@@ -490,33 +505,45 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const showDiscount = readable('discount_percent') || readable('discount_amount');
   const columns = 4 + Number(showStart) + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price')) + Number(showMargin);
 
-  /** Закрытой роли маржи в ответе нет вовсе: это не «себестоимость неизвестна». */
-  const marginCell = (record: RecordData | null | undefined, className = 'number') => (
-    <td className={className}>
-      {record?.margin == null ? record?.margin === null && <span className="hint">{t('Cost unknown')}</span> : money(record.margin)}
-      {record?.margin_percent != null && <div className="hint">{`${Number(record.margin_percent)}%`}</div>}
-    </td>
+  const sheet = useMemo<Sheet>(
+    () => ({
+      open, saving, canAdd, canEdit, canRemove, canGroup, fields, groups, showStart, showTerm, showDiscount, showMargin, columns, currency,
+      effectiveDate: quote.effective_date,
+    }),
+    [open, saving, canAdd, canEdit, canRemove, canGroup, fields, groups, showStart, showTerm, showDiscount, showMargin, columns, currency, quote.effective_date],
   );
+  const price = (value: unknown) => amount(value, currency);
+
+  const messagesOf = useMemo(() => {
+    const found = new Map<string | null, RuleMessage[]>();
+    for (const message of rules?.messages ?? []) found.set(message.line_id, [...(found.get(message.line_id) ?? []), message]);
+    return found;
+  }, [rules]);
+  const messagesFor = (line: string | null) => {
+    const messages = messagesOf.get(line);
+    return messages && <RuleMessages messages={messages} busy={saving || stale} onAdd={fulfil} />;
+  };
+  const withdrawn = useMemo(() => new Set(answer.withdrawn), [answer.withdrawn]);
 
   /** Строка правила, которой в базе ещё нет: править её можно после сохранения. */
   const comingRow = (line: RecordData) => (
-    <tr key={line.id} className={stale ? 'stale' : undefined}>
+    <tr key={line.id}>
       <td style={line.parent_line_id == null ? undefined : { paddingInlineStart: 28 }}>
         {(line.parent_line_id != null && offered.get(String(line.product_id))) || (entryNames.get(String(line.pricebook_entry_id)) ?? '…')}
         {rules?.added[line.id] !== undefined && <div className="hint">{t('Added by the rule “{name}” when you save', { name: String(rules.added[line.id]) })}</div>}
         {line.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
         {line.configuration_error != null && <div className="warning">{String(line.configuration_error)}</div>}
         {line.price_error != null && <div className="warning">{String(line.price_error)}</div>}
-        <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />
+        {messagesFor(line.id)}
       </td>
       <td>{String(Number(line.quantity))}</td>
       {showStart && <td>{formatDate(line.start_date)}</td>}
       {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? t('until {date}', { date: formatDate(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}</td>}
-      {readable('list_price') && <td className="number">{money(line.list_price)}{derivedHint(line) !== '' && <div className="hint">{derivedHint(line)}</div>}</td>}
+      {readable('list_price') && <td className="number">{price(line.list_price)}{derivedHint(line, currency) !== '' && <div className="hint">{derivedHint(line, currency)}</div>}</td>}
       {showDiscount && <td />}
-      {readable('unit_price') && <td className="number">{money(line.unit_price)}</td>}
-      <td className="number">{money(line.total_price)}</td>
-      {showMargin && marginCell(line)}
+      {readable('unit_price') && <td className="number">{price(line.unit_price)}</td>}
+      <td className="number">{price(line.total_price)}</td>
+      {showMargin && <MarginCell record={line} currency={currency} />}
       <td />
     </tr>
   );
@@ -525,17 +552,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const cutTroubles = String(answer.quote?.discount_error ?? '').split('\n').filter(Boolean);
 
   /** Сколько дала скидка: «−100.00». */
-  const given = (record: RecordData | null | undefined) => (Number(record?.discount_given ?? 0) > 0 ? `−${money(record?.discount_given)}` : '');
+  const given = (record: RecordData | null | undefined) => (Number(record?.discount_given ?? 0) > 0 ? `−${price(record?.discount_given)}` : '');
 
   /** Строки по группам: сначала те, что вне групп. */
-  const sections = [null, ...groups].map((group) => ({
-    group,
-    lines: drafts.filter((draft) => (group === null ? !groups.some((g) => g.key === draft.groupKey) : draft.groupKey === group.key)),
-    coming: (coming.get(null) ?? []).filter((line) => {
-      const key = groupKeyIn(line.quote_group_id);
-      return group === null ? !groups.some((g) => g.key === key) : key === group.key;
-    }),
-  }));
+  const sections = [null, ...groups].map((group) => ({ group, lines: [] as LineDraft[], coming: [] as RecordData[] }));
+  const sectionOf = new Map(sections.map((section) => [section.group?.key ?? null, section]));
+  const placeIn = (key: string | null) => sectionOf.get(key) ?? sections[0]!;
+  for (const draft of drafts) placeIn(draft.groupKey).lines.push(draft);
+  for (const line of coming.get(null) ?? []) placeIn(groupKeyIn(line.quote_group_id)).coming.push(line);
 
   const groupRow = (group: GroupDraft, lines: LineDraft[]) => {
     const shown = calculatedGroups.get(group.key);
@@ -559,7 +583,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     // Удаляется вместе со строками: на них нужно своё право.
     const removable = open && (group.id === null || groupRights?.delete === true) && (canRemove || lines.every((line) => line.id === null));
     return (
-      <tr className={stale ? 'line-group stale' : 'line-group'}>
+      <tr className="line-group">
         <th colSpan={columns - 2 - Number(showMargin)} scope="rowgroup">
           <div className="group-fields">
             <input
@@ -592,7 +616,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
             </button>
           )}
         </th>
-        <td className="number total">{shown?.total === undefined ? '' : money(shown.total ?? 0)}</td>
+        <td className="number total">{shown?.total === undefined ? '' : price(shown.total ?? 0)}</td>
         {showMargin && <td />}
         <td className="row-actions">
           {removable && (
@@ -604,6 +628,76 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       </tr>
     );
   };
+
+  const lineRow = (draft: LineDraft) => {
+    const line = calculated.get(draft.key);
+    const parent = draft.parentKey === null ? undefined : byKey.get(draft.parentKey);
+    const component = parent && offerOf(parent.key)?.components.find((c) => c.id === draft.componentId);
+    const offer = open ? offerOf(draft.key) : undefined;
+    let level = 0;
+    for (let up = parent; up; up = up.parentKey === null ? undefined : byKey.get(up.parentKey)) level += 1;
+    return (
+      <QuoteLineRow
+        draft={draft}
+        line={line}
+        old={before.get(draft.key)}
+        steps={line && answer.pricing[line.id]}
+        attributes={line && (answer.classes?.[`${String(line.product_id)}:${String(line.bundle_component_id)}`] ?? answer.classes?.[String(line.product_id)])}
+        hidden={line && rules?.hidden[line.id]}
+        choices={line && rules?.choices[line.id]}
+        usage={line && answer.usage?.[line.id]}
+        error={errorKey === draft.key ? error : null}
+        corrected={!stale && isCorrected(draft, line)}
+        removed={!stale && dirty && line === undefined}
+        withdrawn={line !== undefined && withdrawn.has(line.id)}
+        addedBy={line && rules?.added[line.id]}
+        unlisted={line && unlisted.get(line.id)}
+        level={level}
+        bundle={parent && calculated.get(parent.key)}
+        required={component?.is_required === true && component.product_id !== null}
+        countEditable={component?.is_quantity_editable === true}
+        dated={isDated(draft)}
+        configurable={offer !== undefined}
+        configured={configured === draft.key}
+        explained={explained === draft.key}
+        messages={line && messagesFor(line.id)}
+        options={configured === draft.key && offer && bundleOptions(draft, offer, line)}
+        sheet={sheet}
+        actions={actions}
+      />
+    );
+  };
+
+  const bundleOptions = (draft: LineDraft, offer: BundleOffer, line: RecordData | undefined) => (
+    <BundleOptions
+      id={`configure-${draft.key}`}
+      name={draft.entryName}
+      offer={offer}
+      bundle={line}
+      currency={currency}
+      parts={partsOf.get(draft.key) ?? []}
+      canAdd={rights.place && !saving}
+      canRemove={canRemove && !saving}
+      canEdit={canEdit && !saving}
+      canCancel={canEdit && rights.quantity && !saving}
+      onAdd={(chosen, product, entry, instead) => {
+        setStatus('');
+        const bought = partsOf.get(draft.key)?.find((p) => p.amendment && p.componentId === chosen.id && p.productId === product.id);
+        const added = newComponent(nextKey(), draft.key, chosen, product, entry, rights);
+        setDrafts((list) => {
+          const rest = drop(list, instead);
+          if (!bought) return inTreeOrder([...rest, added]);
+          const before = originals.get(bought.key)?.componentQuantity ?? '1';
+          return rest.map((l) => (l.key === bought.key ? { ...l, componentQuantity: Number(before) === 0 ? added.componentQuantity : before } : l));
+        });
+      }}
+      onRemove={(parts) => {
+        setStatus('');
+        setDrafts((list) => drop(list, parts));
+      }}
+      onEntry={(part, entry) => change(part.key, { entryId: entry.id })}
+    />
+  );
 
   return (
     <div className="page quote-lines">
@@ -658,10 +752,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           (accepted ? t('This quote is accepted: its lines cannot change. Make a new quote instead.') : '')}
       </p>
 
-      <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === null)} busy={saving || stale} onAdd={fulfil} />
+      {messagesFor(null)}
 
       <section className="card">
-        <table className="plain">
+        <table className={stale ? 'plain stale' : 'plain'}>
           <thead>
             <tr>
               <th>{t('Product')}</th>
@@ -691,344 +785,19 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                     <th colSpan={columns} scope="rowgroup">{t('Not in a group')}</th>
                   </tr>
                 )}
-                {lines.map((draft) => {
-              const line = calculated.get(draft.key);
-              const old = before.get(draft.key);
-              const steps: PriceStep[] | undefined = line && answer.pricing[line.id];
-              const changedPrice = old !== undefined && line !== undefined && old.list_price !== line.list_price;
-              const invalid = errorKey === draft.key;
-              const own = `${String(line?.product_id)}:${String(line?.bundle_component_id)}`;
-              const attributes = ((line && (answer.classes?.[own] ?? answer.classes?.[String(line.product_id)])) ?? []).filter(
-                (a) => !(line && rules?.hidden[line.id]?.includes(a.code)),
-              );
-              const choices = (line && rules?.choices[line.id]) ?? {};
-              const removed = !stale && dirty && line === undefined;
-              const parent = draft.parentKey === null ? undefined : byKey.get(draft.parentKey);
-              const bundle = parent && calculated.get(parent.key);
-              const component = parent && offerOf(parent.key)?.components.find((c) => c.id === draft.componentId);
-              // Даты компонента той же модели продажи — от бандла, строки периода — от него самого.
-              const follows = isDated(draft) || (parent !== undefined && (line === undefined || line.selling_model === bundle?.selling_model));
-              const offer = offerOf(draft.key);
-              let level = 0;
-              for (let up = parent; up; up = up.parentKey === null ? undefined : byKey.get(up.parentKey)) level += 1;
-              const indent = level > 0 ? { paddingInlineStart: 8 + level * 20 } : undefined;
-              const required = component?.is_required === true && component.product_id !== null;
-              const saved = (line?.attributes ?? {}) as Record<string, unknown>;
-              const errorId = `error-${draft.key}`;
-              const day = (name: 'start' | 'end', field: string, label: string) => (
-                <input
-                  type="date"
-                  aria-label={`${label}, ${draft.entryName}`}
-                  aria-invalid={invalid && error instanceof ApiError && error.field === field}
-                  aria-describedby={invalid ? errorId : undefined}
-                  disabled={!writable(field, draft) || saving}
-                  value={draft[name]}
-                  onChange={(e) => change(draft.key, { [name]: e.target.value })}
-                />
-              );
-              const input = (name: 'quantity' | 'term' | 'componentQuantity', label: string, field: string = name) => (
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  aria-label={`${label}, ${draft.entryName}`}
-                  aria-invalid={invalid && error instanceof ApiError && error.field === field}
-                  aria-describedby={invalid ? errorId : undefined}
-                  disabled={!writable(field, draft) || saving}
-                  value={draft[name]}
-                  onChange={(e) => change(draft.key, { [name]: e.target.value })}
-                />
-              );
-              return (
-                <Fragment key={draft.key}>
-                  <tr className={stale ? 'stale' : undefined}>
-                    <td style={indent}>
-                      {draft.entryName}
-                      {line?.is_included === true && <div className="hint">{t('Included in the bundle price')}</div>}
-                      {offer && open && (
-                        <div>
-                          <button type="button" className="link" aria-expanded={configured === draft.key} aria-label={t('Configure {name}', { name: draft.entryName })}
-                            onClick={() => setConfigured(configured === draft.key ? null : draft.key)}
-                          >
-                            {t('Configure')}
-                          </button>
-                        </div>
-                      )}
-                      {line && unlisted.has(line.id) && (
-                        <div className="hint">{t('Comes with {count} more, shown after saving', { count: Number(unlisted.get(line.id)) })}</div>
-                      )}
-                      {line?.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
-                      {line?.price_error != null && <div className="warning">{String(line.price_error)}</div>}
-                      {line && rules?.added[line.id] !== undefined && <div className="hint">{t('Added by the rule “{name}”', { name: String(rules.added[line.id]) })}</div>}
-                      {removed && (
-                        <div className="warning">{draft.id === null ? t('A rule removes this line') : t('No longer in the quote: removed by a rule or by another user')}</div>
-                      )}
-                      {line && <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />}
-                      {parent === undefined && groups.length > 0 && canGroup && (
-                        <div>
-                          <select
-                            aria-label={t('Group, {name}', { name: draft.entryName })}
-                            disabled={saving || (draft.id === null ? !canAdd : !canEdit)}
-                            value={draft.groupKey ?? ''}
-                            onChange={(e) => {
-                              setStatus('');
-                              const groupKey = e.target.value || null;
-                              setDrafts((list) => inTreeOrder(list.map((l) => (l.key === draft.key ? { ...l, groupKey } : l))));
-                            }}
-                          >
-                            <option value="">{t('Not in a group')}</option>
-                            {groups.map((g) => (
-                              <option key={g.key} value={g.key}>
-                                {g.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-                      {describeChange(line) !== '' && <div className="hint">{describeChange(line)}</div>}
-                      {line && answer.withdrawn.includes(line.id) && <div className="hint">{t('No longer sold at this price')}</div>}
-                      {invalid && (
-                        <div className="field-error" id={errorId} role="alert">
-                          {error?.message}
-                        </div>
-                      )}
-                    </td>
-                    <td>
-                      {parent === undefined ? (
-                        <>
-                          {input('quantity', t('Quantity'))}
-                          {!stale && correction(draft.quantity, line?.quantity) && <div className="hint">{t('will be {value}', { value: correction(draft.quantity, line?.quantity) })}</div>}
-                        </>
-                      ) : (
-                        <>
-                          {/* Отказаться можно и от купленного компонента с твёрдым количеством. */}
-                          {draft.amendment || component?.is_quantity_editable === true
-                            ? input('componentQuantity', t('Quantity'), 'component_quantity')
-                            : (draft.componentQuantity || line?.component_quantity) != null && String(Number(draft.componentQuantity || line?.component_quantity))}
-                          {!stale && correction(draft.componentQuantity, line?.component_quantity) && (
-                            <div className="hint">{t('will be {value}', { value: correction(draft.componentQuantity, line?.component_quantity) })}</div>
-                          )}
-                          <div className="hint">
-                            {line?.quantity_rule === 'Per order' ? t('per order') : line && `× ${String(Number(bundle?.quantity ?? 0))} = ${String(Number(line.quantity))}`}
-                          </div>
-                        </>
-                      )}
-                    </td>
-                    {showStart && <td>{line && line.selling_model !== 'One-time' && (follows ? formatDate(line.start_date) : (
-                      <>
-                        {day('start', 'start_date', t('First day'))}
-                        {draft.start === '' && !line.subscription_id && typeof quote.effective_date === 'string' && <div className="hint">{t('from {date}', { date: formatDate(quote.effective_date) })}</div>}
-                      </>
-                    ))}</td>}
-                    {showTerm && (
-                      <td className="nowrap">
-                        {line?.selling_model === 'Term' && draft.amendment && t('until {date}', { date: formatDate(line.end_date) })}
-                        {line?.selling_model === 'Term' && !draft.amendment && follows &&
-                          (line.end_date ? t('until {date}', { date: formatDate(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}
-                        {line?.selling_model === 'Term' && !draft.amendment && !follows && (
-                          <span className="with-unit">
-                            {draft.termKind === 'end' ? day('end', 'end_date', t('Last day')) : input('term', t('Periods'))}
-                            {readable('term') && readable('end_date') && showStart ? (
-                              <select
-                                aria-label={t('Term type, {name}', { name: draft.entryName })}
-                                disabled={!writable('term', draft) || !writable('end_date', draft) || saving}
-                                value={draft.termKind}
-                                onChange={(e) => change(draft.key, { termKind: e.target.value as TermKind })}
-                              >
-                                <option value="periods">× {termName(line.billing_period)}</option>
-                                <option value="end">{t('last day')}</option>
-                              </select>
-                            ) : (
-                              draft.termKind === 'periods' && <span className="hint">× {termName(line.billing_period)}</span>
-                            )}
-                          </span>
-                        )}
-                      </td>
-                    )}
-                    {readable('list_price') && (
-                      <td className="number">
-                        {money(line?.list_price)}
-                        {derivedHint(line) !== '' && <div className="hint">{derivedHint(line)}</div>}
-                        {changedPrice && <div className="hint">{t('was {value}', { value: money(old.list_price) })}</div>}
-                      </td>
-                    )}
-                    {showDiscount && (
-                      <td>
-                        {/* Включённому в цену бандла скидывать не с чего. */}
-                        {line?.is_included !== true && <span className="with-unit">
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            aria-label={t('Discount, {name}', { name: draft.entryName })}
-                            aria-describedby={invalid ? errorId : undefined}
-                            disabled={!writable(`discount_${draft.discountKind}`, draft) || saving}
-                            value={draft.discount}
-                            onChange={(e) => change(draft.key, { discount: e.target.value })}
-                          />
-                          <select
-                            aria-label={t('Discount type, {name}', { name: draft.entryName })}
-                            disabled={!writable('discount_percent', draft) || !writable('discount_amount', draft) || saving}
-                            value={draft.discountKind}
-                            onChange={(e) => change(draft.key, { discountKind: e.target.value as DiscountKind })}
-                          >
-                            <option value="percent">%</option>
-                            <option value="amount">{t('per unit')}</option>
-                          </select>
-                        </span>}
-                      </td>
-                    )}
-                    {readable('unit_price') && (
-                      <td className="number">
-                        {steps && steps.length > 1 ? (
-                          <button
-                            type="button"
-                            className="link"
-                            aria-expanded={explained === draft.key}
-                            aria-label={t('{price}, how it was calculated', { price: money(line?.unit_price) })}
-                            onClick={() => setExplained(explained === draft.key ? null : draft.key)}
-                          >
-                            {money(line?.unit_price)}
-                          </button>
-                        ) : (
-                          money(line?.unit_price)
-                        )}
-                        {/* Правило цены меняет и строки, которых не правили. */}
-                        {old && line && old.unit_price !== line.unit_price && <div className="hint">{t('was {value}', { value: money(old.unit_price) })}</div>}
-                      </td>
-                    )}
-                    <td className="number">
-                      {money(line?.total_price)}
-                      {surprising(line) && <div className="hint">{t('The new price applies to every unit')}</div>}
-                    </td>
-                    {showMargin && marginCell(line)}
-                    <td className="row-actions">
-                      {(canRemove || draft.id === null) && !required && !(parent && draft.amendment) && (
-                        <button type="button" id={`remove-${draft.key}`} disabled={saving} aria-label={t('Remove {name}', { name: draft.entryName })} onClick={() => remove(draft.key)}>
-                          ×
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                  {configured === draft.key && offer && open && (
-                    <tr className="line-attributes">
-                      <td colSpan={columns} style={indent}>
-                        <BundleOptions
-                          id={`configure-${draft.key}`}
-                          name={draft.entryName}
-                          offer={offer}
-                          bundle={line}
-                          parts={partsOf.get(draft.key) ?? []}
-                          canAdd={rights.place && !saving}
-                          canRemove={canRemove && !saving}
-                          canEdit={canEdit && !saving}
-                          canCancel={canEdit && rights.quantity && !saving}
-                          onAdd={(chosen, product, entry, instead) => {
-                            setStatus('');
-                            const bought = partsOf.get(draft.key)?.find((p) => p.amendment && p.componentId === chosen.id && p.productId === product.id);
-                            const added = newComponent(nextKey(), draft.key, chosen, product, entry, rights);
-                            setDrafts((list) => {
-                              const rest = drop(list, instead);
-                              if (!bought) return inTreeOrder([...rest, added]);
-                              const before = loaded.drafts.find((l) => l.key === bought.key)?.componentQuantity ?? '1';
-                              return rest.map((l) => (l.key === bought.key ? { ...l, componentQuantity: Number(before) === 0 ? added.componentQuantity : before } : l));
-                            });
-                          }}
-                          onRemove={(parts) => {
-                            setStatus('');
-                            setDrafts((list) => drop(list, parts));
-                          }}
-                          onEntry={(part, entry) => change(part.key, { entryId: entry.id })}
-                        />
-                      </td>
-                    </tr>
-                  )}
-                  {attributes.length > 0 && (
-                    <tr className="line-attributes">
-                      <td colSpan={columns} style={indent}>
-                        <div className="attributes">
-                          {attributes.map((a) => {
-                            // Чего пользователь не касался, показано как посчитал сервер: умолчания новой строки.
-                            const value = attributeText(draft.attributes[a.code] ?? saved[a.code]);
-                            const wrongValue = invalid && error instanceof ApiError && error.field === `attr.${a.code}`;
-                            return (
-                              <div key={a.code} className="field">
-                                <label htmlFor={`${draft.key}-${a.code}`}>
-                                  {a.label}
-                                  {a.required && <span className="required"> *</span>}
-                                </label>
-                                <AttributeInput
-                                  id={`${draft.key}-${a.code}`}
-                                  label={`${a.label}, ${draft.entryName}`}
-                                  type={a.type}
-                                  values={choices[a.code] ?? a.values}
-                                  valueLabels={a.value_labels}
-                                  value={value}
-                                  disabled={a.read_only || !writable('attributes', draft) || saving}
-                                  invalid={wrongValue}
-                                  describedBy={wrongValue ? errorId : line?.configuration_error ? `missing-${draft.key}` : undefined}
-                                  onChange={(next) => change(draft.key, { attributes: { ...draft.attributes, [a.code]: next } })}
-                                />
-                                {/* Своё значение ставит правило. */}
-                                {!stale && line && !sameAttribute(draft.attributes[a.code] ?? saved[a.code], saved[a.code]) && (
-                                  <div className="hint">{t('will be {value}', { value: a.value_labels?.[attributeText(saved[a.code])] ?? (attributeText(saved[a.code]) || t('empty')) })}</div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                        {line?.configuration_error != null && (
-                          <div className="warning" id={`missing-${draft.key}`}>
-                            {String(line.configuration_error)}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  )}
-                  {line && answer.usage?.[line.id] && (
-                    <tr className="line-attributes">
-                      <td colSpan={columns} style={indent}>
-                        <UsageTermsEditor
-                          id={draft.key}
-                          name={draft.entryName}
-                          usage={answer.usage[line.id]!}
-                          model={line.selling_model}
-                          draft={draft.usage}
-                          saved={line}
-                          shown={readable}
-                          disabled={(field) => !writable(field, draft) || saving}
-                          invalid={invalid && error instanceof ApiError ? (error.field ?? null) : null}
-                          describedBy={errorId}
-                          onChange={(usage) => change(draft.key, { usage })}
-                        />
-                      </td>
-                    </tr>
-                  )}
-                  {explained === draft.key && steps && (
-                    <tr className="explanation">
-                      <td colSpan={columns}>
-                        {steps[0]?.procedure && <div className="hint">{t('By the price procedure “{name}”', { name: steps[0].procedure })}</div>}
-                        <ol>
-                          {steps.map((step, index) => (
-                            <li key={index}>
-                              {step.label}: {step.before !== null && `${money(step.before)} → `}
-                              {money(step.after)}
-                              {step.base != null && ` ${t('({percent}% of {base})', { percent: String(step.percent), base: money(step.base) })}`}
-                            </li>
-                          ))}
-                        </ol>
-                      </td>
-                    </tr>
-                  )}
-                  {(coming.get(draft.key) ?? []).map(comingRow)}
-                </Fragment>
-              );
-                })}
+                {lines.map((draft) => (
+                  <Fragment key={draft.key}>
+                    {lineRow(draft)}
+                    {coming.get(draft.key)?.map(comingRow)}
+                  </Fragment>
+                ))}
                 {comingHere.map(comingRow)}
               </Fragment>
             ))}
           </tbody>
           <tfoot>
             {quoteDescribe.fields.some((f) => f.name === 'discount_percent') && drafts.length + groups.length > 0 && (
-              <tr className={stale ? 'stale' : undefined}>
+              <tr>
                 <th colSpan={columns - 2 - Number(showMargin)}>
                   <div className="quote-cut">
                     <CutInput title={t('Quote discount')} label={t('Quote discount')} cut={cut} fields={cutFields} disabled={saving} onChange={(next) => { setStatus(''); setCut(next); }} />
@@ -1044,10 +813,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                 <td />
               </tr>
             )}
-            <tr className={stale ? 'stale' : undefined}>
+            <tr>
               <th colSpan={columns - 2 - Number(showMargin)}>{t('Total')}</th>
               <td className="number total">{answer.quote?.total === undefined ? '' : money(answer.quote.total ?? 0, currency)}</td>
-              {showMargin && marginCell(answer.quote, 'number total')}
+              {showMargin && <MarginCell record={answer.quote} currency={currency} className="number total" />}
               <td />
             </tr>
           </tfoot>

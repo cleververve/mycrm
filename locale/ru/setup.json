@@ -407,6 +407,7 @@
  "This quote is no longer a draft: its lines and prices are frozen.": "КП уже не черновик: его строки и цены изменить нельзя.",
  "The quote breaks a configuration rule: open the lines to see which.": "КП нарушает правило конфигурации: откройте строки и посмотрите, какое.",
  "This quote needs approval: submit it before you send it.": "КП требует согласования: отправьте его на согласование, прежде чем отправлять клиенту.",
+ "This quote has expired. Before you accept it, check its prices and set a later Valid Until date, or make a new quote.": "Срок этого КП истёк. Прежде чем принять его, проверьте цены и поставьте более позднюю дату в поле «Действительно до» либо создайте новое КП.",
  "The total is not the one you asked for: open the lines and change the discount.": "Итог не совпадает с заданным: откройте строки и измените скидку.",
  "A sent quote cannot return to draft: make a copy instead.": "Отправленное КП нельзя вернуть в черновики: сделайте копию.",
  "Some lines are not complete: open the lines and fill in what is marked.": "Некоторые строки заполнены не полностью: откройте строки и заполните отмеченное.",

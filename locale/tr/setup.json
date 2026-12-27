@@ -407,6 +407,7 @@
  "This quote is no longer a draft: its lines and prices are frozen.": "Bu teklif artık taslak değil: kalemleri ve fiyatları donduruldu.",
  "The quote breaks a configuration rule: open the lines to see which.": "Teklif bir yapılandırma kuralını ihlal ediyor: hangisi olduğunu görmek için kalemleri açın.",
  "This quote needs approval: submit it before you send it.": "Bu teklif onay gerektiriyor: göndermeden önce onaya sunun.",
+ "This quote has expired. Before you accept it, check its prices and set a later Valid Until date, or make a new quote.": "Bu teklifin süresi doldu. Kabul etmeden önce fiyatlarını kontrol edip “Son Geçerlilik Tarihi” alanına daha ileri bir tarih girin veya yeni bir teklif oluşturun.",
  "The total is not the one you asked for: open the lines and change the discount.": "Toplam, istediğiniz tutar değil: kalemleri açıp indirimi değiştirin.",
  "A sent quote cannot return to draft: make a copy instead.": "Gönderilmiş teklif taslağa dönemez: bunun yerine bir kopya oluşturun.",
  "Some lines are not complete: open the lines and fill in what is marked.": "Bazı kalemler eksik: kalemleri açıp işaretlenen yerleri doldurun.",

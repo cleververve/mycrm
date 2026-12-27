@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { api, type RecordData } from '../api';
 import { useAsync } from '../hooks';
 import { INVOICE_LINE_OBJECT, isDraft } from '../lib/invoices';
-import { money } from '../lib/quoteLines';
+import { amount } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
@@ -104,8 +104,8 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
                 <td>{formatDate(line.period_start)}</td>
                 <td>{formatDate(line.period_end)}</td>
                 <td className="number">{line.quantity != null && Number(line.quantity)}</td>
-                <td className="number">{line.unit_price != null && money(line.unit_price)}</td>
-                <td className="number">{line.amount != null && money(line.amount)}</td>
+                <td className="number">{line.unit_price != null && amount(line.unit_price, invoice.currency)}</td>
+                <td className="number">{line.amount != null && amount(line.amount, invoice.currency)}</td>
                 {mine && (
                   <td>
                     {line.is_generated === false && describe.permissions.delete && (

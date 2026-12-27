@@ -273,11 +273,11 @@ impl<'a> Source<'a> {
         self.sort_expression(path, direction)
     }
 
-    /// Выражение сортировки по уже подключённому полю.
-    fn sort_expression(&self, path: &str, direction: &str) -> Result<String, ApiError> {
+    /// Колонка, по которой сортирует уже подключённое поле, и её тип.
+    fn sort_column(&self, path: &str) -> Result<(String, &str), ApiError> {
         // Ссылка, подключённая в доверенном разборе, сама может быть скрыта.
         let target = self.related.iter().position(|r| r.link == path).filter(|_| self.column(path).is_some());
-        let (column, field_type) = match target {
+        Ok(match target {
             Some(index) => (format!("r{index}.name"), "text"),
             None => {
                 let (column, field) = self.column(path).ok_or_else(|| {
@@ -285,7 +285,12 @@ impl<'a> Source<'a> {
                 })?;
                 (column, field.field_type.as_str())
             }
-        };
+        })
+    }
+
+    /// Выражение сортировки по уже подключённому полю.
+    fn sort_expression(&self, path: &str, direction: &str) -> Result<String, ApiError> {
+        let (column, field_type) = self.sort_column(path)?;
         // Текст сортируется без учёта регистра, как бы ни была настроена база.
         Ok(match field_type {
             "text" | "textarea" | "picklist" | "autonumber" => {
@@ -297,6 +302,36 @@ impl<'a> Source<'a> {
             _ if column == "t.\"id\"" => format!("{column} {direction}"),
             _ => format!("{column} {direction} NULLS LAST"),
         })
+    }
+
+    /// Значение, по которому запись стоит в порядке `sort` (подключённом [`Self::order_by`]), — текстом: он без потерь приводится обратно.
+    pub fn sort_key(&self, sort: &str) -> Result<String, ApiError> {
+        Ok(format!("({})::text", self.sort_column(sort.trim_start_matches('-'))?.0))
+    }
+
+    /// Условие «дальше в порядке `sort`, чем запись с этим ключом и Id» — номера параметров; без ключа — он у неё пустой. Порядок —
+    /// как у [`Self::sort_expression`] с добором по Id: пустые последние и по возрастанию, и по убыванию.
+    pub fn after(&self, sort: &str, key: Option<usize>, id: usize) -> Result<String, ApiError> {
+        let (column, field_type) = self.sort_column(sort.trim_start_matches('-'))?;
+        let Some(key) = key else { return Ok(format!("({column} IS NULL AND t.id > ${id})")) };
+        let further = if sort.starts_with('-') { "<" } else { ">" };
+        let sql_type = match field_type {
+            "integer" | "decimal" => "numeric",
+            "date" => "date",
+            "datetime" => "timestamptz",
+            "checkbox" => "boolean",
+            "multipicklist" => "text[]",
+            "attributes" => "jsonb",
+            _ => "text",
+        };
+        let key = format!("${key}::text::{sql_type}");
+        // Сравнение пары читается с индекса порядка по названию (0096), поэтому одинаковые отсеяны отдельно.
+        let beyond = match field_type {
+            "text" | "textarea" | "picklist" | "autonumber" => format!("(lower({column}), {column}) {further}= (lower({key}), {key})"),
+            _ => format!("{column} {further}= {key}"),
+        };
+        let beyond = format!("{beyond} AND ({column} <> {key} OR t.id > ${id})");
+        Ok(if column == "t.\"name\"" { format!("({beyond})") } else { format!("({column} IS NULL OR {beyond})") })
     }
 
     /// JSON с полями `paths`, уже подключёнными: `{"account_id.industry": …}`.

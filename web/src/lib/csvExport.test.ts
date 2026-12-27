@@ -97,4 +97,44 @@ describe('exportList', () => {
       ['/api/records/account', '500', 'v1'],
     ]);
   });
+
+  /** Сервер с этими страницами: `ids` — записи, `next` — место следующей, `total` — сколько отобрано. */
+  const serve = (pages: { ids: string[]; next: string | null; total?: number }[]) => {
+    const asked: Record<string, string>[] = [];
+    vi.stubGlobal('fetch', async (path: string) => {
+      asked.push(Object.fromEntries(new URL(path, 'http://crm.test').searchParams));
+      const { ids, ...page } = pages[asked.length - 1]!;
+      return new Response(JSON.stringify({ ...page, records: ids.map((id) => ({ id, name: id })) }), { status: 200 });
+    });
+    return asked;
+  };
+  const many = (from: number, count = 500) => Array.from({ length: count }, (_, i) => `r${from + i}`);
+
+  it('counts the records once and goes on from the last one', async () => {
+    const asked = serve([{ ids: many(0), next: 'A', total: 1200 }, { ids: ['r7', ...many(500, 499)], next: 'B' }, { ids: many(999, 200), next: null }]);
+    const progress: number[][] = [];
+    const result = await exportList('account', { sort: '-name' }, [field('name', 'text')], (...seen) => progress.push(seen));
+    expect(asked).toEqual([
+      { limit: '500', offset: '0', sort: '-name', after: '' },
+      { limit: '500', sort: '-name', after: 'A', total: 'false' },
+      { limit: '500', sort: '-name', after: 'B', total: 'false' },
+    ]);
+    // Запись, которую по ходу дела передвинули вперёд, в файле одна.
+    expect(result.csv.match(/^r7,/gm)).toHaveLength(1);
+    expect(progress).toEqual([[500, 1200], [999, 1200], [1199, 1200]]);
+    // Одну успели удалить: файл полон, и говорить, что в него вошло не всё, нельзя.
+    expect([result.total, result.exported]).toEqual([1199, 1199]);
+  });
+
+  it('goes on by the number of records where the server cannot name the place', async () => {
+    const asked = serve([{ ids: many(0), next: 'A', total: 1000 }, { ids: many(500), next: null }, { ids: [], next: null }]);
+    expect((await exportList('account', {}, [field('name', 'text')], () => {})).exported).toBe(1000);
+    expect(asked[2]).toEqual({ limit: '500', offset: '1000', after: '', total: 'false' });
+  });
+
+  it('stops at the limit and tells how many there are', async () => {
+    const asked = serve(Array.from({ length: 101 }, (_, i) => ({ ids: many(i * 500), next: 'A', ...(i === 0 && { total: 60_000 }) })));
+    const result = await exportList('account', {}, [field('name', 'text')], () => {});
+    expect([asked.length, result.total, result.exported]).toEqual([100, 60_000, 50_000]);
+  });
 });

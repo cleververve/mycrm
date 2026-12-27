@@ -71,16 +71,24 @@ export async function exportList(
   onProgress: (done: number, total: number) => void,
   signal?: AbortSignal,
 ): Promise<{ csv: string; total: number; exported: number }> {
-  const records: RecordData[] = [];
+  // Запись, которую во время выгрузки передвинули вперёд по списку, пришла бы второй раз.
+  const records = new Map<string, RecordData>();
   let total = 0;
-  do {
-    const page = await api.listRecords(object, { ...query, limit: PAGE, offset: records.length }, signal);
-    total = page.total;
-    records.push(...page.records);
-    onProgress(records.length, total);
-    if (page.records.length === 0) break;
-  } while (records.length < Math.min(total, EXPORT_LIMIT));
-  const kept = records.slice(0, EXPORT_LIMIT);
+  let next = '';
+  let [read, more] = [0, true];
+  while (more) {
+    // Сколько их всего, считается один раз: счёт обходит всё отобранное.
+    const page = await api.listRecords(object, { ...query, limit: PAGE, after: next, ...(next === '' && { offset: read }), ...(read > 0 && { total: false }) }, signal);
+    for (const record of page.records) if (!records.has(record.id)) records.set(record.id, record);
+    next = page.next ?? '';
+    more = page.records.length === PAGE && records.size < EXPORT_LIMIT;
+    total = Math.max(read === 0 ? page.total : total, records.size);
+    read += page.records.length;
+    onProgress(records.size, total);
+    // Дочитано до конца: пока выгружали, часть сосчитанных могли удалить.
+    if (page.records.length < PAGE) total = records.size;
+  }
+  const kept = [...records.values()].slice(0, EXPORT_LIMIT);
   // Названия — исходные, а не перевод: по ним импорт найдёт записи.
   const names = await api.names(lookupIds(columns, kept), signal, 'source');
   return { csv: toCsv(exportRows(columns, kept, names)), total, exported: kept.length };

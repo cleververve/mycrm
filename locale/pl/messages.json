@@ -197,6 +197,7 @@
  "in new records": "w nowych rekordach",
  "internal server error": "wewnętrzny błąd serwera",
  "invalid column: {e}": "nieprawidłowa kolumna: {e}",
+ "invalid after: {e}": "nieprawidłowa wartość after: {e}",
  "invalid filter: {message}": "nieprawidłowy filtr: {message}",
  "issue the invoice before recording its payment": "wystaw fakturę przed zarejestrowaniem płatności",
  "issue the invoice first": "najpierw wystaw fakturę",

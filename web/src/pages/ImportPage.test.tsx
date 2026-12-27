@@ -290,10 +290,10 @@ describe('ImportPage: a file that accepts quotes', () => {
     await chooseCsv(`Id,status\n${Array.from({ length: 401 }, (_, n) => `Q${n},Accepted`).join('\n')}\n`);
     // Q0 — в каждой пачке: считается один раз.
     mocks.importRecords.mockImplementation((_, body: Body) =>
-      Promise.resolve({ ...saved(body), ...(body.preview && { accepts: ['Q0', body.rows[0]!.id].map((id) => ({ id, effective_date: '2020-01-01' })) }) }),
+      Promise.resolve({ ...saved(body), ...(body.preview && { accepts: ['Q0', body.rows[0]!.id].map((id) => ({ id, effective_date: '2020-01-01', valid_until: '2020-02-01' })) }) }),
     );
     press('Import');
-    expect((await screen.findByRole('alert')).textContent).toMatch(/^This also accepts 3 quotes.*The Effective Date of 3 of them is in the past/);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/^This also accepts 3 quotes.*3 of them have expired.*The Effective Date of 3 of them is in the past/);
     expect([sent(), document.activeElement?.textContent]).toEqual([['preview', 'preview', 'preview'], 'Go back']);
     press('Go back');
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());

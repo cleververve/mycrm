@@ -65,7 +65,7 @@ export function RecordApproval({ object, record, onChanged }: Props) {
       else if (request && level && action === 'reassign') await api.reassignApproval(request.id, { level: level.number, user_id: text });
       else if (request && level) answer = await api.decideApproval(request.id, { level: level.number, approve: action === 'approve', comment: text, ask });
       if (answer?.accepts) {
-        setQuestion(alsoAccepts(answer.accepts.map((quote) => quote.effective_date), localDay(new Date())));
+        setQuestion(alsoAccepts(answer.accepts, localDay(new Date())));
         return;
       }
       setQuestion(null);

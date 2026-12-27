@@ -464,6 +464,7 @@
 "in existing records",
 "in new records",
 "internal server error",
+"invalid after: {e}",
 "invalid column name \"{1}\"",
 "invalid column: {e}",
 "invalid filter: only orders are asked whether they are invoiced or their pack is used",

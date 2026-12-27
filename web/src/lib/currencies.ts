@@ -4,10 +4,10 @@ import { locale } from './i18n';
 
 export const CURRENCIES_PATH = '/currencies';
 
-const rounded = (rate: number, language: string): string => new Intl.NumberFormat(language, { maximumSignificantDigits: 8, useGrouping: false }).format(rate);
+const rounded = (rate: number, language: string | undefined): string => new Intl.NumberFormat(language, { maximumSignificantDigits: 8, useGrouping: false }).format(rate);
 
 /** Курс для показа: восемь значащих цифр. Хранится он точнее. */
-export const shortRate = (rate: string | number): string => rounded(Number(rate), locale() ?? 'en-US');
+export const shortRate = (rate: string | number): string => rounded(Number(rate), locale());
 
 /** Набранный курс: `null` — не число больше нуля. Запятая — не десятичный знак: «1,087» прочли бы по-разному. */
 export function parseRate(text: string): string | null {

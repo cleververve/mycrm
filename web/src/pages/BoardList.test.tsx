@@ -299,11 +299,12 @@ it('смена полей карточки не перечитывает дос�
 
 it('принять квоту — только после вопроса: фокус на Cancel, затем снова на карточке', async () => {
   mocks.describe.mockImplementation(async (name: string) => (name === 'quote' ? QUOTE : { ...TASK, name, fields: [] }));
-  server = [card('1', 'Doing', { accepted_date: null, is_primary: true })];
+  server = [card('1', 'Doing', { accepted_date: null, is_primary: true, valid_until: '2020-01-01' })];
   await show('/o/quote');
   await screen.findByText('Task 1');
   await press('Task 1', ' ', 'ArrowRight', 'Enter');
   const dialog = await screen.findByRole('dialog', { name: 'Accept the quote' });
+  expect(dialog.textContent).toMatch(/valid until 1\/1\/2020 and has expired/);
   expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: 'Cancel' }));
   await act(async () => click('Cancel'));
   expect(mocks.updateRecord).not.toHaveBeenCalled();

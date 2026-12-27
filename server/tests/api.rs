@@ -4639,6 +4639,31 @@ async fn detail_records_follow_the_master(db: PgPool) {
     u.refused("eve", "PATCH", &entry_path, Some(json!({ "unit_price": 11 })), "forbidden").await;
 }
 
+/// День конвертации и срок сделки — по поясу того, кто конвертирует: у этих двоих сегодня разные дни.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_lead_is_converted_on_the_day_of_the_user(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let convert = async |zone: &str| {
+        let lead = u.create("root", "lead", json!({ "last_name": "Lee", "company": "Globex" })).await;
+        let headers = [("cookie", u.cookies["root"].as_str()), ("x-time-zone", zone)];
+        let (status, _, made) = call_with(&u.app, "POST", &format!("/api/leads/{lead}/convert"), Some(json!({})), &headers).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let lead = u.ok("root", "GET", &format!("records/lead/{lead}"), None).await;
+        let deal = u.ok("root", "GET", &format!("records/opportunity/{}", made["opportunity_id"].as_str().unwrap()), None).await;
+        [&lead["converted_date"], &deal["close_date"]].map(|day| day.as_str().unwrap().to_string())
+    };
+    for zone in ["Pacific/Kiritimati", "Pacific/Pago_Pago"] {
+        let today = sql_text(&db, &format!("SELECT (now() AT TIME ZONE '{zone}')::date::text")).await;
+        assert_eq!(convert(zone).await[0], today, "{zone}");
+    }
+    // Квартал у этих поясов почти всегда один: что и срок сделки — от дня пользователя, видно на подставленном дне.
+    sqlx::query("CREATE OR REPLACE FUNCTION crm.local_date(p_at timestamptz) RETURNS date LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$ SELECT date '2020-02-10' $$")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(convert("UTC").await, ["2020-02-10", "2020-03-31"]);
+}
+
 /// Стандартные поля лида — в новых записях, все до одного; стадия сделки — значение по умолчанию.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn lead_conversion_carries_standard_fields(db: PgPool) {
@@ -13336,6 +13361,73 @@ async fn records_are_sorted_by_id_both_ways(db: PgPool) {
     for (sort, expected) in [("id", [&first, &second]), ("-id", [&second, &first])] {
         let list = u.ok("root", "GET", &format!("records/account?sort={sort}"), None).await;
         assert_eq!([&list["records"][0]["id"], &list["records"][1]["id"]], expected, "{sort}");
+    }
+}
+
+/// Адрес страницы списка, который читают подряд.
+fn sequence(object: &str, sort: &str, limit: usize, after: &str) -> String {
+    format!("records/{object}?sort={sort}&limit={limit}&total=false&after={}", percent_encode(after))
+}
+
+/// Список, прочитанный подряд, — тот же, что целиком: с пустыми и одинаковыми значениями, по полям всех видов и связанной записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_list_is_read_in_sequence_by_the_last_record(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    add_formula(&u, "gizmo", "cost", "decimal", "price * 2").await;
+    u.ok("root", "POST", "objects/gizmo/fields", Some(json!({ "name": "note", "type": "textarea", "label": "Note" }))).await;
+    let retail = u.create("root", "account", json!({ "name": "acme", "industry": "Retail" })).await;
+    let twin = u.create("root", "account", json!({ "name": "Acme", "industry": "Retail" })).await;
+    let plain = u.create("root", "account", json!({ "name": "Beta" })).await;
+    let rich = json!({ "qty": 10, "price": 1.5, "active": true, "made": "2026-01-31", "seen": "2026-01-31T10:00:00.123456Z", "kind": "a", "tags": ["a", "b"], "code": "Ab", "note": "it's; a \"x\"" });
+    let other = json!({ "qty": 9, "price": 10, "active": false, "made": "2025-12-31", "seen": "2026-01-31T10:00:00.123457Z", "kind": "b", "tags": ["a"], "code": "ab", "note": "Я" });
+    for (name, account, values) in [
+        ("b", Some(&twin), &other), ("B", None, &json!({})), ("a", Some(&retail), &rich), ("a", Some(&plain), &rich), ("Z", Some(&retail), &json!({ "tags": [] })),
+        ("a", None, &json!({})), ("c", Some(&twin), &rich), ("b", Some(&retail), &other), ("ё", None, &json!({ "qty": -1 })),
+    ] {
+        let mut record = values.clone();
+        record["name"] = json!(name);
+        record["account_id"] = json!(account);
+        u.create("root", "gizmo", record).await;
+    }
+    let ids = |answer: &Value| answer["records"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let fields = [
+        "name", "id", "qty", "price", "active", "made", "seen", "kind", "tags", "code", "note", "cost", "account_id", "account_id.industry", "account_id.name", "created_date",
+    ];
+    for sort in fields.iter().flat_map(|field| [field.to_string(), format!("-{field}")]) {
+        let whole = u.ok("root", "GET", &format!("records/gizmo?sort={sort}"), None).await;
+        assert_eq!(whole["total"], 9);
+        assert!(!has_key(&whole, "next") && !has_key(&whole["records"][0], "_key"), "{whole}");
+        for limit in [1, 2, 5] {
+            let (mut read, mut after) = (Vec::new(), String::new());
+            loop {
+                let page = u.ok("root", "GET", &sequence("gizmo", &sort, limit, &after), None).await;
+                assert!(!has_key(&page, "total") && page["records"].as_array().unwrap().iter().all(|r| !has_key(r, "_key")), "{page}");
+                read.extend(ids(&page));
+                assert!(read.len() <= 9, "{sort}: the list goes round");
+                let Some(next) = page["next"].as_str() else { break };
+                after = next.to_string();
+            }
+            assert_eq!(read, ids(&whole), "{sort} by {limit}");
+        }
+    }
+
+    // Пока читают, последнюю прочитанную удалили, а следующую подняли в начало: остальные не сдвинулись, как сдвинулись бы с `offset`.
+    let all = ids(&u.ok("root", "GET", "records/gizmo?sort=name", None).await);
+    let first = u.ok("root", "GET", &sequence("gizmo", "name", 3, ""), None).await;
+    u.ok("root", "DELETE", &format!("records/gizmo/{}", all[2]), None).await;
+    u.ok("root", "PATCH", &format!("records/gizmo/{}", all[3]), Some(json!({ "name": "0" }))).await;
+    let rest = u.ok("root", "GET", &sequence("gizmo", "name", 9, first["next"].as_str().unwrap()), None).await;
+    assert_eq!((ids(&rest), &rest["next"]), (all[4..].to_vec(), &Value::Null));
+
+    // Длинное значение в адрес не поместится: дальше — по `offset`.
+    u.ok("root", "PATCH", &format!("records/gizmo/{}", all[4]), Some(json!({ "note": "0".repeat(1001) }))).await;
+    let page = u.ok("root", "GET", &sequence("gizmo", "note", 1, ""), None).await;
+    assert_eq!((ids(&page), &page["next"]), (vec![all[4].clone()], &Value::Null));
+
+    let bad = [r#"{"id":"a","key":"x","many":false}"#, "x", r#"{"id":"a"}"#];
+    for (after, code) in bad.iter().zip(["invalid_value", "invalid_parameter", "invalid_parameter"]) {
+        u.refused("root", "GET", &sequence("gizmo", "qty", 1, after), None, code).await;
     }
 }
 
@@ -25193,6 +25285,111 @@ async fn import_and_approval_ask_before_a_quote_is_accepted(db: PgPool) {
     assert_eq!((made["results"][0]["action"].as_str(), sold().await), (Some("updated"), 4), "{made}");
 }
 
+/// Просроченную квоту принимают, пока готовое правило выключено, и вопрос называет её срок; с правилом — отказ, по дню пользователя.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_expired_quote_is_accepted_only_without_the_rule(db: PgPool) {
+    let u = Users::new(&db, &["root", "max"]).await;
+    let (s, _) = subscriber(&u).await;
+    let day = |zone: &str| format!("SELECT (now() AT TIME ZONE '{zone}')::date::text");
+    // На Паго-Паго этот день ещё идёт, в Киритимати он уже прошёл.
+    let until = sql_text(&db, &day("Pacific/Pago_Pago")).await;
+    let quote = async |until: Value| {
+        let quote = new_quote(&u, &s.deal, true).await;
+        calculated(&u, &quote, json!({ "lines": [year(&s.seat, 1)], "quote": { "valid_until": until } })).await;
+        quote
+    };
+    let accept = async |quote: &str, zone: &str| {
+        let headers = [("cookie", u.cookies["root"].as_str()), ("x-time-zone", zone)];
+        let (_, _, answer) = call_with(&u.app, "PATCH", &format!("/api/records/quote/{quote}"), Some(json!({ "status": "Accepted" })), &headers).await;
+        answer
+    };
+
+    let rules = u.ok("root", "GET", "objects/quote/rules", None).await;
+    let rule = rules["rules"].as_array().unwrap().iter().find(|r| r["label"] == "An expired quote cannot be accepted").unwrap().clone();
+    assert_eq!(rule["active"], false);
+
+    // Срок называет вопрос, но не тому, кому поле закрыто.
+    let one = quote(json!("2020-01-31")).await;
+    let ask = |user: &'static str| {
+        let body = json!({ "mode": "upsert", "preview": true, "rows": [{ "id": one, "status": "Accepted" }] });
+        async { u.ok(user, "POST", "records/quote/import", Some(body)).await["accepts"].clone() }
+    };
+    let named = json!([{ "id": one, "effective_date": "2027-01-31", "valid_until": "2020-01-31" }]);
+    assert_eq!([ask("root").await, ask("max").await], [named.clone(), named]);
+    set_fields(&u, &u.role_of("max").await, "quote", json!({ "valid_until": "none" })).await;
+    assert_eq!(ask("max").await, json!([{ "id": one, "effective_date": "2027-01-31" }]));
+    assert_eq!(accept(&one, "Pacific/Kiritimati").await["status"], "Accepted");
+
+    let mut body = rule.clone();
+    body["active"] = json!(true);
+    body.as_object_mut().unwrap().retain(|name, _| ["label", "active", "description", "condition", "message", "error_field"].contains(&name.as_str()));
+    u.ok("root", "PUT", &format!("objects/quote/rules/{}", rule["id"].as_str().unwrap()), Some(body)).await;
+    let two = quote(json!(until)).await;
+    let refused = accept(&two, "Pacific/Kiritimati").await;
+    assert_eq!(rule_errors(&refused).len(), 1, "{refused}");
+    assert!(rule_errors(&refused)[0].starts_with("This quote has expired.") && refused["error"]["field"] == "valid_until", "{refused}");
+    // Править просроченную можно, а в последний день — и принять.
+    u.ok("root", "PATCH", &format!("records/quote/{two}"), Some(json!({ "status": "Presented" }))).await;
+    assert_eq!(accept(&two, "Pacific/Pago_Pago").await["status"], "Accepted");
+    // У принятой прежде срок прошёл, но правки ей не закрыты; без срока квота не просрочена.
+    u.ok("root", "PATCH", &format!("records/quote/{one}"), Some(json!({ "description": "Signed" }))).await;
+    assert_eq!(accept(&quote(Value::Null).await, "Pacific/Kiritimati").await["status"], "Accepted");
+}
+
+/// Правило о сроке действует, кто бы квоту ни принимал, и судит о записанной квоте: before-триггер ещё вправе срок продлить (MC-81).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_expired_quote_is_refused_on_every_path(db: PgPool) {
+    let u = Users::new(&db, &["root", "max"]).await;
+    let (s, _) = subscriber(&u).await;
+    sqlx::query("UPDATE crm.validation_rule SET is_active = true WHERE label = 'An expired quote cannot be accepted'").execute(&db).await.unwrap();
+    add_trigger(&u, "quote", "Extend", "before insert,update", "if (record.description === 'Extend' && record.status === 'Accepted') record.valid_until = '2099-12-31'").await;
+    let quote = async |until: &str| {
+        let quote = new_quote(&u, &s.deal, true).await;
+        calculated(&u, &quote, json!({ "lines": [year(&s.seat, 1)], "quote": { "valid_until": until } })).await;
+        quote
+    };
+    let state = async |quote: &str| u.ok("root", "GET", &format!("records/quote/{quote}"), None).await;
+    let sold = async || u.ok("root", "GET", "records/subscription", None).await["total"].as_i64().unwrap();
+    let expired = |answer: &Value| assert!(answer.to_string().contains("This quote has expired."), "{answer}");
+    let accepted = json!({ "status": "Accepted" });
+
+    // Срок продлили тем же сохранением — человек или триггер: отказывать не в чем.
+    for (n, body) in [json!({ "status": "Accepted", "valid_until": "2099-12-31" }), json!({ "status": "Accepted", "description": "Extend" })].into_iter().enumerate() {
+        let quote = quote("2020-01-31").await;
+        let saved = u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(body)).await;
+        assert_eq!((&saved["valid_until"], saved["accepted_date"].is_string(), sold().await), (&json!("2099-12-31"), true, n as i64 + 1), "{saved}");
+    }
+
+    // Карточка, импорт и квота, которая уже в этом статусе и становится основной.
+    let one = quote("2020-01-31").await;
+    let path = format!("records/quote/{one}");
+    expired(&u.call("root", "PATCH", &path, Some(accepted.clone())).await.1);
+    let row = json!({ "id": one, "status": "Accepted" });
+    for more in [json!({}), json!({ "preview": true }), json!({ "ask": true })] {
+        let mut body = json!({ "mode": "upsert", "rows": [row] });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let answer = u.ok("root", "POST", "records/quote/import", Some(body)).await;
+        expired(&answer["results"][0]["error"]);
+        assert!(answer["accepts"].as_array().is_none_or(Vec::is_empty), "{answer}");
+    }
+    let two = quote("2020-01-31").await;
+    assert_eq!(state(&one).await["is_primary"], false);
+    u.ok("root", "PATCH", &path, Some(accepted.clone())).await;
+    expired(&u.call("root", "PATCH", &path, Some(json!({ "is_primary": true }))).await.1);
+
+    // Триггер другого объекта и согласование: вместе с квотой не сохраняется и то, что её принимало.
+    let close = add_trigger(&u, "opportunity", "Close", "after update", &format!("if (record.name === 'Won') db.update('quote', [{{ id: '{two}', status: 'Accepted' }}])")).await;
+    expired(&u.call("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "name": "Won" }))).await.1);
+    u.ok("root", "DELETE", &format!("objects/opportunity/triggers/{close}"), None).await;
+    let any = json!([{ "field": "total", "op": "gt", "value": 0 }]);
+    add_process(&u, "quote", "Deals", json!({ "levels": [level("Max", any, &[], user(&u, "max"))], "updates": { "approve": accepted } })).await;
+    assert_eq!(submit(&u, "root", "quote", &two).await, "Pending");
+    let waiting = u.ok("max", "GET", "approvals", None).await["approvals"][0].clone();
+    let decision = json!({ "level": waiting["level"], "approve": true });
+    expired(&u.call("max", "POST", &format!("approvals/{}/decision", waiting["request"].as_str().unwrap()), Some(decision)).await.1);
+    assert_eq!((&state(&two).await["approval_status"], &state(&two).await["accepted_date"], sold().await), (&json!("Pending"), &Value::Null, 2));
+}
+
 /// Условия приходят из прайс-листа, меняются в квоте и закрепляются в подписке; без её ведома их не сбросит никто.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn usage_terms_are_agreed_in_the_quote(db: PgPool) {
@@ -27115,6 +27312,7 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
     tx.commit().await.unwrap();
     // Путь, если он есть, база обязана выбрать: статистики у новых записей ещё нет.
     let order = ("gizmo_2_lower", [("enable_sort", "off"), ("enable_seqscan", "off"), ("enable_bitmapscan", "off")]);
+    let further = ("gizmo_2_lower", [("enable_sort", "on"), ("enable_seqscan", "off"), ("enable_bitmapscan", "off")]);
     let search = ("gizmo_2_trgm", [("enable_indexscan", "off"), ("enable_indexonlyscan", "off"), ("enable_seqscan", "off")]);
     let import = ("account_2_lower", [("enable_seqscan", "off"), ("enable_bitmapscan", "off"), ("enable_sort", "on")]);
     let rows = json!({ "mode": "insert", "rows": [{ "name": "New", "account_id": "ACME" }] });
@@ -27125,9 +27323,14 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
         pool.close().await;
         answer
     };
+    let next = |sort: &str, id: &str| format!("/api/{}", sequence("gizmo", sort, 2, &json!({ "id": id, "key": "b%x", "many": true }).to_string()));
     for (method, path, body, (index, settings), names) in [
         ("GET", "/api/records/gizmo?limit=3", None, order, json!(["a_X", "b%x", "C\\x"])),
         ("GET", "/api/records/gizmo?limit=1&sort=-name", None, order, json!(["Zoe"])),
+        // Продолжение — с того же индекса, хотя сколько записей отобрано, больше не считают: это сказано в `next`.
+        ("GET", "/api/records/gizmo?limit=1&after=", None, order, json!(["a_X"])),
+        ("GET", &next("name", "a"), None, further, json!(["b%x", "C\\x"])),
+        ("GET", &next("-name", "z"), None, further, json!(["a_X"])),
         // Знаки образца — буквально, регистр не важен.
         ("GET", "/api/records/gizmo?q=%25X", None, search, json!(["b%x"])),
         ("GET", "/api/records/gizmo?q=_x", None, search, json!(["a_X"])),
@@ -27135,10 +27338,13 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
         ("POST", "/api/records/gizmo/import", Some(rows), import, Value::Null),
     ] {
         let before = index_reads(&db, index).await;
+        let rows_read = async || sql_text(&db, "SELECT idx_tup_read::text FROM pg_stat_user_indexes WHERE indexrelname = 'gizmo_2_lower'").await.parse::<i64>().unwrap();
+        let rows = rows_read().await;
         let answer = read(method, path, body, &settings).await;
         if method == "GET" {
             let listed: Value = answer["records"].as_array().unwrap().iter().map(|r| r["name"].clone()).collect();
             assert_eq!(listed, names, "{path}");
+            assert!(!path.ends_with("&after=") || answer["next"].as_str().unwrap().contains(r#""many":true"#), "{answer}");
         } else {
             assert_eq!(answer["results"][0]["action"], "created", "{answer}");
         }
@@ -27148,6 +27354,7 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
             assert!(polls < 400, "{path} does not read {index}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert!(!path.contains("total=false") || rows_read().await - rows < 100, "{path} walks the rest of the index");
     }
 
     // Отобрана горстка: обход всей таблицы по индексу дороже сортировки, а база этого не знает.

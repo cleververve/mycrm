@@ -209,6 +209,8 @@ function values(draft: LineDraft): Values {
 
 /** Только то, что изменил пользователь: остального в запросе нет, и цену оно не пересчитает. */
 function changes(draft: LineDraft, loaded: LineDraft | undefined): Values {
+  // Нетронутая строка — тот же объект, а в длинной квоте почти все такие.
+  if (draft === loaded) return {};
   const now = values(draft);
   const chosen = attributeChanges(draft.attributes, loaded?.attributes);
   const terms = USAGE_FIELDS.filter((f) => !equal(draft.usage[f] ?? '', loaded?.usage[f] ?? ''));
@@ -224,9 +226,9 @@ function changes(draft: LineDraft, loaded: LineDraft | undefined): Values {
   return { ...Object.fromEntries(Object.entries(now).filter(([name, value]) => value !== before[name])), ...attributes };
 }
 
-/** Правили ли строку. Нетронутую не посылают, поэтому и не проверяют. */
-export function isEdited(draft: LineDraft, loaded: readonly LineDraft[]): boolean {
-  return draft.id === null || Object.keys(changes(draft, loaded.find((l) => l.key === draft.key))).length > 0;
+/** Правили ли строку, загруженную как `loaded`. Нетронутую не посылают, поэтому и не проверяют. */
+export function isEdited(draft: LineDraft, loaded: LineDraft | undefined): boolean {
+  return draft.id === null || Object.keys(changes(draft, loaded)).length > 0;
 }
 
 /** Отказ не о данных: связь, сервер, столкновение с другим запросом. Тот же запрос можно повторить. */
@@ -497,7 +499,7 @@ export function linesRequest(drafts: readonly LineDraft[], loaded: readonly Line
     lines.push(draft.id === null ? { ...place(draft), ...changed } : { id: draft.id, ...changed });
     keys.push(draft.key);
   }
-  const removed = loaded.filter((l) => !drafts.some((d) => d.key === l.key)).map((l) => l.key);
+  const removed = loaded.filter((l) => !shown.has(l.key)).map((l) => l.key);
   const { quote, groups, removedGroups } = wider;
   const header = Object.keys(quote).length > 0;
   if (lines.length === 0 && removed.length === 0 && !reprice && !header && groups.length === 0 && removedGroups.length === 0) return null;
@@ -595,17 +597,17 @@ export function correction(typed: string, calculated: unknown): string {
 }
 
 /** Чем строка меняет подписку: «Increase, was 9 × 900.00»; у новой продажи — пусто. */
-export function describeChange(line: RecordData | undefined): string {
+export function describeChange(line: RecordData | undefined, currency?: unknown): string {
   const kind = text(line?.change_type);
   if (!line || kind === '' || kind === 'New') return '';
-  const was = [text(line.prior_quantity) && String(Number(line.prior_quantity)), money(line.prior_price)].filter(Boolean);
+  const was = [text(line.prior_quantity) && String(Number(line.prior_quantity)), amount(line.prior_price, currency)].filter(Boolean);
   return was.length > 0 ? t('{kind}, was {was}', { kind: termName(kind), was: was.join(' × ') }) : termName(kind);
 }
 
 /** «20% of 4,500.00» — прайсовая цена производной строки; у остальных пусто. */
-export function derivedHint(line: RecordData | undefined): string {
+export function derivedHint(line: RecordData | undefined, currency?: unknown): string {
   if (line?.derived_percent == null || line.derived_base == null) return '';
-  return t('{percent}% of {base}', { percent: Number(line.derived_percent), base: money(line.derived_base) });
+  return t('{percent}% of {base}', { percent: Number(line.derived_percent), base: amount(line.derived_base, currency) });
 }
 
 /** Купили больше, а сумма с минусом, или вернули часть, а нужна доплата: новая цена — у всего количества сразу. */
@@ -626,9 +628,44 @@ export function calculatedLines(answer: QuoteCalculation, keys: readonly string[
   return found;
 }
 
-/** Деньги и цены: не меньше двух знаков после запятой, а у цены за единицу — сколько есть. */
+/**
+ * `next`, где равное прежнему — сами прежние объекты: строку, в которой ответ ничего не изменил, не нужно рисовать заново.
+ */
+export function withKept<T>(old: T, next: T): T {
+  if (typeof old !== 'object' || typeof next !== 'object' || old === null || next === null || Array.isArray(old) !== Array.isArray(next)) return next;
+  const [was, now] = [old, next] as [Record<string, unknown>, Record<string, unknown>];
+  const names = Object.keys(now);
+  const kept = names.map((name) => [name, withKept(was[name], now[name])] as const);
+  if (names.length === Object.keys(was).length && kept.every(([name, value]) => value === was[name])) return old;
+  return (Array.isArray(next) ? kept.map(([, value]) => value) : Object.fromEntries(kept)) as T;
+}
+
+const formats = new Map<string, Intl.NumberFormat>();
+
+/** Не меньше знаков, чем принято у валюты (у евро два, у иены ни одного), а у цены за единицу — сколько есть. */
+function moneyFormat(currency: string): Intl.NumberFormat {
+  const language = locale();
+  const key = `${language} ${currency}`;
+  let format = formats.get(key);
+  if (!format) {
+    let digits = 2;
+    try {
+      digits = new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? digits;
+    } catch {
+      // Валюту завёл администратор, и её код — не из трёх букв.
+    }
+    format = new Intl.NumberFormat(language, { minimumFractionDigits: digits, maximumFractionDigits: 6 });
+    formats.set(key, format);
+  }
+  return format;
+}
+
+/** Сумма или цена в `currency` без её кода — для таблиц, где валюта одна; вид чисел — как в карточках и списках. */
+export function amount(value: unknown, currency?: unknown): string {
+  return value === null || value === undefined || value === '' ? '' : moneyFormat(text(currency)).format(Number(value));
+}
+
+/** То же с кодом валюты. */
 export function money(value: unknown, currency?: unknown): string {
-  if (value === null || value === undefined || value === '') return '';
-  const shown = Number(value).toLocaleString(locale() ?? 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
-  return typeof currency === 'string' && currency !== '' ? `${shown} ${currency}` : shown;
+  return [amount(value, currency), value === null || value === undefined || value === '' ? '' : text(currency)].filter(Boolean).join(' ');
 }

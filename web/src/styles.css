@@ -2783,7 +2783,7 @@ fieldset.events > label {
 }
 
 /* Цены ещё считаются или правка не принята: показаны прежние. */
-.quote-lines .stale .number {
+.quote-lines .stale :is(tbody, tfoot) .number {
   opacity: 0.5;
 }
 

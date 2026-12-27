@@ -19,6 +19,13 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
+/** Нарисованные строки таблицы: `surprising` зовёт только сама строка. */
+const drawn: unknown[] = [];
+vi.mock('../lib/quoteLines', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../lib/quoteLines')>();
+  return { ...real, surprising: (line: RecordData | undefined) => (drawn.push(line?.id), real.surprising(line)) };
+});
+
 const line = (id: string, quantity: number, more: Partial<RecordData> = {}): RecordData => ({
   id,
   name: id,
@@ -98,6 +105,44 @@ describe('quote lines', () => {
     await screen.findByText('Saved');
     expect(bodies()[1]).toEqual({ lines: [{ id: 'L1', discount_percent: '10.0' }], delete: [], reprice: false, seen: { L1: 'before' } });
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('draws only the line that is typed in, and only what the answer changed', async () => {
+    const lines = [line('L1', 1), line('L2', 2, { attributes: { color: 'Red' } }), line('L3', 3)];
+    mocks.quoteLines.mockResolvedValue(answer(lines, [], { L2: [{ label: 'List price', before: null, after: '1000' }] }));
+    let send: (fresh: QuoteCalculation) => void = () => {};
+    mocks.calculateQuote.mockImplementation(() => new Promise((resolve) => (send = resolve)));
+    open();
+    const [first] = await screen.findAllByLabelText<HTMLInputElement>('Quantity, Seat');
+    first!.focus();
+    const onlyDrawn = async (ids: string[], act: () => Promise<void>) => {
+      drawn.length = 0;
+      await act();
+      expect([...new Set(drawn)]).toEqual(ids);
+    };
+    await onlyDrawn(['L1'], async () => {
+      fireEvent.change(first!, { target: { value: '4' } });
+      expect(document.querySelector('table.stale')).toBeTruthy();
+      await waitFor(() => expect(bodies()).toHaveLength(1));
+    });
+    // Ответ пришёл по сети: все объекты в нём новые, а другая только первая строка — и третья, которой цену сменило правило.
+    const priced = [line('L1', 4), lines[1]!, line('L3', 3, { unit_price: 900, total_price: 2700 })];
+    await onlyDrawn(['L1', 'L3'], async () => {
+      send(structuredClone(answer(priced, ['L1'], { L2: [{ label: 'List price', before: null, after: '1000' }] })));
+      await screen.findByText('2,700.00');
+      expect(document.querySelector('.stale')).toBeNull();
+    });
+    expect(document.activeElement).toBe(first);
+  });
+
+  it('shows amounts with the decimals of the currency of the quote', async () => {
+    const yen = answer([line('L1', 2, { margin: 300, derived_percent: 20, derived_base: 5000 })]);
+    yen.quote = { ...yen.quote!, currency: 'JPY', margin: 600 };
+    mocks.quoteLines.mockResolvedValue(yen);
+    open(true, RIGHTS, {}, [...FIELDS, 'margin']);
+    expect(await screen.findByText('2,000 JPY')).toBeTruthy();
+    expect([...document.querySelectorAll('tbody td.number')].map((cell) => cell.textContent)).toEqual(['1,00020% of 5,000', '1,000', '2,000', '300']);
+    expect(document.querySelector('tfoot .number:nth-last-child(2)')!.textContent).toBe('600');
   });
 
   it('adds a product of the price book and shows a refusal at its line', async () => {
@@ -588,6 +633,20 @@ describe('configuration rules', () => {
     await screen.findByText('Added by the rule “Dock for a seat”');
     expect(bodies().at(-1)!.lines).toEqual([{ id: 'L1', quantity: '3' }]);
     expect(screen.getByLabelText('Quantity, Dock')).toBeTruthy();
+  });
+
+  it.each([
+    ['quantity', { quantity: 4 }, 'will be 4'],
+    ['attribute', { quantity: 3, attributes: { color: 'Blue' } }, 'will be Blue'],
+  ])('says what a rule makes of the line, if only its %s, until the next edit', async (_, made, text) => {
+    mocks.quoteLines.mockResolvedValue(withRules([chair()], {}));
+    mocks.calculateQuote.mockResolvedValue(withRules([chair(made)], {}, ['L1']));
+    open(true, RIGHTS, {}, FULL);
+    const quantity = await screen.findByLabelText('Quantity, Seat');
+    fireEvent.change(quantity, { target: { value: '3' } });
+    await screen.findByText(text);
+    fireEvent.change(quantity, { target: { value: '7' } });
+    expect(screen.queryByText(/^will be/)).toBeNull();
   });
 
   it('adds what a rule asks for, at the place it names', async () => {

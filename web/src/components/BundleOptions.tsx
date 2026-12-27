@@ -1,6 +1,6 @@
 import type { BundleOffer, OfferedComponent, OfferedEntry, OfferedProduct, RecordData } from '../api';
 import { t } from '../lib/i18n';
-import { money, preferredEntry, termName, type LineDraft } from '../lib/quoteLines';
+import { amount, preferredEntry, termName, type LineDraft } from '../lib/quoteLines';
 
 interface Props {
   id: string;
@@ -9,6 +9,7 @@ interface Props {
   offer: BundleOffer;
   /** Посчитанная строка бандла: по её модели продажи выбирается цена компонента. */
   bundle: RecordData | undefined;
+  currency: unknown;
   /** Компоненты, которые сейчас стоят под ней. */
   parts: LineDraft[];
   canAdd: boolean;
@@ -21,9 +22,9 @@ interface Props {
   onEntry: (part: LineDraft, entry: OfferedEntry) => void;
 }
 
-const priceText = (entry: OfferedEntry): string =>
+const priceText = (entry: OfferedEntry, currency: unknown): string =>
   [
-    entry.derived_percent != null ? t('{percent}% of other lines', { percent: Number(entry.derived_percent) }) : money(entry.unit_price),
+    entry.derived_percent != null ? t('{percent}% of other lines', { percent: Number(entry.derived_percent) }) : amount(entry.unit_price, currency),
     entry.billing_period ? t('per {period}', { period: termName(entry.billing_period) }) : termName(entry.selling_model),
   ].filter(Boolean).join(' ');
 
@@ -38,7 +39,7 @@ export function countHint(min: number | null, max: number | null): string {
 }
 
 /** Выбор состава бандла: группы, позиции и их цены (docs/bundles.md). Количество и атрибуты правят в строках под бандлом. */
-export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemove, canEdit, canCancel, onAdd, onRemove, onEntry }: Props) {
+export function BundleOptions({ id, name, offer, bundle, currency, parts, canAdd, canRemove, canEdit, canCancel, onAdd, onRemove, onEntry }: Props) {
   const grouped = offer.groups.map((group) => ({ group, components: offer.components.filter((c) => c.group_id === group.id) }));
   const alone = offer.components.filter((c) => c.group_id === null);
   const partsOf = (component: OfferedComponent, product: OfferedProduct) =>
@@ -88,12 +89,12 @@ export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemov
             {!product.entries.some((x) => x.id === current.entryId) && <option value={current.entryId}>{t('No longer sold at this price')}</option>}
             {product.entries.map((x) => (
               <option key={x.id} value={x.id}>
-                {priceText(x)}
+                {priceText(x, currency)}
               </option>
             ))}
           </select>
         ) : (
-          <span className="hint">{entry && priceText(entry)}</span>
+          <span className="hint">{entry && priceText(entry, currency)}</span>
         )}
       </div>
     );

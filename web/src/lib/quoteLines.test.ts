@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { ApiError, type RecordData } from '../api';
-import { adoptComponents, calculatedLines, describeChange, draftError, isTemporary, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, unlistedParts, withoutLine, type LineDraft } from './quoteLines';
+import { ApiError, type FieldMeta, type RecordData } from '../api';
+import { formatValue } from './fields';
+import { setTexts } from './i18n';
+import { adoptComponents, amount, calculatedLines, describeChange, draftError, isTemporary, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, unlistedParts, withKept, withoutLine, type LineDraft } from './quoteLines';
 import { isUncertain } from './uncertain';
 
 const record = (id: string, more: Partial<RecordData> = {}): RecordData => ({
@@ -114,6 +116,37 @@ describe('quote lines', () => {
 
   it('shows money with at least two decimals and nothing for no value', () => {
     expect([money(1234.5, 'EUR'), money('49.45'), money(0.333333), money(null)]).toEqual(['1,234.50 EUR', '49.45', '0.333333', '']);
+  });
+
+  it('writes money the way the record page does, with the decimals of the currency', () => {
+    expect([money(1234, 'JPY'), money(1234.5, 'JPY'), money(1.5, 'KWD'), money(1.5, 'Points')]).toEqual(['1,234 JPY', '1,234.5 JPY', '1.500 KWD', '1.50 Points']);
+    const field = { type: 'decimal', scale: 2 } as FieldMeta;
+    for (const code of ['uk', 'da', 'tr', 'en']) {
+      setTexts({ code, locale: null, direction: 'ltr', texts: {} });
+      expect(amount(1234567.5, 'EUR')).toBe(formatValue(field, 1234567.5));
+    }
+    // Английский — исходный язык: вид чисел у него — как в браузере, а не всегда американский.
+    const Format = Intl.NumberFormat;
+    const made = vi.spyOn(Intl, 'NumberFormat').mockImplementation(function (...args) {
+      return new Format(...args);
+    });
+    amount(1, 'CHF');
+    expect(made).toHaveBeenLastCalledWith(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+    made.mockRestore();
+  });
+
+  it('keeps the same objects for what an answer has not changed', () => {
+    const old = { lines: [{ id: 'L1', n: 1, attributes: { a: [1, 2] } }, { id: 'L2', n: 2 }], withdrawn: ['L1'], usage: null as unknown };
+    const next = structuredClone(old);
+    expect(withKept(old, next)).toBe(old);
+    const changed = withKept(old, { ...next, lines: [{ id: 'L1', n: 3, attributes: { a: [1, 2] } }, { id: 'L2', n: 2 }], usage: {} });
+    expect(changed).toEqual({ lines: [{ id: 'L1', n: 3, attributes: { a: [1, 2] } }, { id: 'L2', n: 2 }], withdrawn: ['L1'], usage: {} });
+    expect([changed.lines[0]!.attributes === old.lines[0]!.attributes, changed.lines[1] === old.lines[1], changed.withdrawn === old.withdrawn]).toEqual([true, true, true]);
+    // Короче, длиннее, другого вида, с пропавшим полем — уже не прежнее.
+    expect(withKept([1, 2], [1])).toEqual([1]);
+    expect(withKept<number[]>([1], [1, 2])).toEqual([1, 2]);
+    expect(withKept<unknown>([], {})).toEqual({});
+    expect(withKept<unknown>({ a: 1 }, { b: 1 })).toEqual({ b: 1 });
   });
 });
 

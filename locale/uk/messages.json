@@ -197,6 +197,7 @@
  "in new records": "у нових записах",
  "internal server error": "внутрішня помилка сервера",
  "invalid column: {e}": "неприпустимий стовпець: {e}",
+ "invalid after: {e}": "неприпустиме значення after: {e}",
  "invalid filter: {message}": "неприпустимий фільтр: {message}",
  "issue the invoice before recording its payment": "виставте рахунок, перш ніж записувати платіж",
  "issue the invoice first": "спершу виставте рахунок",

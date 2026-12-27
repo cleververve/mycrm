@@ -356,7 +356,7 @@ describe('RecordList: accepting quotes', () => {
       field('is_primary', 'checkbox'),
       field('accepted_date', 'date', { read_only: true }),
     ];
-    const record = (extra = {}) => ({ id: 'Q1', name: 'Bob', status: 'Draft', is_primary: true, accepted_date: null, _access: { read: true, edit: true, delete: true }, ...extra });
+    const record = (extra = {}) => ({ id: 'Q1', name: 'Bob', status: 'Draft', is_primary: true, accepted_date: null, valid_until: '2020-01-01', _access: { read: true, edit: true, delete: true }, ...extra });
     mocks.describe.mockResolvedValue({ ...CONTACT, name: 'quote', fields });
     mocks.listViews.mockResolvedValue([]);
     mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [record()] });
@@ -368,7 +368,7 @@ describe('RecordList: accepting quotes', () => {
     fireEvent.change(await screen.findByRole('combobox', { name: /Status/ }), { target: { value: 'Accepted' } });
     fireEvent.keyDown(screen.getByRole('combobox', { name: /Status/ }), { key: 'Enter' });
     fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
-    expect(await screen.findByText(/^Accept this quote\?/)).toBeTruthy();
+    expect(await screen.findByText(/^Accept this quote\?.*valid until 1\/1\/2020 and has expired/)).toBeTruthy();
     // Второе нажатие на том же месте ничего не принимает и не выбрасывает.
     expect(document.activeElement?.textContent).toBe('Keep editing');
     expect([...document.querySelectorAll('.edit-panel-actions button')].map((b) => b.textContent)).toEqual(['Accept', 'Keep editing']);

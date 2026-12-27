@@ -19,6 +19,7 @@ interface TermsProps {
   name: string;
   usage: LineUsage;
   model: unknown;
+  currency: unknown;
   draft: UsageDraft;
   /** Что записано или посчитано сервером. */
   saved: Record<string, unknown>;
@@ -30,12 +31,12 @@ interface TermsProps {
 }
 
 /** Условия использования в строке квоты: пустое поле — как в прайс-листе. */
-export function UsageTermsEditor({ id, name, usage, model, draft, saved, shown, disabled, invalid, describedBy, onChange }: TermsProps) {
+export function UsageTermsEditor({ id, name, usage, model, currency, draft, saved, shown, disabled, invalid, describedBy, onChange }: TermsProps) {
   return (
     <fieldset className="usage-terms">
       <legend>{usage.name}</legend>
       <div className="attributes">
-        {termFields(usage, model)
+        {termFields(usage, model, currency)
           .filter(({ field }) => shown(field))
           .map(({ field, label, offered }) => {
             const now = draft[field] ?? (saved[field] == null ? '' : String(saved[field]));

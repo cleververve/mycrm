@@ -72,7 +72,7 @@ import {
   type ShownContent,
   type ShownTabs,
 } from '../lib/page';
-import { acceptQuestion, looksAccepted, notAcceptedText, startText, wouldAccept } from '../lib/acceptance';
+import { acceptQuestion, daysText, expiredNotice, isExpired, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
 import { attentionText, showFailure } from '../lib/formFocus';
 import { UNCHOSEN } from '../lib/lookup';
 import { listKey } from '../lib/relatedLists';
@@ -700,7 +700,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               <Fragment key="accepting">
                 <span role="alert">
                   {acceptQuestion(1)}
-                  {startText({ ...record, ...values }.effective_date, today())}
+                  {daysText([{ ...record, ...values }], today())}
                 </span>
                 <button type="button" className="primary" disabled={saving} onClick={() => void save(true)}>
                   {t('Accept the quote')}
@@ -737,6 +737,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             {looksAccepted(describe, record) && (
               <p className="notice" role="status">
                 {notAcceptedText(record)}
+              </p>
+            )}
+            {isExpired(describe, record, today()) && (
+              <p className="notice warning" role="status">
+                {expiredNotice(record)}
               </p>
             )}
             {sharing && canShare && (

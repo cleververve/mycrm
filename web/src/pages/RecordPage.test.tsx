@@ -930,6 +930,21 @@ describe('RecordPage: accepting a quote', () => {
     expect(asked()?.textContent).toMatch(/1\/1\/2020, which is in the past/);
   });
 
+  it('marks an expired quote and names it in the question', async () => {
+    const until = field('valid_until', 'date', { label: 'Valid Until' });
+    await editRecord({ ...QUOTE, fields: [...QUOTE.fields, until] }, quote({ valid_until: '2020-01-01' }));
+    pick('Accepted');
+    press('Save');
+    expect(asked()?.textContent).toMatch(/valid until 1\/1\/2020 and has expired/);
+    // Срок продлили тут же — о нём больше не говорят.
+    fireEvent.change(screen.getByLabelText('Valid Until'), { target: { value: '2099-01-01' } });
+    press('Save');
+    expect(asked()?.textContent).not.toMatch(/expired/);
+    press('Keep editing');
+    press('Cancel');
+    expect((await screen.findByText(/This quote has expired: it was valid until 1\/1\/2020/)).className).toContain('warning');
+  });
+
   it('says when the status is set and nothing was created', async () => {
     await editRecord(QUOTE, quote({ is_primary: false }));
     pick('Accepted');

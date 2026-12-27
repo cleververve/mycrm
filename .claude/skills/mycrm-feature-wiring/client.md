@@ -11,6 +11,8 @@
   обе просьбы на «назад» — лишние (`listedKey`, `rowCount` = −1).
 - Новая страница — в `pages.tsx` через `onDemand`, а не обычным `import`: иначе таблица или графики попадут в первую загрузку (ловит
   `onDemand.test.tsx`). Описание объекта в памяти между страницами не держать: в нём права, а карточка ждёт его вместе с записью.
+- Строка редактора квоты — `components/QuoteLineRow.tsx`, `memo` (MC-83): новое свойство — постоянное между нажатиями клавиш, иначе снова рисуется вся
+  тысяча строк (ловит `draws only the line that is typed in`). Ответ расчёта проходит через `withKept`: равное прежнему — прежние объекты.
 - Доска: `cards` и `total` колонок меняются одним `setState`; перечитывание после отказа не должно стирать его текст (`keepError`).
 - Клиент: `toFilter` приводит значение флажка к boolean — операции без значения должны быть в
   `WITHOUT_VALUE` (`web/src/lib/filters.ts`), иначе сервер получит `value: false` и откажет.
@@ -35,7 +37,7 @@
   (флаг `shown`); вопрос об уходе показывать, только пока есть изменения; свой переход после сохранения, удаления и Cancel новой
   записи — с `leaving`; черновик из ответа строить, сохраняя `id` прежних строк, иначе всё монтируется и запрашивается заново.
 - Тексты и языки (MC-67, `docs/translations.md`): текст страницы — `t('Delete {name}?', { name })` целой фразой, константа модуля из `lib/` — `msg` и
-  `known` при показе; дата — `formatDate`, число — с `locale()`; отступы — `margin-inline-start`, а не `margin-left`. После правки: из `web/` `node scripts/texts.mjs`,
+  `known` при показе; дата — `formatDate`, сумма — `money` или `amount` с валютой (`lib/quoteLines.ts`), число — с `locale()`; отступы — `margin-inline-start`, а не `margin-left`. После правки: из `web/` `node scripts/texts.mjs`,
   перевод во все `locale/*/interface.json`, `node scripts/check-texts.mjs`; иначе красный `lib/texts.test.ts`.
 - Переведённое — только на показ. Сохранять, сравнивать, выгружать и искать по имени — по исходному: `value`, а не `label`; `standardTitle` на форме;
   `api.names(ids, signal, 'source')` для файла. Страница, где правят сами названия, — в `SOURCE_PAGES` (`lib/languages.ts`):

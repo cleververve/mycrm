@@ -197,6 +197,7 @@
  "in new records": "i nye poster",
  "internal server error": "intern serverfejl",
  "invalid column: {e}": "ugyldig kolonne: {e}",
+ "invalid after: {e}": "ugyldig after: {e}",
  "invalid filter: {message}": "ugyldigt filter: {message}",
  "issue the invoice before recording its payment": "udsted fakturaen, før du registrerer betalingen",
  "issue the invoice first": "udsted først fakturaen",

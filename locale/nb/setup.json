@@ -407,6 +407,7 @@
  "This quote is no longer a draft: its lines and prices are frozen.": "Dette tilbudet er ikke lenger et utkast: linjene og prisene er låst.",
  "The quote breaks a configuration rule: open the lines to see which.": "Tilbudet bryter en konfigurasjonsregel: åpne linjene for å se hvilken.",
  "This quote needs approval: submit it before you send it.": "Dette tilbudet må godkjennes: send det til godkjenning før du sender det.",
+ "This quote has expired. Before you accept it, check its prices and set a later Valid Until date, or make a new quote.": "Dette tilbudet er utløpt. Før du aksepterer det, må du kontrollere prisene og angi en senere dato i «Gyldig til», eller lage et nytt tilbud.",
  "The total is not the one you asked for: open the lines and change the discount.": "Totalsummen er ikke den du ba om: åpne linjene og endre rabatten.",
  "A sent quote cannot return to draft: make a copy instead.": "Et sendt tilbud kan ikke bli utkast igjen: lag heller en kopi.",
  "Some lines are not complete: open the lines and fill in what is marked.": "Noen linjer er ikke komplette: åpne linjene og fyll ut det som er merket.",

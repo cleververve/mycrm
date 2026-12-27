@@ -905,6 +905,18 @@ master-detail, сводные поля, стандартные объекты п
 - [ ] Черновики счетов работник тоже убирает сам, когда выставлять нечего: случись это в минуту выкатки, скрипт назовёт это потерей строк. Не считать
   их нельзя — это данные.
 
+## MC-83 — Экраны квоты: длинные квоты, вид сумм, срок
+
+Остаток ревью: R20261224-21, -55, -56, -57, -58, -98.
+
+- [x] Нажатие клавиши в квоте на тысячу строк рисует одну строку, а не все: загруженные строки — в `Map`, строка — `memo`.
+- [x] Суммы в квоте, заказе, счёте и расходе — в виде языка пользователя, знаков — по валюте.
+- [x] Срок «Valid Until»: заметка на карточке просроченной квоты, срок в вопросе перед принятием, готовое правило, выключенное (миграция 0097).
+- [x] Конвертация лида считает день по поясу пользователя.
+- [x] Выгрузка CSV считает записи один раз и идёт от последней прочитанной (`after`, `total=false` у списка).
+- [ ] Карточки, списки и PDF показывают у иены два знака: там знаки задаёт поле, а не валюта.
+- [ ] Количества в строках квоты, заказа и счёта — без разделителей тысяч.
+
 ## MC-75 — Панель над списком записей
 
 Просьба пользователя (2026-12-27): кнопок над списком много, и **New** стоит далеко от поиска.
@@ -1167,7 +1179,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Require three characters for suggestions, or match two-character queries by name prefix only; keep the full search for Enter.
 - Effort: S
 
-### [R20261224-21] Export CSV without recounting the selection for every page
+### [R20261224-21] Export CSV without recounting the selection for every page [RESOLVED as of 2026-12-27]
+- Status: done, MC-83: итог — один раз, на первой странице; дальше — от последней записи (ключ сортировки и Id), `docs/csv-import-export.md`
 - Severity: P3
 - Area: performance
 - Location: web/src/lib/csvExport.ts:8-9, 77-82; server/src/records.rs:732-738
@@ -1456,7 +1469,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Catch refresh failures separately: "Recorded, but the page could not be refreshed".
 - Effort: S
 
-### [R20261224-55] Use the user date in lead conversion
+### [R20261224-55] Use the user date in lead conversion [RESOLVED as of 2026-12-27]
+- Status: done, MC-83: `crm.local_date(now())` в обоих местах `leads.rs`; функции из 0014 с 0080 нет
 - Severity: P4
 - Area: functional
 - Location: server/src/leads.rs:172; migrations/0014_triggers.sql:46
@@ -1465,7 +1479,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Replace `current_date` with `crm.local_date(now())` in both places.
 - Effort: S
 
-### [R20261224-56] Do something with the quote "Valid Until" date
+### [R20261224-56] Do something with the quote "Valid Until" date [RESOLVED as of 2026-12-27]
+- Status: done, MC-83: выключенное правило (миграция 0097), заметка на карточке и срок в вопросе перед принятием
 - Severity: P4
 - Area: functional
 - Location: migrations/0041_quotes.sql:79; server/src/print/quote.typ:63
@@ -1474,7 +1489,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Ship a rule "An expired quote cannot be accepted", switched off by default, and mark expired quotes on the page.
 - Effort: S
 
-### [R20261224-57] Correct two statements in the docs that deny existing features
+### [R20261224-57] Correct two statements in the docs that deny existing features [RESOLVED as of 2026-12-27]
+- Status: done, `bundles.md` — MC-83; `reports.md` исправлен раньше, в MC-61
 - Severity: P4
 - Area: functional
 - Location: docs/reports.md:5-6; docs/bundles.md:120
@@ -1483,7 +1499,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Replace both with links to the current documents.
 - Effort: S
 
-### [R20261224-58] Use one format for money and dates
+### [R20261224-58] Use one format for money and dates [RESOLVED as of 2026-12-27]
+- Status: done, MC-83: `money` и `amount` — по языку пользователя, знаков — по валюте; даты сделаны раньше
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/lib/quoteLines.ts:627-631; web/src/lib/fields.ts:366-396; QuoteLines.tsx:509; OrderLines.tsx:182-183; InvoiceLines.tsx:95-96; Usage.tsx:131-133
@@ -1948,7 +1965,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Document the condition on dates first; then add a computed state usable in filters.
 - Effort: M
 
-### [R20261224-98] Keep typing smooth in long quotes
+### [R20261224-98] Keep typing smooth in long quotes [RESOLVED as of 2026-12-27]
+- Status: done, MC-83: `Map` загруженных строк и `memo`-строка (`QuoteLineRow.tsx`)
 - Severity: P4
 - Area: performance
 - Location: web/src/pages/QuoteLines.tsx:193-207, 302-305, 690-900; web/src/lib/quoteLines.ts:220-222

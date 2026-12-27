@@ -135,12 +135,12 @@ describe('approval of a record', () => {
 
   it('asks before a decision accepts a quote', async () => {
     mocks.recordApproval.mockResolvedValue(approval({ can_decide: true }));
-    mocks.decideApproval.mockResolvedValueOnce({ accepts: [{ id: 'R1', effective_date: '2020-01-01' }] }).mockResolvedValueOnce({ accepts: [{ id: 'R1' }] }).mockResolvedValue({ status: 'Approved' });
+    mocks.decideApproval.mockResolvedValueOnce({ accepts: [{ id: 'R1', effective_date: '2020-01-01', valid_until: '2020-02-01' }] }).mockResolvedValueOnce({ accepts: [{ id: 'R1' }] }).mockResolvedValue({ status: 'Approved' });
     show();
     await screen.findByText(/waiting for Kim/);
     click('Approve');
     click('Approve');
-    expect((await screen.findByRole('alert')).textContent).toMatch(/also accepts a quote.*1\/1\/2020, which is in the past/);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/also accepts a quote.*valid until 2\/1\/2020 and has expired.*1\/1\/2020, which is in the past/);
     expect(document.activeElement?.textContent).toBe('Go back');
     expect([onChanged.mock.calls.length, recount.mock.calls.length]).toEqual([0, 0]);
     // Поправили комментарий — вопрос снят и сам не возвращается.

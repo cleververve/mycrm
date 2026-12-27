@@ -1,9 +1,11 @@
-import type { ObjectDescribe } from '../api';
+import type { AcceptedQuote, ObjectDescribe } from '../api';
 import { t } from './i18n';
 import { QUOTE_OBJECT } from './quoteLines';
 import { formatDate } from './fields';
 
 type Values = Readonly<Record<string, unknown>>;
+/** Дни квоты, о которых говорят перед принятием; без ключа — роль поля не видит. */
+type QuoteDays = Values | AcceptedQuote;
 
 /** Значит ли статус, что квота принята: это отмечено у значения списка. */
 const accepts = (describe: ObjectDescribe, status: unknown): boolean =>
@@ -34,11 +36,32 @@ export const acceptQuestion = (count: number): string =>
   );
 
 /** То же о действии, которое принимает квоты попутно: импорте файла, решении согласующего. */
-export const alsoAccepts = (dates: readonly unknown[], today: string): string =>
+export const alsoAccepts = (quotes: readonly QuoteDays[], today: string): string =>
   t(
     '{count, plural, one {This also accepts a quote: its lines become subscriptions and an order, and it closes for changes. This cannot be undone.} other {This also accepts # quotes: their lines become subscriptions and orders, and they close for changes. This cannot be undone.}}',
-    { count: dates.length },
-  ) + startsText(dates, today);
+    { count: quotes.length },
+  ) + daysText(quotes, today);
+
+const isPast = (day: unknown, today: string): boolean => typeof day === 'string' && day !== '' && day < today;
+
+/** Предложение просрочено: последний его день прошёл, а квоту ещё не приняли. `today` — сегодня у пользователя. */
+export const isExpired = (describe: ObjectDescribe, record: Values, today: string): boolean =>
+  describe.name === QUOTE_OBJECT && record.accepted_date === null && isPast(record.valid_until, today);
+
+export const expiredNotice = (record: Values): string =>
+  t('This quote has expired: it was valid until {date}. Check its prices and set a later Valid Until date, or make a new quote.', { date: formatDate(record.valid_until) });
+
+/** К вопросу о принятии: у каких квот прошёл срок и когда начнутся новые подписки. */
+export function daysText(quotes: readonly QuoteDays[], today: string): string {
+  const expired = quotes.filter((quote) => isPast(quote.valid_until, today));
+  const late =
+    expired.length === 0
+      ? ''
+      : quotes.length === 1
+        ? ` ${t('The offer was valid until {date} and has expired: make sure that its prices still hold.', { date: formatDate(expired[0]!.valid_until) })}`
+        : ` ${t('{count, plural, one {# of them has expired: make sure that its prices still hold.} other {# of them have expired: make sure that their prices still hold.}}', { count: expired.length })}`;
+  return late + startsText(quotes.map((quote) => quote.effective_date), today);
+}
 
 /**
  * С какого дня пойдут новые подписки квоты — к вопросу о принятии. `date` — Effective Date: `undefined` — роли закрыта, пусто — день
@@ -58,7 +81,7 @@ export function startText(date: unknown, today: string): string {
 /** То же о нескольких квотах списка: говорит только о тех, у кого день уже прошёл. */
 export function startsText(dates: readonly unknown[], today: string): string {
   if (dates.length === 1) return startText(dates[0], today);
-  const past = dates.filter((date) => typeof date === 'string' && date !== '' && date < today).length;
+  const past = dates.filter((date) => isPast(date, today)).length;
   return past === 0
     ? ''
     : ` ${t(

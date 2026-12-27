@@ -34,7 +34,7 @@ it('shows the terms of a line next to the usual ones', () => {
   function Host() {
     const [draft, setDraft] = useState<UsageDraft>({});
     return (
-      <UsageTermsEditor id="L1" name="Platform" usage={usage} model="Term" draft={draft} saved={{ included_usage: 1000, usage_price: 0.05 }}
+      <UsageTermsEditor id="L1" name="Platform" usage={usage} model="Term" currency="EUR" draft={draft} saved={{ included_usage: 1000, usage_price: 0.05 }}
         shown={(f) => f !== 'usage_rollover'} disabled={() => false} invalid={null} describedBy="e" onChange={setDraft} />
     );
   }

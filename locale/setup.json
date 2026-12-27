@@ -407,6 +407,7 @@
 "This quote is no longer a draft: its lines and prices are frozen.",
 "The quote breaks a configuration rule: open the lines to see which.",
 "This quote needs approval: submit it before you send it.",
+"This quote has expired. Before you accept it, check its prices and set a later Valid Until date, or make a new quote.",
 "The total is not the one you asked for: open the lines and change the discount.",
 "A sent quote cannot return to draft: make a copy instead.",
 "Some lines are not complete: open the lines and fill in what is marked.",

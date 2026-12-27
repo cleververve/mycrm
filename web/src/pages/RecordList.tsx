@@ -32,7 +32,7 @@ import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { FilterChips, ListHeader, ListNotices } from '../components/ListParts';
 import { useAsync } from '../hooks';
-import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, startsText, wouldAccept } from '../lib/acceptance';
+import { acceptQuestion, daysText, leftUnaccepted, looksAccepted, meansAccepted, wouldAccept } from '../lib/acceptance';
 import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { gridLocaleText } from '../lib/gridLocale';
@@ -964,7 +964,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           {accepting > 0 && (
             <span role="alert">
               {acceptQuestion(accepting)}
-              {startsText(acceptingRows.map(({ base, values }) => ({ ...base, ...values }).effective_date), localDay(new Date()))}
+              {daysText(acceptingRows.map(({ base, values }) => ({ ...base, ...values })), localDay(new Date()))}
             </span>
           )}
           <span className="edit-panel-actions">

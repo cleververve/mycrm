@@ -1505,18 +1505,27 @@ pub async fn accept(
     Ok(refused)
 }
 
-/// Квоты, принятые этой транзакцией, — о них спрашивают человека, пока её ещё можно откатить: `[{"id", "effective_date"}]`.
-/// День — только у той квоты, которую пользователь видит; `seen` он видел до действия, а после мог и перестать.
+/// Квоты, принятые этой транзакцией, — о них спрашивают человека, пока её ещё можно откатить: `[{"id", "effective_date",
+/// "valid_until"}]`, срок — если он есть. Дни — только у той квоты, которую пользователь видит; `seen` он видел до действия, а после мог и перестать.
 pub async fn accepted_here(conn: &mut PgConnection, access: &Access, seen: Option<&str>) -> Result<Vec<Value>, ApiError> {
     // `accepted_date` ставит `crm.accept_quote`: время начала транзакции.
     let sql = format!(
-        "SELECT t.id::text, t.effective_date::text, coalesce(t.id = $1, false) OR {} FROM crm.quote t WHERE t.accepted_date = now() ORDER BY t.id",
+        "SELECT t.id::text, t.effective_date::text, t.valid_until::text, coalesce(t.id = $1, false) OR {} FROM crm.quote t WHERE t.accepted_date = now() ORDER BY t.id",
         Access::flag(&access.row_condition(QUOTE_OBJECT, Action::Read))
     );
-    let rows: Vec<(String, Option<String>, bool)> =
+    let rows: Vec<(String, Option<String>, Option<String>, bool)> =
         sqlx::query_as(sqlx::AssertSqlSafe(sql)).persistent(false).bind(seen).fetch_all(conn).await?;
-    let hidden = access.field_hidden(QUOTE_OBJECT, "effective_date");
-    let one = |(id, day, visible)| if visible && !hidden { json!({ "id": id, "effective_date": day }) } else { json!({ "id": id }) };
+    let shown = |name: &str| !access.field_hidden(QUOTE_OBJECT, name);
+    let one = |(id, start, until, visible): (String, Option<String>, Option<String>, bool)| {
+        let mut quote = json!({ "id": id });
+        if visible && shown("effective_date") {
+            quote["effective_date"] = json!(start);
+        }
+        if let Some(until) = until.filter(|_| visible && shown("valid_until")) {
+            quote["valid_until"] = json!(until);
+        }
+        quote
+    };
     Ok(rows.into_iter().map(one).collect())
 }
 

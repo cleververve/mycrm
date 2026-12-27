@@ -407,6 +407,7 @@
  "This quote is no longer a draft: its lines and prices are frozen.": "Ця пропозиція вже не чернетка: її рядки та ціни заблоковано.",
  "The quote breaks a configuration rule: open the lines to see which.": "Пропозиція порушує правило конфігурації: відкрийте рядки, щоб побачити яке.",
  "This quote needs approval: submit it before you send it.": "Ця пропозиція потребує погодження: надішліть її на погодження, перш ніж надсилати клієнтові.",
+ "This quote has expired. Before you accept it, check its prices and set a later Valid Until date, or make a new quote.": "Строк цієї пропозиції минув. Перш ніж прийняти її, перевірте ціни та вкажіть пізнішу дату в полі «Чинна до» або створіть нову пропозицію.",
  "The total is not the one you asked for: open the lines and change the discount.": "Підсумок не такий, як ви задали: відкрийте рядки та змініть знижку.",
  "A sent quote cannot return to draft: make a copy instead.": "Надіслану пропозицію не можна повернути в чернетку: натомість зробіть копію.",
  "Some lines are not complete: open the lines and fill in what is marked.": "Деякі рядки неповні: відкрийте їх і заповніть позначене.",

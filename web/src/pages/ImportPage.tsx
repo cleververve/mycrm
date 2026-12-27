@@ -230,12 +230,12 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     let confirmed = false;
     const ask = async (accepts: AcceptedQuote[], state: Run) => {
       // Одна квота бывает в нескольких пачках.
-      const dates = [...new Map(accepts.map((quote) => [quote.id, quote.effective_date])).values()];
+      const quotes = [...new Map(accepts.map((quote) => [quote.id, quote])).values()];
       // О квотах следующих пачек ещё не известно: согласие — и на них.
       const saved = state.done > 0 ? `${t('{count, plural, one {# row is processed already.} other {# rows are processed already.}}', { count: state.done })} ` : '';
       const rest = state.checking ? '' : ` ${t('Your answer covers the rest of the file.')}`;
       confirmed = await new Promise<boolean>((answer) => {
-        setRun({ ...state, question: { text: saved + alsoAccepts(dates, localDay(new Date())) + rest, answer } });
+        setRun({ ...state, question: { text: saved + alsoAccepts(quotes, localDay(new Date())) + rest, answer } });
       });
       return confirmed;
     };

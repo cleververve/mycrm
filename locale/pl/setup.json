@@ -407,6 +407,7 @@
  "This quote is no longer a draft: its lines and prices are frozen.": "Ta oferta nie jest już szkicem: jej pozycje i ceny są zamrożone.",
  "The quote breaks a configuration rule: open the lines to see which.": "Oferta łamie regułę konfiguracji: otwórz pozycje, aby zobaczyć którą.",
  "This quote needs approval: submit it before you send it.": "Ta oferta wymaga zatwierdzenia: prześlij ją do zatwierdzenia przed wysłaniem.",
+ "This quote has expired. Before you accept it, check its prices and set a later Valid Until date, or make a new quote.": "Ta oferta wygasła. Zanim ją przyjmiesz, sprawdź ceny i ustaw późniejszą datę w polu „Ważna do” albo utwórz nową ofertę.",
  "The total is not the one you asked for: open the lines and change the discount.": "Suma różni się od żądanej: otwórz pozycje i zmień rabat.",
  "A sent quote cannot return to draft: make a copy instead.": "Wysłanej oferty nie można przywrócić do szkicu: utwórz kopię.",
  "Some lines are not complete: open the lines and fill in what is marked.": "Niektóre pozycje są niekompletne: otwórz je i uzupełnij to, co zaznaczono.",

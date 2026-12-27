@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::Acquire;
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -734,6 +734,34 @@ impl<'a> Selection<'a> {
         Ok(self)
     }
 
+    /// Страница для того, кто читает список подряд: у каждой записи ключ порядка `_key` ([`Self::next_place`]), а с `place` — только то,
+    /// что стоит дальше этого места.
+    fn in_sequence(mut self, sort: &str, place: Option<Place>) -> Result<Self, ApiError> {
+        self.output = format!("{} || jsonb_build_object('_key', {})", self.output, self.source.sort_key(sort)?);
+        if let Some(place) = place {
+            self.binds.push(place.id);
+            let id = self.binds.len();
+            let key = place.key.map(|key| {
+                self.binds.push(key);
+                id + 1
+            });
+            self.narrowing.push_str(&format!(" AND {}", self.source.after(sort, key, id)?));
+        }
+        Ok(self)
+    }
+
+    /// Забирает у записей `_key` и называет место, после которого идёт следующая страница; `None` — эта последняя или ключ длиннее
+    /// [`MAX_KEY`].
+    fn next_place(&self, records: &mut [Value], limit: i64) -> Option<String> {
+        let mut last = None;
+        for record in records.iter_mut() {
+            let key = record.as_object_mut()?.remove("_key")?.as_str().map(str::to_string);
+            last = Some(Place { id: record["id"].as_str()?.to_string(), key, many: !self.sorted });
+        }
+        last.filter(|place| records.len() as i64 == limit && place.key.as_ref().is_none_or(|key| key.len() <= MAX_KEY))
+            .map(|place| json!(place).to_string())
+    }
+
     /// Добавляет к каждой записи ключ `_access`, как у карточки: `{"read", "edit", "delete",
     /// "share"}`. Его спрашивает список, в котором записи правятся прямо в ячейках (MC-11).
     fn with_access(mut self, obj: &ObjectMeta) -> Self {
@@ -797,9 +825,27 @@ pub struct ListParams {
     column: Option<String>,
     /// Без записей, завершённых раньше, чем столько дней назад.
     closed_days: Option<i64>,
+    /// `false` — не считать, сколько записей отобрано: счёт обходит их все, а выгрузке он нужен один раз.
+    total: Option<bool>,
+    /// Чтение списка подряд: пусто — с начала, дальше — `next` прошлого ответа (docs/csv-import-export.md).
+    after: Option<String>,
     #[serde(flatten)]
     selection: ListSelection,
 }
+
+/// Место в списке — последняя запись страницы. Ключ — каким он был в ответе: сама запись с тех пор могла и уехать, и исчезнуть.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Place {
+    id: String,
+    /// Значение, по которому список упорядочен; `null` — пустое.
+    key: Option<String>,
+    /// Отобранного много, и порядок по названию читают с индекса ([`Selection::sorted`]).
+    many: bool,
+}
+
+/// Место едет в адресе запроса: по длинному тексту следующую страницу берут через `offset`.
+const MAX_KEY: usize = 1000;
 
 /// Какие записи в списке — без порядка, страницы и колонок. Общее у списка и у счёта по колонкам доски.
 #[derive(Deserialize)]
@@ -884,6 +930,10 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let (limit, offset) = page_bounds(params.limit, params.offset)?;
     let sort = params.sort.as_deref().filter(|s| !s.is_empty()).unwrap_or("name");
+    let place: Option<Place> = match params.after.as_deref().filter(|place| !place.is_empty()) {
+        Some(place) => Some(serde_json::from_str(place).map_err(|e| ApiError::bad_request("invalid_parameter", format!("invalid after: {e}")))?),
+        None => None,
+    };
 
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
@@ -895,21 +945,34 @@ pub async fn list(
     }
     selection = selection.recent(params.closed_days, params.selection.zone())?;
     // Число записей от порядка и колонок не зависит: считается без них.
-    let total = selection.count(&mut tx).await?;
+    let total = if params.total == Some(false) { None } else { Some(selection.count(&mut tx).await?) };
+    let many = total.map_or(place.as_ref().is_some_and(|place| place.many), |total| total >= MANY);
     // Где в порядке названий стоит найденное по названию, тоже неизвестно: частое имя из конца алфавита ждало бы обхода с начала.
-    selection.sorted = total < MANY || params.selection.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+    selection.sorted = !many || params.selection.q.as_deref().is_some_and(|q| !q.trim().is_empty());
     let include: Vec<&str> = params.include.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
     let mut selection = selection.sort(&mut tx, sort).await?.include(&mut tx, &include).await?;
     if params.access == Some(true) {
         selection = selection.with_access(&obj);
     }
-    let mut records = json!(selection.fetch(&mut tx, limit, offset).await?);
+    if params.after.is_some() {
+        selection = selection.in_sequence(sort, place)?;
+    }
+    let mut records = selection.fetch(&mut tx, limit, offset).await?;
+    let next = selection.next_place(&mut records, limit);
+    let mut records = json!(records);
     if language::renames(&obj.name) {
         show_names(&mut tx, &obj, &mut records).await?;
     }
     tx.commit().await?;
 
-    Ok(Json(json!({ "records": records, "total": total, "limit": limit, "offset": offset })))
+    let mut answer = json!({ "records": records, "limit": limit, "offset": offset });
+    if let Some(total) = total {
+        answer["total"] = json!(total);
+    }
+    if params.after.is_some() {
+        answer["next"] = json!(next);
+    }
+    Ok(Json(answer))
 }
 
 /// `_shown_name` — название на языке пользователя, где оно не то, что в самой записи: в ней название правят, а в подсказках

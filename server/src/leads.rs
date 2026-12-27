@@ -147,7 +147,7 @@ async fn future_of(conn: &mut PgConnection, system: &Access, lead: &ObjectMeta, 
     let deal = values.get_mut("opportunity").expect("a target");
     deal["name"] = format!("{}-", record["company"].as_str().unwrap_or_default()).into();
     (deal["close_date"], deal["stage"]) = sqlx::query_as(
-        "SELECT to_jsonb((date_trunc('quarter', current_date) + interval '3 months' - interval '1 day')::date),
+        "SELECT to_jsonb((date_trunc('quarter', crm.local_date(now())) + interval '3 months' - interval '1 day')::date),
                 to_jsonb(coalesce((SELECT value FROM crm.picklist_value
                                     WHERE object_rel = 'crm.opportunity'::regclass AND column_name = 'stage' AND is_active
                                     ORDER BY is_default DESC, sort_order, value LIMIT 1), 'Prospecting'))",
@@ -314,7 +314,7 @@ pub async fn convert(
     } else {
         None
     };
-    let today: Value = sqlx::query_scalar("SELECT to_jsonb(current_date)").fetch_one(&mut *tx).await?;
+    let today: Value = sqlx::query_scalar("SELECT to_jsonb(crm.local_date(now()))").fetch_one(&mut *tx).await?;
     let converted = json!({
         "is_converted": true,
         "converted_date": today,

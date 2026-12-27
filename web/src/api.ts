@@ -346,9 +346,12 @@ export interface RecordTotal {
 
 export interface RecordList {
   records: RecordData[];
+  /** Сколько записей отобрано; с `total: false` в запросе этого ключа нет. */
   total: number;
   limit: number;
   offset: number;
+  /** С `after` в запросе: место, с которого идёт следующая страница; `null` — эта последняя либо дальше ведёт только `offset`. */
+  next?: string | null;
 }
 
 /** Запись в корзине. */
@@ -415,6 +418,8 @@ export interface ImportRequest {
 export interface AcceptedQuote {
   id: string;
   effective_date?: string | null;
+  /** Последний день предложения; его может и не быть. */
+  valid_until?: string;
 }
 
 /** Без `results` — пачка не сохранена: с `ask` она сначала спрашивает о квотах, которые примет. */
@@ -933,6 +938,10 @@ export interface ListQuery {
   include?: string[];
   /** У каждой записи будет `_access`: что пользователь может с ней делать (правка в ячейках списка). */
   access?: boolean;
+  /** Чтение списка подряд: `next` прошлой страницы, пусто — с начала. */
+  after?: string;
+  /** Не считать, сколько записей отобрано. */
+  total?: false;
   /**
    * Выбранное сохранённое представление (`viewParam` в `lib/views.ts`): сервер добавит к `filter` его
    * условия по полям, скрытым от пользователя (docs/field-permissions.md).
@@ -950,6 +959,8 @@ export function listParams(query: ListQuery): URLSearchParams {
   if (query.include && query.include.length > 0) params.set('include', query.include.join(','));
   if (query.access) params.set('access', 'true');
   if (query.view) params.set('view', query.view);
+  if (query.after !== undefined) params.set('after', query.after);
+  if (query.total === false) params.set('total', 'false');
   if (query.filter && query.filter.conditions.length > 0) {
     params.set('filter', JSON.stringify(query.filter));
     // Дни, в том числе сегодняшний, отсчитываются в поясе пользователя.
