@@ -500,19 +500,25 @@ pub async fn keep_going(db: PgPool, health: Health) {
                 let _ = timeout(LONGEST, more).await;
             }
         }
+        let mut whole = true;
         let plans = db.clone();
         if let Err(error) = guarded(async move { tick(&plans).await }).await {
+            whole = false;
             tracing::error!("action plans: {} ({})", error.message, error.code);
         }
         let invoices = db.clone();
         if let Err(error) = guarded(async move { crate::billing::tick(&invoices).await }).await {
+            whole = false;
             tracing::error!("billing: {} ({})", error.message, error.code);
         }
         let rates = db.clone();
         if let Err(error) = guarded(async move { crate::currencies::tick(&rates).await }).await {
+            whole = false;
             tracing::error!("roll-up totals by exchange rates: {} ({})", error.message, error.code);
         }
-        health.worker_passed();
+        if whole {
+            health.worker_passed();
+        }
     }
 }
 

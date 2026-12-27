@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 
 use crate::AppState;
 use crate::attempts::{Address, Attempts, Key};
-use crate::error::{ApiError, ApiJson};
+use crate::error::{ApiError, ApiJson, internal};
 use crate::request_log;
 use crate::tokens::{self, Program};
 use crate::web::Encrypted;
@@ -147,11 +147,6 @@ pub async fn create_session(db: &PgPool, user_id: &str) -> Result<String, ApiErr
     .execute(db)
     .await?;
     Ok(token)
-}
-
-fn internal(what: &str, err: impl std::fmt::Display) -> ApiError {
-    tracing::error!(error = %err, "{what} failed");
-    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
 }
 
 /// Сколько паролей хэшировать сразу. Хэширование намеренно дорогое (десятки миллисекунд и 19 МБ памяти): без предела

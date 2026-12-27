@@ -145,9 +145,9 @@ fn requests_carry_the_token_and_do_not_follow_redirects() {
 #[test]
 fn a_breakdown_of_the_server_shows_its_number() {
     let numbered = |body: &str| ("500 Internal Server Error", "x-request-id: 1a2b3c4d".to_string(), body.to_string());
-    let server = Server::start(vec![numbered(r#"{"error":{"code":"internal_error","message":"internal server error","request_id":"1a2b3c4d"}}"#), numbered("")]);
+    let server = Server::start(vec![numbered(r#"{"error":{"code":"internal_error","message":"internal server error","request_id":"1a2b3c4d"}}"#), numbered(""), numbered(r#"{"ok":false,"database":true}"#)]);
     let home = Home::signed_in("number", &server);
-    for code in ["internal_error", "unexpected_answer"] {
+    for code in ["internal_error", "unexpected_answer", r#""database": true"#] {
         let said = err(&home.run(&["api", "GET", "/api/me"], &[], ""));
         assert!(said.contains(code) && said.contains(r#""request_id": "1a2b3c4d""#), "{said}");
     }

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CATALOG = ROOT / "locale/messages.json"
 
 # Модули, чьи тексты людям не показывают; роли списком назначают только через CLI, а он говорит по-английски.
-INTERNAL = set("backups main migrate role_assignments script_host web".split())
+INTERNAL = set("backups health main migrate role_assignments script_host web".split())
 # Куски фраз, которые база вставляет в сообщения: в исходниках они не похожи на фразу.
 PIECES = [
     "{count} record", "{count} records", "{count} character", "{count} characters", "{count} digit", "{count} digits",
@@ -32,7 +32,7 @@ SQL = re.compile(r"\b(SELECT|INSERT|UPDATE|ALTER|CREATE|DELETE|DROP|WHERE|FROM|F
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"', re.S)
 QUERY = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|WHERE|JOIN|FROM|VALUES|EXISTS|NULL|NULLS|BETWEEN|IS|IN|NOT|AND|OR|ANY|CASE|WHEN|THEN|ELSE|END|LEFT|DESC|OVER|AS|ON|jsonb_\w+|coalesce|nullif|position)\b|::|crm\.\w|\$\{?\w|=>|\w\(\w*\{|^\(|\{\} = |\bt\.\w")
 NOISE = re.compile(r"[<>!]=|<>|\w\} = \{|\{\w*\} = |\w\.\w+\(|^SAVEPOINT|SAVEPOINT |HttpOnly|default-src|checked by|\br\.id|^unknown key|^SET LOCAL|^first_try_at|^attachment;|^r\.value|^(zero|one|two|few|many|other) \{|^any secret$|^handled before$|^the body$|^\{+\"id\"|random generator|password hashing|^insert or update$|report task|\.visibility = |^trim_scale\(|^base62: |^text/csv|^did not answer in time$|^(Credit note|Kind regards,)$|INHERITS|^forecast: |^a list view path|^(Best Case|Closed - Converted)$|^(capacity overflow|allocation error|out of memory)$|\{[^{}]*\} < ")
-LOGGED = re.compile(r"(?:expect|woken|panic!|println!|eprintln!|(?:tracing::)?(?:error|warn|info|debug)!)\([^;\"]*$")
+LOGGED = re.compile(r"(?:expect|woken|internal|panic!|println!|eprintln!|(?:tracing::)?(?:error|warn|info|debug)!)\([^;\"]*$")
 # Заголовок колонки файла для бухгалтерии: он один на всех языках.
 COLUMN = re.compile(r', \((?:[A-Z_]+|"\w+"), "\w+"\), "')
 WORDS = re.compile(r"[A-Za-z]{2,}.* .*[a-z]{2}|[a-z]{2}.* ", re.S)

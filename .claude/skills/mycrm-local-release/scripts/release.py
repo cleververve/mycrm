@@ -502,6 +502,9 @@ class Release:
             subprocess.run(['docker', 'rm', '-fv', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         say(f'Новые миграции: {", ".join(f"{v:04}" for v in added) or "нет"}. Число строк на копии:')
         show(diff)
+        # Сервер убирает эти строки и сам, но стереть их могла и миграция: решает человек.
+        if added and (fewer := [f'{t}: {diff[t][0]} → {diff[t][1]}' for t in TRANSIENT if t in diff and diff[t][1] is not None and diff[t][1] < (diff[t][0] or 0)]):
+            say(f'Внимание: с новой миграцией убыли временные строки — {", ".join(fewer)}')
         if lost(diff) and not self.args.allow_loss:
             raise Refused(f'миграция убавляет строки: {", ".join(lost(diff))}. Так задумано — повторить с --allow-loss')
         return lost(diff), versions

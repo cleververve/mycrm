@@ -64,7 +64,7 @@ pub mod record_flows;
 pub mod recycle_bin;
 pub mod reminders;
 pub mod reports;
-mod request_log;
+pub mod request_log;
 pub mod role_assignments;
 pub mod rules;
 pub mod script;

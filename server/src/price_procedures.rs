@@ -178,11 +178,7 @@ pub(crate) async fn load(conn: &mut PgConnection, active: &mut Active, sets: &[O
         active.procedures.push(Procedure { label, standard, condition, steps });
     }
     if active.procedures.last().is_none_or(|procedure| !procedure.standard) {
-        return Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "the standard price procedure is missing",
-        ));
+        return Err(crate::error::internal("pricing", "the standard price procedure is missing"));
     }
     Ok(())
 }

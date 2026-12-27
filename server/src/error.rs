@@ -162,12 +162,27 @@ impl IntoResponse for ApiError {
 
 /// Ответ с ошибкой; у 5xx в нём и номер запроса — его называют, когда жалуются.
 pub(crate) fn answer(status: StatusCode, mut error: serde_json::Value) -> Response {
-    if status.is_server_error()
+    let reason = status.is_server_error().then(|| Reason(error["code"].as_str().unwrap_or_default().to_string()));
+    if reason.is_some()
         && let Some(id) = crate::request_log::id()
     {
         error["request_id"] = id.into();
     }
-    (status, Json(json!({ "error": error }))).into_response()
+    let mut response = (status, Json(json!({ "error": error }))).into_response();
+    if let Some(reason) = reason {
+        response.extensions_mut().insert(reason);
+    }
+    response
+}
+
+/// Код ошибки 5xx — для строки журнала об ответе.
+#[derive(Clone)]
+pub(crate) struct Reason(pub String);
+
+/// Поломка сервера: причина — в журнал, а не в ответ.
+pub(crate) fn internal(what: &str, error: impl std::fmt::Display) -> ApiError {
+    tracing::error!("{what} failed: {error}");
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
 }
 
 /// JSON-тело запроса. В отличие от `axum::Json`, отвечает на негодное тело

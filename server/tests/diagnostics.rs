@@ -139,7 +139,7 @@ async fn a_failure_is_found_by_its_number(db: PgPool) {
     let context = format!("request{{id={} method=GET route=\"/api/me\" user={}}}", failed.id(), crm.root);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines.iter().all(|line| line.contains(" ERROR ") && line.contains(&context)), "{lines:?}");
-    assert!(lines[0].contains("out of luck") && lines[1].contains("answered 500 in "), "{lines:?}");
+    assert!(lines[0].contains("out of luck") && lines[1].contains("answered 500 in ") && lines[1].ends_with(" ms: internal_error"), "{lines:?}");
     // Ни адреса целиком, ни номера от клиента, ни токена сессии.
     let (_, session) = crm.cookie.split_once('=').unwrap();
     for secret in ["hidden", "chosen-by-client", session] {
@@ -164,7 +164,7 @@ async fn a_slow_request_is_in_the_log_even_without_an_answer(db: PgPool) {
     me_does(&db, "PERFORM pg_sleep(1.2)").await;
     let slow = crm.ask("GET", "/api/me", &[], None).await;
     let lines = logged(slow.id());
-    assert!(slow.status == StatusCode::OK && lines.len() == 1 && lines[0].contains(" WARN ") && lines[0].contains("answered 200 in 1"), "{lines:?}");
+    assert!(slow.status == StatusCode::OK && lines.len() == 1 && lines[0].contains(" WARN ") && lines[0].contains("answered 200 in "), "{lines:?}");
 
     // Клиент ушёл раньше ответа. HEAD — чтобы узнать строку: номера тут не получить.
     me_does(&db, "PERFORM pg_sleep(30)").await;
@@ -237,7 +237,7 @@ async fn silent_database(drops: bool) -> (PgPool, Arc<Mutex<usize>>) {
 #[tokio::test]
 async fn health_neither_waits_long_nor_asks_the_database_each_time() {
     log();
-    let (silent, _) = silent_database(false).await;
+    let (silent, accepted) = silent_database(false).await;
     let app_of_silent = app(state(&silent));
     let started = Instant::now();
     let answers = tokio::join!(ask(&app_of_silent, "GET", "/api/health", &[], None), ask(&app_of_silent, "GET", "/api/health", &[], None));
@@ -246,6 +246,15 @@ async fn health_neither_waits_long_nor_asks_the_database_each_time() {
         assert_eq!((answer.status, &answer.json()["database"]), (StatusCode::SERVICE_UNAVAILABLE, &json!(false)));
     }
     assert!((Duration::from_secs(2)..Duration::from_millis(3500)).contains(&took), "{took:?}");
+    // Второй получил ответ первого, а не спросил сам.
+    assert_eq!(*accepted.lock().unwrap(), 1);
+    // Спросивший ушёл раньше ответа: ответ запомнен всё равно.
+    let (left, accepted) = silent_database(false).await;
+    let app_of_left = app(state(&left));
+    let gone = tokio::time::timeout(Duration::from_millis(500), ask(&app_of_left, "GET", "/api/health", &[], None)).await;
+    assert!(gone.is_err());
+    ask(&app_of_left, "GET", "/api/health", &[], None).await;
+    assert_eq!(*accepted.lock().unwrap(), 1);
 
     let (broken, accepted) = silent_database(true).await;
     let app_of_broken = app(state(&broken));

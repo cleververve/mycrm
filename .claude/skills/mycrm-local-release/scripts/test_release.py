@@ -899,7 +899,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('убавляет строки: crm.session', self.release('check', 'mc-1', code=1))  # таблицы не стало вовсе
         self.commit(self.tree, [(60, 'add'), (61, 'sweep')])
         out = self.release('deploy', 'mc-1', code=0)
-        self.assertEqual(out.count('crm.session: 5 → 1'), 2, out)  # на пробе и на рабочей базе
+        self.assertEqual(out.count('  crm.session: 5 → 1'), 2, out)  # на пробе и на рабочей базе
+        self.assertIn('Внимание: с новой миграцией убыли временные строки — crm.session: 5 → 1', out)
         self.assertIn('crm.session 1', self.base())
 
     def test_a_stopped_crm_needs_its_environment(self):

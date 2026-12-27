@@ -9,9 +9,11 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::time::timeout;
+use tracing::Instrument;
 
 use crate::{AppState, action_plans};
 
+pub const PATH: &str = "/api/health";
 /// Сколько ждут базы.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Сколько верят прежнему ответу базы: спрашивают без входа, и сколько угодно раз.
@@ -21,7 +23,7 @@ const RECENT: Duration = Duration::from_secs(3 * action_plans::TICK.as_secs());
 
 #[derive(Clone, Default)]
 pub struct Health {
-    /// Когда фоновый работник закончил последний проход.
+    /// Когда фоновый работник закончил последний проход, в котором ничего не сорвалось.
     passed: Arc<Mutex<Option<Instant>>>,
     /// Когда спрашивали базу и ответила ли она.
     asked: Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>,
@@ -38,26 +40,39 @@ impl Health {
 
     /// Спрашивает один, остальные ждут его ответа. Соединение своё: пул — запросам, и занятый целиком он ещё не беда.
     async fn database(&self, db: &PgPool) -> bool {
-        let mut asked = self.asked.lock().await;
+        let mut asked = self.asked.clone().lock_owned().await;
         if let Some((at, answered)) = *asked
             && at.elapsed() < FRESH
         {
             return answered;
         }
-        let answer = async {
-            let mut own = PgConnection::connect_with(&db.connect_options()).await?;
+        let options = db.connect_options();
+        let answer = async move {
+            let mut own = PgConnection::connect_with(&options).await?;
             sqlx::query("SELECT 1").execute(&mut own).await?;
             own.close().await
         };
-        let answered = answer.await.inspect_err(|error| tracing::warn!("the database does not answer: {error}")).is_ok();
-        *asked = Some((Instant::now(), answered));
-        answered
+        // Своей задачей: спросивший уйдёт, а ответ достанется следующему.
+        let check = async move {
+            let trouble = match timeout(PATIENCE, answer).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(_) => Some(format!("no answer in {} s", PATIENCE.as_secs())),
+            };
+            // О той же беде не напоминаем: спрашивают часто.
+            if let Some(trouble) = trouble.as_ref().filter(|_| asked.is_none_or(|(_, answered)| answered)) {
+                tracing::error!("the database does not answer: {trouble}");
+            }
+            *asked = Some((Instant::now(), trouble.is_none()));
+            trouble.is_none()
+        };
+        tokio::spawn(check.in_current_span()).await.unwrap_or(false)
     }
 }
 
 /// `GET /api/health` — `{"ok", "database", "worker"}`, 200 или 503. Без входа, поэтому ни версии, ни причин.
 pub async fn show(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let database = timeout(PATIENCE, state.health.database(&state.db)).await.unwrap_or(false);
+    let database = state.health.database(&state.db).await;
     let worker = state.health.worker();
     let ok = database && worker;
     let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };

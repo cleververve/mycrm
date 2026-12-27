@@ -9,6 +9,7 @@ use mycrm_server::flowman::Flowman;
 use mycrm_server::health::Health;
 use mycrm_server::limits::{self, Limits};
 use mycrm_server::mail::Mail;
+use mycrm_server::request_log::note_panics;
 use mycrm_server::seats::Seats;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::{Client, Https, with_client};
@@ -17,6 +18,9 @@ use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 const USAGE: &str = "usage:
   mycrm-server                                 run the API server
@@ -53,8 +57,16 @@ fn main() -> ExitCode {
 /// (глубина 10) идут друг в друге. С обычными 2 МиБ переполнение роняло весь сервер.
 const STACK: usize = 8 << 20;
 
+/// Уровни — из `RUST_LOG`. В файле цвета мешают искать: их знаки стоят внутри `user=…` и `route=…`.
+fn log() {
+    let levels = env::var("RUST_LOG").ok().and_then(|levels| levels.parse::<Targets>().inspect_err(|error| eprintln!("RUST_LOG: {error}")).ok());
+    let lines = tracing_subscriber::fmt::layer().with_ansi(io::stdout().is_terminal());
+    tracing_subscriber::registry().with(lines).with(levels.unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO))).init();
+}
+
 fn start() -> ExitCode {
-    tracing_subscriber::fmt::init();
+    log();
+    note_panics();
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(STACK).build() {
         Ok(runtime) => runtime,
         Err(error) => {

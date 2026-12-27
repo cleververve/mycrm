@@ -13,7 +13,7 @@ use tracing::Instrument;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::billing::{INVOICE_LINE_OBJECT, INVOICE_OBJECT, require_invoice};
-use crate::error::{ApiError, ApiJson};
+use crate::error::{ApiError, ApiJson, internal};
 use crate::language::{self, Cache};
 use crate::mail::{Failure, Letter, addresses, foreign};
 use crate::meta::load_object;
@@ -195,7 +195,7 @@ pub async fn send(
     let letter = Letter { to, subject, body: text, files: vec![file] };
     tokio::spawn(deliver(state, user.id, id, email, letter).in_current_span())
         .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()))?
+        .map_err(|error| internal("sending an invoice", error))?
 }
 
 /// Отправляет письмо `email` и записывает, чем это кончилось.

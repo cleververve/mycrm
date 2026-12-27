@@ -15,7 +15,7 @@ use tracing::Instrument;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::billing::{ACCOUNT_OBJECT, INVOICE_LINE_OBJECT, INVOICE_OBJECT};
-use crate::error::{ApiError, ApiJson};
+use crate::error::{ApiError, ApiJson, internal};
 use crate::invoice_email::{contacts, day, failed, filled, is_partial, money, outcome, partial, recipients, unrecorded, without_hidden, words};
 use crate::language::Cache;
 use crate::mail::Letter;
@@ -341,7 +341,7 @@ pub async fn send(
     let letter = Letter { to, subject, body: text, files };
     tokio::spawn(deliver(state, user.id, reminder, ids, letter).in_current_span())
         .await
-        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()))?
+        .map_err(|error| internal("sending a reminder", error))?
 }
 
 /// Отправляет напоминание и записывает, чем это кончилось.

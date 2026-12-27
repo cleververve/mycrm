@@ -156,7 +156,7 @@ async fn import_rows(state: AppState, user: CurrentUser, object: String, body: I
     let access = Access::load(&mut tx, &user).await?;
     let described = describe_with(&mut tx, &access, &object).await?;
     let fields: Vec<ImportField> = serde_json::from_value(described["fields"].clone())
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()))?;
+        .map_err(|e| crate::error::internal("reading the fields of an import", e))?;
     let obj = load_object(&mut tx, &object).await?;
     let picklists = Picklists::load(&mut tx, &obj).await?;
     // Неизвестный базе пояс — ошибка тех строк, где есть время без пояса, а не всей пачки.

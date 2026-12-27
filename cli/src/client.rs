@@ -214,7 +214,12 @@ impl Client {
         if !status.is_success() {
             let mut body = serde_json::from_str(&text).unwrap_or(Value::Null);
             if body.get("error").is_none() {
+                // Проверка работы (`/api/health`) отвечает 503 без ошибки: её ответ и нужен.
+                let answer = body.take();
                 body = json!({ "error": { "code": "unexpected_answer", "message": "the server answered without an error body" } });
+                if !answer.is_null() {
+                    body["error"]["answer"] = answer;
+                }
                 if let Some(id) = response.headers().get("x-request-id").and_then(|id| id.to_str().ok()) {
                     body["error"]["request_id"] = id.into();
                 }

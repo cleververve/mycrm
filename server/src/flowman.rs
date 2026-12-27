@@ -199,7 +199,10 @@ pub async fn flows(State(state): State<AppState>, user: CurrentUser) -> Result<J
             let text = "Flowman does not accept the access token: it must belong to an editor or an administrator and not be expired";
             ApiError::new(StatusCode::BAD_GATEWAY, "flowman_refused", text)
         }
-        _ => ApiError::new(StatusCode::BAD_GATEWAY, "flowman_unavailable", "Flowman did not answer: check its address and that it is running"),
+        error => {
+            tracing::error!("the list of flows did not come: {error}");
+            ApiError::new(StatusCode::BAD_GATEWAY, "flowman_unavailable", "Flowman did not answer: check its address and that it is running")
+        }
     })?;
     Ok(Json(json!({ "flows": flows })))
 }
