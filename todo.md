@@ -1061,6 +1061,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-15] Set default statement and lock timeouts, and answer 503 when the database is unavailable
+- Status: in part, MC-77: недоступная база и исчерпанный пул — 503 `unavailable`, истёкший срок чтения — 503 `too_slow`, `lock_timeout` — 409 `conflict` со своим текстом; сроки по умолчанию, ожидание соединения и размер пула ждут MC-74, которая меняет соединения
 - Severity: P3
 - Area: reliability
 - Location: server/src/main.rs:60; server/src/lib.rs:253-266; server/src/records.rs:699-742; server/src/error.rs:191, 215-216
@@ -1069,7 +1070,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add default timeouts next to `without_jit` (exempt migrations and long admin DDL), shorten `acquire_timeout`, map `PoolTimedOut` / `Io` / `PoolClosed` to 503, and give 57014 its own message for reads.
 - Effort: S
 
-### [R20261224-16] Add an index for the case-insensitive name lookup used by import
+### [R20261224-16] Add an index for the case-insensitive name lookup used by import [RESOLVED as of 2026-12-27]
+- Status: done, MC-77: индекс `(lower(name), name, id)` у каждого объекта (миграция 0096), не частичный: у частичного база не берёт статистику `lower(name)` и обходит таблицу по Id. 200 строк импорта с клиентом по названию при 200 тыс. клиентов — 8,6 → 0,2–0,4 с
 - Severity: P3
 - Area: performance
 - Location: server/src/import.rs:895-903; migrations/0024_global_search.sql:101-104
@@ -1078,7 +1080,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: In `register_object` plus a backfill migration, create an index on `(lower(name), name, id) WHERE NOT is_deleted`; confirm with `EXPLAIN` on a large copy.
 - Effort: S
 
-### [R20261224-17] Stop read-only endpoints from locking the record they show
+### [R20261224-17] Stop read-only endpoints from locking the record they show [RESOLVED as of 2026-12-27]
+- Status: done, MC-77: `require_visible` у запросов, которые только показывают запись. PDF, черновик письма и напоминания записи по-прежнему ждут: суммы документа должны быть одного сохранения
 - Severity: P3
 - Area: performance
 - Location: server/src/records.rs:129-147; callers billing.rs:205, usage.rs:66, subscriptions.rs:275, quotes.rs:2130, orders.rs:47, bundles.rs:581, attributes.rs:298
@@ -1106,7 +1109,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Wrap setup, report, dashboard, import and quote pages in `lazy()`, and add gzip or brotli for JSON.
 - Effort: S
 
-### [R20261224-20] Avoid full scans for two-character global searches
+### [R20261224-20] Avoid full scans for two-character global searches [RESOLVED as of 2026-12-27]
+- Status: done, MC-77: подсказки — от трёх букв или цифр подряд, запрос короче ищет Enter (`docs/global-search.md`)
 - Severity: P3
 - Area: performance
 - Location: server/src/search.rs:22, 192-213; web/src/lib/search.ts:9-12
@@ -1240,7 +1244,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add `restart: unless-stopped` and systemd user units with an environment file (mode 0600), and let `release.py` restart the unit.
 - Effort: S
 
-### [R20261224-35] Make the default list order and quick search use an index
+### [R20261224-35] Make the default list order and quick search use an index [RESOLVED as of 2026-12-27, except "contains"]
+- Status: done, MC-77: список на 400 тыс. контактов — 132 → 40–60 мс (остаток — счёт записей), быстрый поиск — `ILIKE` по индексу поиска, две буквы и у него без индекса. Горстку отобранных база сортирует, а не ищет обходом индекса. «Contains» в `filter.rs` прежний: файл тогда правила MC-74
 - Severity: P3
 - Area: performance
 - Location: server/src/records.rs:516-523, 613-639, 706-732; server/src/source.rs:273-277; server/src/filter.rs:507-511
@@ -1371,7 +1376,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Measure one empty test first. If migrations dominate, migrate one template database per run and use `CREATE DATABASE … TEMPLATE`.
 - Effort: M
 
-### [R20261224-52] Handle SIGTERM like Ctrl-C
+### [R20261224-52] Handle SIGTERM like Ctrl-C [RESOLVED as of 2026-12-27]
+- Status: done, MC-64: SIGTERM — как Ctrl-C, начатые запросы ждут до 7 с; MC-77 добавила тест
 - Severity: P4
 - Area: reliability
 - Location: server/src/main.rs:110-112; .claude/skills/mycrm-local-release/scripts/release.py:366
@@ -1380,7 +1386,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: `select!` over `ctrl_c()` and `SignalKind::terminate()`, with a drain limit below the 30 s wait of the script.
 - Effort: S
 
-### [R20261224-53] Log printer crashes instead of blaming the template
+### [R20261224-53] Log printer crashes instead of blaming the template [RESOLVED as of 2026-12-27]
+- Status: done, MC-77: чем кончилась печать и начало её stderr — в журнале; «время или память» — только при сигнале, иначе 500
 - Severity: P4
 - Area: reliability
 - Location: server/src/print.rs:67, 94
