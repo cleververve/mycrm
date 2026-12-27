@@ -25,7 +25,9 @@ interface Props {
 export function OrderLines({ id, version, onChanged }: Props) {
   const loaded = useAsync(
     async (signal) => {
-      const describe = await api.describe(ORDER_LINE_OBJECT, signal);
+      // Описание — вместе со строками.
+      const described = api.describe(ORDER_LINE_OBJECT, signal);
+      described.catch(() => {});
       const lines: RecordData[] = [];
       for (;;) {
         const page = await api.listRecords(
@@ -36,6 +38,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
         lines.push(...page.records);
         if (page.records.length === 0 || lines.length >= page.total) break;
       }
+      const describe = await described;
       const shown = describe.fields.filter((f) => f.name === 'product_id' || f.name === 'quote_group_id');
       const ids = lookupIds(shown, lines);
       return { describe, lines, names: ids.length > 0 ? await api.names(ids, signal) : {} };

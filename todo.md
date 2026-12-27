@@ -1256,6 +1256,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 
 ### [R20261224-36] Load the record page in parallel and cache object descriptions
 - Severity: P3
+- Status: partly, MC-78: the record is requested together with its description and layout, and each related list together with its description (one wait less each); descriptions are not cached on purpose: they carry access rights, and the page waits for the record anyway
 - Area: performance
 - Location: web/src/pages/RecordPage.tsx:95-112; web/src/components/RelatedLists.tsx:25-42; server/src/meta.rs:119-262
 - Problem: The page waits for the description and layout, then the record, then names; each related list repeats the same sequence, and descriptions are never cached. A page with 10 related lists makes 30+ requests against 10 connections.

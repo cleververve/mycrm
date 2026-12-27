@@ -105,7 +105,12 @@ export function RecordPage() {
   const query = id ? '' : presetParams.toString();
   const loaded = useAsync<Loaded>(
     async (signal) => {
-      const [described, saved] = await Promise.all([api.describe(object, signal), api.getLayout(object, signal)]);
+      // Описание спрашивают каждый раз: из памяти оно показало бы прежние права, а карточку всё равно не ускорило бы — её ждут вместе с записью.
+      const [described, saved, record] = await Promise.all([
+        api.describe(object, signal),
+        api.getLayout(object, signal),
+        id ? api.getRecord(object, id, signal) : null,
+      ]);
       // Роли могут давать поле только в новых записях или только в существующих.
       const describe = describeFor(described, id ? 'edit' : 'create');
       const page = withoutUnknown(
@@ -113,7 +118,6 @@ export function RecordPage() {
         saved?.page ?? standardPage(describe, isAdmin),
         describe,
       );
-      const record = id ? await api.getRecord(object, id, signal) : null;
       const preset = record ? {} : presetFromParams(describe, new URLSearchParams(query));
       const ids = record ? lookupIds(describe.fields, [record]) : Object.values(preset);
       const names = await api.names(ids, signal);

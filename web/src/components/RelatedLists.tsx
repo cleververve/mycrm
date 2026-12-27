@@ -28,16 +28,14 @@ export function RelatedList({ item, describe, record, version = 0 }: Props) {
   const { pathname, search } = useLocation();
   const loaded = useAsync(
     async (signal) => {
+      const ask = (sort: string) =>
+        api.listRecords(object, { filter: { conditions: [{ field, op: 'eq', value: parentId }] }, limit: item.rows, sort }, signal);
+      // Вместе с описанием: порядок почти всегда годен. Не годен — скажет описание, и ответ на него не нужен.
+      const early = ask(item.sort);
+      early.catch(() => {});
       const child = await api.describe(object, signal);
-      const list = await api.listRecords(
-        object,
-        {
-          filter: { conditions: [{ field, op: 'eq', value: parentId }] },
-          limit: item.rows,
-          sort: usableSort(item.sort, child, objects),
-        },
-        signal,
-      );
+      const sort = usableSort(item.sort, child, objects);
+      const list = await (sort === item.sort ? early : ask(sort));
       const columns = listColumns(item, child);
       const names = await api.names(lookupIds(columns, list.records), signal);
       return { child, list, columns, names };

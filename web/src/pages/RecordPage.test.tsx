@@ -998,3 +998,66 @@ describe('RecordPage: totals in different currencies', () => {
     expect(await shown('hours')).not.toMatch(/USD/);
   });
 });
+
+describe('RecordPage: what it waits for', () => {
+  const TEAM: ObjectDescribe = { ...item(false), name: 'team', label: 'Team', fields: item(false).fields.slice(0, 2), child_relationships: [{ object: 'item', field: 'team_id', type: 'lookup' }] };
+  const CHILD: ObjectDescribe = { ...item(false), fields: [...item(false).fields, field('team_id', 'lookup', { label: 'Team', references: 'team' }), field('created_date', 'datetime')] };
+  const list = { records: [{ id: 'I1', name: 'Shelf', country: 'pl' }], total: 1, limit: 10, offset: 0 };
+  const show = (address: string) => {
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: [address] });
+    render(<RouterProvider router={router} />);
+    return router;
+  };
+  /** Ответ, который придёт, когда скажут. */
+  const later = <T,>(value: T) => {
+    let answer = () => {};
+    const promise = new Promise<T>((resolve) => (answer = () => resolve(value)));
+    return { promise, answer };
+  };
+
+  it('asks for the record together with the description, and for the lists together with theirs', async () => {
+    const [team, child] = [later(TEAM), later(CHILD)];
+    mocks.describe.mockImplementation((name: string) => (name === 'team' ? team : child).promise);
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue({ ...RECORD, id: 'T1' });
+    mocks.listRecords.mockResolvedValue(list);
+    show('/o/team/T1?tab=related');
+    await waitFor(() => expect(mocks.getRecord).toHaveBeenCalledWith('team', 'T1', expect.anything()));
+    team.answer();
+    await waitFor(() => expect(mocks.listRecords).toHaveBeenCalledWith('item', expect.objectContaining({ sort: 'created_date' }), expect.anything()));
+    child.answer();
+    expect(await screen.findByRole('link', { name: 'Shelf' })).toBeTruthy();
+    expect(mocks.listRecords).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for a list again when its order is no longer allowed', async () => {
+    // Поля порядка у объекта уже нет: первый запрос сервер отвергает.
+    const block = { type: 'related_list' as const, object: 'item', field: 'team_id', label: null, columns: null, sort: '-gone', rows: 10, visibility: null };
+    mocks.describe.mockImplementation(async (name: string) => (name === 'team' ? TEAM : CHILD));
+    mocks.getLayout.mockResolvedValue({ page: { template: 'one_column', regions: { main: [block] } } });
+    mocks.getRecord.mockResolvedValue({ ...RECORD, id: 'T1' });
+    mocks.listRecords.mockImplementation(async (_object: string, query: { sort: string }) => {
+      if (query.sort === '-gone') throw new ApiError(400, 'invalid_sort', 'no such field', null);
+      return list;
+    });
+    show('/o/team/T1');
+    expect(await screen.findByRole('link', { name: 'Shelf' })).toBeTruthy();
+    expect(mocks.listRecords.mock.calls.map((call) => (call[1] as { sort: string }).sort)).toEqual(['-gone', 'created_date']);
+    expect(screen.queryByText('no such field')).toBeNull();
+  });
+
+  it('takes the fields and the rights as they are now, not as they were on the previous card', async () => {
+    const now = item(false);
+    mocks.describe.mockImplementation(async () => now);
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockImplementation(async (_object: string, id: string) => ({ ...RECORD, id, name: `Record ${id}` }));
+    const router = show('/o/item/R1');
+    expect(await screen.findByText('Country')).toBeTruthy();
+    // Другой администратор переименовал поле и закрыл этой роли второе.
+    mocks.describe.mockImplementation(async () => ({ ...now, fields: now.fields.filter((f) => f.name !== 'city').map((f) => (f.name === 'country' ? { ...f, label: 'Land' } : f)) }));
+    await act(() => router.navigate('/o/item/R2'));
+    expect(await screen.findByRole('heading', { name: 'Record R2' })).toBeTruthy();
+    expect(screen.getByText('Land')).toBeTruthy();
+    expect([screen.queryByText('Country'), screen.queryByText('City')]).toEqual([null, null]);
+  });
+});

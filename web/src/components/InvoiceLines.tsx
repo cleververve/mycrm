@@ -25,7 +25,9 @@ interface Props {
 export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
   const loaded = useAsync(
     async (signal) => {
-      const describe = await api.describe(INVOICE_LINE_OBJECT, signal);
+      // Описание — вместе со строками.
+      const described = api.describe(INVOICE_LINE_OBJECT, signal);
+      described.catch(() => {});
       const lines: RecordData[] = [];
       for (;;) {
         const page = await api.listRecords(
@@ -36,7 +38,7 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
         lines.push(...page.records);
         if (page.records.length === 0 || lines.length >= page.total) break;
       }
-      return { describe, lines };
+      return { describe: await described, lines };
     },
     [invoice],
     { keep: true },
