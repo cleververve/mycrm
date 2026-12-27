@@ -380,6 +380,12 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn(Path(first).name, self.pages())
         now = os.path.realpath(self.dir / 'state/web/current')
         self.assertIn(Path(now).name, self.pages())
+        # Поменялся только сервер: прежняя страница нужна открытым вкладкам и дальше.
+        both = self.pages()
+        (self.tree / 'server/src/note.rs').write_text('// правка сервера')
+        self.commit(self.tree, OLD)
+        self.release('deploy', 'mc-1', code=0)
+        self.assertEqual(self.pages(), both)
         # Новая сборка не поднялась — возвращается прежняя, со своей страницей.
         (self.tree / 'web/page').write_text('four')
         self.commit(self.tree, OLD + [(62, 'fail-live')])

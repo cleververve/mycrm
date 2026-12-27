@@ -148,6 +148,12 @@ it('adds lines to a draft and deletes only own ones', async () => {
   expect(screen.queryByRole('button')).toBeNull();
 });
 
+it('asks for the lines without waiting for their description', async () => {
+  mocks.describe.mockReturnValue(new Promise(() => {}));
+  show(<InvoiceLines invoice={invoice()} canEdit onChanged={onChanged} />);
+  await waitFor(() => expect(mocks.listRecords).toHaveBeenCalled());
+});
+
 it('keeps a line being added when the lines cannot be read again', async () => {
   mocks.listRecords.mockResolvedValue({ records: [line('Seat')], total: 1 });
   function Host() {

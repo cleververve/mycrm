@@ -395,3 +395,15 @@ it('«назад» из карточки возвращает доску с пр
   expect(screen.getByLabelText<HTMLInputElement>('Search by name').value).toBe('Task 1');
   expect(mocks.countColumns.mock.calls.map((call) => (call[2] as ListQuery).q)).toEqual(['Task 1']);
 });
+
+it('«назад» спрашивает доску сразу с прежним фильтром', async () => {
+  const router = await opened();
+  const filter = JSON.stringify({ conditions: [{ field: 'name', op: 'contains', value: 'Task' }] });
+  await act(() => router.navigate(`/o/task?${new URLSearchParams({ q: 'Task 1', filter })}`));
+  await act(() => router.navigate('/o/task'));
+  await waitFor(() => expect(mocks.countColumns).toHaveBeenLastCalledWith('task', expect.anything(), expect.objectContaining({ q: '', filter: NO_FILTER }), expect.anything()));
+  mocks.countColumns.mockClear();
+  await act(() => router.navigate(-1));
+  await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  expect(mocks.countColumns.mock.calls.map((call) => [(call[2] as ListQuery).q, (call[2] as ListQuery).filter?.conditions.length])).toEqual([['Task 1', 1]]);
+});

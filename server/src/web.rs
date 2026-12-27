@@ -58,11 +58,11 @@ impl Client {
     /// названы по содержимому и лежат рядом — так их держит выкатка (`release.py`).
     pub fn load(dir: &Path) -> io::Result<Self> {
         let mut client = Self::read(dir)?;
+        // Соседние папки не прочитались или сборку как раз убирают: страница работает и без прежней.
         let dir = dir.canonicalize()?;
-        for entry in dir.parent().map(std::fs::read_dir).transpose()?.into_iter().flatten() {
-            let path = entry?.path();
+        for entry in dir.parent().and_then(|p| std::fs::read_dir(p).ok()).into_iter().flatten().flatten() {
+            let path = entry.path();
             let build = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
-            // Сборку могут убирать прямо сейчас: без неё страница работает.
             if let (true, Ok(before)) = (build && path != dir, Self::read(&path)) {
                 for (name, file) in before.0.into_iter().filter(|(name, _)| name.starts_with("assets/")) {
                     client.0.entry(name).or_insert(file);

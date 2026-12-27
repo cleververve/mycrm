@@ -121,9 +121,11 @@ export function useFilterModel(
 ) {
   const [shown, setShown] = useState<ShownFilter>(() => shownFilter(fromUrl, fields, mode));
   const filter = useMemo(() => shownToFilter(shown, fields), [shown, fields]);
+  const urlKey = `${mode} ${filterKey(fromUrl)}`;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const listed = useMemo(() => shownToFilter(shownFilter(fromUrl, fields, mode), fields), [urlKey, fields]);
 
   // Фильтр или способ сменился не отсюда: кнопка «назад», ссылка, сброс к представлению, шестерёнка.
-  const urlKey = `${mode} ${filterKey(fromUrl)}`;
   const [seenKey, setSeenKey] = useState(urlKey);
   if (urlKey !== seenKey) {
     setSeenKey(urlKey);
@@ -139,6 +141,8 @@ export function useFilterModel(
   return {
     shown,
     filter,
+    /** Фильтр из адреса — для запросов: поиск, порядок и страница меняются вместе с ним, а набранный опережает их на отрисовку. */
+    listed,
     change: (model: FilterModel) => apply({ ...shown, model }),
     removeChip: (chip: Chip) => apply(withoutChip(shown, chip)),
   };

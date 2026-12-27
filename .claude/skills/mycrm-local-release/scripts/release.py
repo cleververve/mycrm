@@ -349,7 +349,8 @@ class Release:
         return str(page)
 
     def keep_page(self):
-        """CRM работает с новой страницей: на неё указывает `current` — для запуска службой. Остаются она и прежняя."""
+        """CRM работает с новой страницей: на неё указывает `current` — для запуска службой. Остаются она и прежняя: из неё сервер
+        отдаёт части открытым вкладкам. Страница та же — та же и прежняя."""
         page = Path((self.next or self.env).get('CRM_WEB', ''))
         if page.parent != self.pages or not re.fullmatch(r'[0-9a-f]{16}', page.name) or not page.is_dir():
             return
@@ -357,6 +358,8 @@ class Release:
         link.unlink(missing_ok=True)
         link.symlink_to(page.name)
         os.replace(link, self.pages / 'current')
+        if str(page) == self.env.get('CRM_WEB'):
+            return
         for old in self.pages.iterdir():
             if re.fullmatch(r'[0-9a-f]{16}', old.name) and str(old) not in (str(page), self.env.get('CRM_WEB')):
                 shutil.rmtree(old)

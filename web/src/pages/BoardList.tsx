@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { api, type Board, type BoardCounts, type ListFilter, type NameMap } from '../api';
+import { api, type Board, type BoardCounts, type NameMap } from '../api';
 import { useObjects } from '../App';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -30,20 +30,22 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   const view = useMemo(() => ({ ...saved, sort: usableSort(saved.sort, available, objects) }), [saved, available, objects]);
   const url = useListParams(fields, view);
   // Строки под заголовками у доски нет: все условия — плашками и в редакторе.
-  const { shown, filter, removeChip } = useFilterModel(parseFilterParam(url.filterText, view.filter), available, 'panel', url.setFilter);
+  const { shown, filter, listed, removeChip } = useFilterModel(parseFilterParam(url.filterText, view.filter), available, 'panel', url.setFilter);
   const chips = filterChips(shown, available, []);
   const sort = usableSort(url.sort, available, objects);
   const savedView = viewParam(view);
 
   // Набор текста в условии — один запрос, а не на каждую букву; у поиска так же.
-  const filterText = filterKey(filter);
+  const filterText = filterKey(listed);
   const settled = useDebounced(filterText, 250);
-  const latest = useRef<ListFilter>(NO_FILTER);
-  if (filterText === settled) latest.current = filter;
+  const [used, setUsed] = useState({ filter: listed, q });
+  const usedKey = filterKey(used.filter);
+  // Вместе с поиском фильтр сменило «назад» или ссылка: набора нет, ждать нечего.
+  if (used.q !== q || (filterText === settled && usedKey !== filterText)) setUsed({ filter: listed, q });
   const query = useMemo(
-    () => listQuery({ view: { id: view.id }, sort, include: [], q, filter: latest.current }),
+    () => listQuery({ view: { id: view.id }, sort, include: [], q, filter: used.filter }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [view.id, sort, settled, q],
+    [view.id, sort, usedKey, q],
   );
 
   const [version, setVersion] = useState(0);

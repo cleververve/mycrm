@@ -1807,7 +1807,7 @@
  "Add {name} to the page": "{name} öğesini sayfaya ekle",
  "Add {name} to the form": "{name} öğesini forma ekle",
  "The probability of “{value}” must be a whole number from 0 to 100.": "“{value}” olasılığı 0 ile 100 arasında bir tam sayı olmalı.",
- "These are the currencies of the whole CRM: of price books, contracted prices and product costs. A currency that records use can be made inactive, but not removed.": "Bunlar tüm CRM’nin para birimleridir: fiyat listeleri, sözleşmeli fiyatlar ve ürün maliyetleri. Kayıtların kullandığı bir para birimi devre dışı bırakılabilir ama kaldırılamaz.",
+ "These are the currencies of the whole CRM: of price books, contracted prices and product costs. A currency that records use can be made inactive, but not removed.": "Bunlar tüm CRM’in para birimleridir: fiyat listeleri, sözleşmeli fiyatlar ve ürün maliyetleri. Kayıtların kullandığı bir para birimi devre dışı bırakılabilir ama kaldırılamaz.",
  "These flows are not the ones that were chosen: they are renamed or gone in Flowman, or this is another Flowman. Choose the flow again:": "Bu akışlar seçilenler değil: Flowman’de adları değişmiş, artık yoklar veya bu başka bir Flowman. Akışı yeniden seçin:",
  "The list only drives what the form offers: records keep whatever value they already have, and removing a value here does not change them.": "Liste yalnızca formun sunduğu seçenekleri belirler: kayıtlar mevcut değerlerini korur, buradan bir değeri kaldırmak onları değiştirmez.",
  "A primary quote that gets a status marked Accepted creates and changes the subscriptions of its account, and its lines are closed for good.": "Kabul edildi olarak işaretlenen bir duruma geçen birincil teklif, müşterisinin aboneliklerini oluşturur ve değiştirir; kalemleri de kalıcı olarak kapanır.",
@@ -2836,6 +2836,6 @@
  "Records with limited visibility stay closed.": "Görünürlüğü sınırlı kayıtlar kapalı kalacak.",
  "After saving, managers will have the owner's access to {object} records of their subordinates.": "Kaydettikten sonra yöneticiler, astlarının {object} kayıtlarında sahibin erişimine sahip olacak.",
  "Add this contact first, or choose none.": "Önce bu kişiyi ekleyin veya seçimi kaldırın.",
- "This part of the CRM did not load: a new version was released, or the connection was lost.": "CRM’nin bu bölümü yüklenmedi: yeni bir sürüm yayımlandı veya bağlantı kesildi.",
+ "This part of the CRM did not load: a new version was released, or the connection was lost.": "CRM’in bu bölümü yüklenmedi: yeni bir sürüm yayımlandı veya bağlantı kesildi.",
  "Reload the page": "Sayfayı yeniden yükle"
 }

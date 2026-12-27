@@ -1,4 +1,4 @@
-import { Suspense, lazy, type ComponentType } from 'react';
+import { useEffect, useState, type ComponentType } from 'react';
 
 import { t } from '../lib/i18n';
 
@@ -19,20 +19,31 @@ function NotLoaded() {
   );
 }
 
-/** Компонент `name` из модуля, который грузится, когда его впервые показывают. */
+/**
+ * Компонент `name` из модуля, который грузится, когда его впервые показывают. Не `lazy`: свою заглушку React держит не меньше 300 мс,
+ * а неудачу помнит до перезагрузки вкладки — здесь страница, открытая снова, загружается снова.
+ */
 export function onDemand<K extends string, P extends object>(load: () => Promise<Record<K, ComponentType<P>>>, name: K): ComponentType<P> {
-  const Part = lazy(() =>
-    load().then(
-      (module) => ({ default: module[name] }),
-      (error: unknown) => {
-        console.error(error);
-        return { default: NotLoaded as ComponentType<P> };
-      },
-    ),
-  ) as unknown as ComponentType<P>;
-  return (props) => (
-    <Suspense fallback={<p className="empty">{t('Loading…')}</p>}>
-      <Part {...props} />
-    </Suspense>
-  );
+  let loaded: ComponentType<P> | null = null;
+  return function OnDemand(props) {
+    const [Part, setPart] = useState<ComponentType<P> | null>(() => loaded);
+    useEffect(() => {
+      if (loaded) return;
+      let open = true;
+      load().then(
+        (module) => {
+          loaded = module[name];
+          if (open) setPart(() => module[name]);
+        },
+        (error: unknown) => {
+          console.error(error);
+          if (open) setPart(() => NotLoaded);
+        },
+      );
+      return () => {
+        open = false;
+      };
+    }, []);
+    return Part ? <Part {...props} /> : <p className="empty">{t('Loading…')}</p>;
+  };
 }

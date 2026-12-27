@@ -90,6 +90,12 @@ it('keeps what is typed when the lines cannot be read again', async () => {
   expect(typed()).toBe('6');
 });
 
+it('asks for the lines without waiting for their description', async () => {
+  mocks.describe.mockReturnValue(new Promise(() => {}));
+  render(<RouterProvider router={createMemoryRouter([{ path: '*', element: <UnsavedPage><OrderLines id="O1" version={0} onChanged={onChanged} /></UnsavedPage> }])} />);
+  await waitFor(() => expect(mocks.listRecords).toHaveBeenCalled());
+});
+
 it('saves how much of a line is fulfilled', async () => {
   await show();
   const input = screen.getByLabelText('Fulfilled: Seat') as HTMLInputElement;

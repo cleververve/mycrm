@@ -552,6 +552,73 @@ describe('RecordList: Back returns the same list', () => {
     expect(await screen.findByText('Globex 58')).toBeTruthy();
   });
 
+  it('from its last page when the records became fewer under another order', async () => {
+    const router = open('/o/contact?page=3', []);
+    await screen.findByText('Globex 100');
+    await go(router, '/o/contact?page=3&sort=phone');
+    await waitFor(() => expect(asked().at(-1)).toEqual({ q: '', offset: 100, sort: 'phone' }));
+    server = ALL.slice(0, 60);
+    await go(router, -1);
+    await waitFor(() => expect(at(router)).toBe('/o/contact?page=2'));
+    expect(await screen.findByText('Globex 58')).toBeTruthy();
+  });
+
+  it('and asks once for the first page when the filter is removed', async () => {
+    const filter = JSON.stringify({ conditions: [{ field: 'phone', op: 'is_empty' }] });
+    open(`/o/contact?${new URLSearchParams({ filter, page: '3' })}`, []);
+    await screen.findByText('Globex 100');
+    mocks.listRecords.mockClear();
+    fireEvent.click(await screen.findByRole('button', { name: /^Remove filter/ }));
+    await screen.findByText('Globex 0');
+    expect(pageQueries().map(({ offset, filter }) => [offset, filter?.conditions.length])).toEqual([[0, 0]]);
+  });
+
+  it('but asks before it leaves a page with edits, and Keep editing keeps both', async () => {
+    const router = open('/o/contact', []);
+    await screen.findByText('Globex 0');
+    await go(router, '/o/contact?page=2');
+    await screen.findByText('Globex 50');
+    fireEvent.click(within(screen.getByText('Globex 50').closest<HTMLElement>('[role="row"]')!).getByRole('button', { name: 'Edit name' }));
+    const box = await screen.findByDisplayValue('Globex 50');
+    fireEvent.change(box, { target: { value: 'Mine' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    await screen.findByText('Mine');
+    await go(router, -1);
+    await screen.findByRole('alertdialog');
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    expect([at(router), screen.queryByText('Mine') !== null]).toEqual(['/o/contact?page=2', true]);
+    await go(router, -1);
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: /^Discard/ }));
+    await screen.findByText('Globex 0');
+    expect(at(router)).toBe('/o/contact');
+  });
+
+  it('reads the page and its size from the address, and wrong ones as the usual', async () => {
+    for (const [address, limit, offset] of [['page=2&size=25', 25, 25], ['page=0', 50, 0], ['page=abc', 50, 0], ['page=2.5', 50, 0], ['size=30&page=2', 50, 50]] as const) {
+      mocks.listRecords.mockClear();
+      open(`/o/contact?${address}`, []);
+      await screen.findByText(`Globex ${offset + (offset % 2)}`);
+      expect(queries().map((q) => [q.limit, q.offset])).toEqual([[limit, offset]]);
+      cleanup();
+    }
+  });
+
+  it('from the first page after Reset and after «Clear and switch»', async () => {
+    const or = JSON.stringify({ logic: '1 OR 2', conditions: [{ field: 'phone', op: 'is_empty' }, { field: 'phone', op: 'eq', value: '5' }] });
+    let router = open(`/o/contact?${new URLSearchParams({ sort: 'phone', page: '3' })}`, []);
+    await screen.findByText('Globex 100');
+    fireEvent.click(screen.getByRole('button', { name: /^Reset/ }));
+    await waitFor(() => expect(at(router)).toBe('/o/contact'));
+    cleanup();
+    router = open(`/o/contact?${new URLSearchParams({ filters: 'panel', filter: or, page: '3' })}`, []);
+    await screen.findByText('Globex 100');
+    fireEvent.click(screen.getByRole('button', { name: 'List settings' }));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /row/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear and switch' }));
+    await screen.findByText('Globex 0');
+    expect(router.state.location.search).not.toContain('page');
+  });
+
   it('without asking about the edits when the page itself is gone after Save', async () => {
     server = ALL.slice(0, 52);
     const router = open('/o/contact?page=2', []);

@@ -35,6 +35,22 @@ it('says that a part of the previous version is gone, and leaves what is typed n
   expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Acme');
 });
 
+it('loads a part again when its page is opened again, and shows a loaded one at once', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const load = vi.fn(async () => ({ Chart: () => <p>Chart</p> }));
+  load.mockRejectedValueOnce(new TypeError('Failed to fetch dynamically imported module'));
+  const Part = onDemand(load, 'Chart');
+  render(<Part />);
+  await screen.findByRole('alert');
+  cleanup();
+  render(<Part />);
+  await screen.findByText('Chart');
+  cleanup();
+  render(<Part />);
+  expect(screen.getByText('Chart')).toBeTruthy();
+  expect(load).toHaveBeenCalledTimes(2);
+});
+
 it('the first load has no tables, charts or code editor', () => {
   const src = join(import.meta.dirname, '..');
   const packages = new Set<string>();

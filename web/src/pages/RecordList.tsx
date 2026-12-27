@@ -222,7 +222,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   );
   const url = useListParams(fields, view);
   const mode = url.filterMode;
-  const { shown, filter, change, removeChip } = useFilterModel(
+  const { shown, filter, listed: listedFilter, change, removeChip } = useFilterModel(
     parseFilterParam(url.filterText, view.filter),
     available,
     mode,
@@ -258,7 +258,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   // Поля связанных записей запрашиваются, только когда показаны; от порядка колонок запрос не зависит.
   const include = useMemo(() => visible.filter(isRelated).sort(), [visible]);
   const { pagination, setPagination } = url;
-  const listKey = `${sort} ${filterKey(filter)}`;
+  const listKey = `${sort} ${filterKey(listedFilter)}`;
   // На новый порядок или фильтр грид просит первую страницу ещё до этого эффекта, а страница уже названа в адресе: вернулись на третью.
   const listedKey = useRef(listKey);
   useLayoutEffect(() => {
@@ -460,7 +460,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   // Выбранное сохранённое представление отбирает и условиями, которых пользователь не видит:
   // оно называется в каждом запросе списка — страницы, перечитывания после Save, экспорта.
   const savedView = viewParam(view);
-  const listed = { view, sort, q: query, filter, include };
+  const listed = { view, sort, q: query, filter: listedFilter, include };
   /** О каких записях список: у другого отбора и число записей другое. */
   const selectedKey = `${savedView}|${listKey}|${query}`;
   const loadPage = async (signal?: AbortSignal) => {
@@ -474,7 +474,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       signal,
     );
     // Названия связанных записей нужны и скрытым колонкам: их могут включить.
-    const ids = new Set([...lookupIds(available, list.records), ...filterRecordIds(filter, available)]);
+    const ids = new Set([...lookupIds(available, list.records), ...filterRecordIds(listedFilter, available)]);
     const names = await api.names([...ids], signal);
     return { list, names, of: selectedKey };
   };
@@ -484,6 +484,13 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   );
   // Вернулись на четвёртую страницу: пока не известно, сколько записей, грид не должен счесть её лишней и уйти на первую.
   const rowCount = pagination.page > 0 && page.data?.of !== selectedKey ? -1 : (page.data?.list.total ?? 0);
+  // Страницы из адреса больше нет — открывается последняя. Грид просит её сам, но не всегда: новый порядок и «назад» он считает своей сменой.
+  const lastPage = Math.max(0, Math.ceil(rowCount / pagination.pageSize) - 1);
+  const beyond = page.data?.of === selectedKey && !page.loading && pagination.page > lastPage;
+  useEffect(() => {
+    if (beyond) setPagination({ page: lastPage, pageSize: pagination.pageSize });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [beyond]);
   // Представление удалили, пока список открыт: сервер его не знает, и каждый запрос с ним отвергнут.
   // Перечень перечитывается — список откроется с представления по умолчанию и скажет, что прежнего нет.
   // С несохранёнными правками остаётся ошибка: переход на другое представление их бы стёр.
