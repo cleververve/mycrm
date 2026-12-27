@@ -1,0 +1,216 @@
+# Что проверяется, откуда токен и как обновить закрепление — docs/ci.md.
+# Репозиторий публичный, а datagrid, charts и flowman — закрытые: журнал и кэш видны посторонним, и ни токена, ни кода закрытых
+# репозиториев в них быть не должно. Поэтому здесь нет ни артефактов со сборками, ни pull_request_target.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST: 1.97.0
+  # Отладочные сведения и инкрементальная сборка здесь только раздувают кэш.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # Без секретов: идут всегда, в том числе у чужих pull request. Эти две работы новый запуск не отменяет: у пропущенного push не
+  # было бы сверки миграций.
+  migrations:
+    name: Миграции
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Бывшие в main не изменены и не удалены
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 -B .github/scripts/check_migrations.py HEAD^1  # HEAD — пробное слияние, его первый родитель — main
+          else
+            python3 -B .github/scripts/check_migrations.py "$BEFORE" --merged
+          fi
+
+  scripts:
+    name: Скрипты и словари
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Сверка миграций
+        run: python3 -B .github/scripts/test_check_migrations.py
+      - name: Прогон тестов сервера
+        run: python3 -B .claude/skills/mycrm-feature-wiring/scripts/test_server_tests.py
+      - name: Выкатка
+        run: python3 -B .claude/skills/mycrm-local-release/scripts/test_release.py
+      - name: Каталог сообщений сервера свежий
+        run: python3 -B locale/messages.py --check
+      - name: Каталог текстов страницы свежий, переводы полные
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund  # соседних пакетов здесь нет: их ссылки останутся пустыми
+          node scripts/texts.mjs
+          git diff --exit-code ../locale/interface.json
+          node scripts/check-texts.mjs
+
+  cli:
+    name: CLI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: ci-cli-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST" --profile minimal --no-self-update && rustup default "$RUST"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            cli/target
+          key: cli-${{ runner.os }}-${{ env.RUST }}-${{ hashFiles('cli/Cargo.toml', 'cli/Cargo.lock') }}
+      - name: Тесты
+        working-directory: cli
+        run: cargo test --locked --no-fail-fast
+
+  # С секретом: без него — у чужих pull request его не бывает — остальное пропускается с предупреждением.
+  access:
+    name: Доступ к закрытым пакетам
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      granted: ${{ steps.token.outputs.granted }}
+    steps:
+      - id: token
+        name: Есть ли CRM_PACKAGES_TOKEN
+        env:
+          GRANTED: ${{ secrets.CRM_PACKAGES_TOKEN != '' }}
+        run: |
+          echo "granted=$GRANTED" >> "$GITHUB_OUTPUT"
+          if [ "$GRANTED" != true ]; then
+            echo '::warning title=Сервер и клиент не проверены::Нет секрета CRM_PACKAGES_TOKEN: не заведён (docs/ci.md) или это pull request из чужой копии репозитория'
+            # shellcheck disable=SC2016
+            {
+              echo '## ⚠️ Сервер и клиент НЕ проверены'
+              echo
+              echo 'Нет секрета `CRM_PACKAGES_TOKEN`: он не заведён или это pull request из чужой копии репозитория. Как завести — `docs/ci.md`.'
+              echo 'Проверены только миграции, скрипты, словари и CLI.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  server:
+    name: Сервер, доля ${{ matrix.share }} из 2
+    needs: access
+    if: needs.access.outputs.granted == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2]
+    concurrency:
+      group: ci-server-${{ matrix.share }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install "$RUST" --profile minimal --no-self-update && rustup default "$RUST"
+      # Кэш могут прочитать и чужие pull request: в нём только сторонние библиотеки. ~/.cargo/git (исходники flowman) не кэшируется.
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            server/target
+          key: server-${{ runner.os }}-${{ env.RUST }}-${{ hashFiles('server/Cargo.toml', 'server/Cargo.lock') }}
+      - name: Зависимости
+        working-directory: server
+        env:
+          CRM_PACKAGES_TOKEN: ${{ secrets.CRM_PACKAGES_TOKEN }}
+        run: ../.github/scripts/with_token.sh cargo fetch --locked
+      # Сам собирает и поднимает два PostgreSQL той же версии, что в compose.yaml. Сеть cargo уже не нужна.
+      - name: Тесты
+        env:
+          CARGO_NET_OFFLINE: true
+        run: python3 -B .claude/skills/mycrm-feature-wiring/scripts/server_tests.py --share ${{ matrix.share }}/2 --jobs 4 --parts 2
+      - id: clean
+        name: Кэш без своего кода и flowman
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.share == 1 && github.event_name == 'push'
+        working-directory: server
+        run: |
+          cargo clean --offline -p mycrm-server -p flowman-client
+          rm -rf target/server-tests
+          if grep -rlqi flowman target; then echo '::error::В кэш попал бы код flowman: не сохраняется'; exit 1; fi
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.clean.outcome == 'success'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            server/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  client:
+    name: Клиент
+    needs: access
+    if: needs.access.outputs.granted == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: ci-client-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      # Пакеты web/package.json ищет рядом с деревом: дерево — в своей папке.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mycrm
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: mycrm/web/package-lock.json
+      - name: Исходники закреплённых пакетов
+        env:
+          CRM_PACKAGES_TOKEN: ${{ secrets.CRM_PACKAGES_TOKEN }}
+        run: mycrm/.github/scripts/with_token.sh mycrm/.github/scripts/packages.sh fetch
+      - name: Сборка закреплённых пакетов
+        run: mycrm/.github/scripts/packages.sh build
+      - name: Зависимости
+        working-directory: mycrm/web
+        run: npm ci --no-audit --no-fund
+      - name: tsc и сборка
+        working-directory: mycrm/web
+        run: npm run build
+      - name: Словари
+        working-directory: mycrm/web
+        run: node scripts/check-texts.mjs
+      - name: Тесты
+        working-directory: mycrm/web
+        run: npm test

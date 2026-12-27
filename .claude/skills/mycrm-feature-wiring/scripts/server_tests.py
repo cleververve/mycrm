@@ -3,6 +3,7 @@
 
   server_tests.py                 всё: 6 минут, на перегруженной машине до 12; запускать в фоне
   server_tests.py <имя теста>…    только названные (полное имя или его последняя часть), и помеченные ignore
+  server_tests.py --share 1/3     доля: доли вместе — все тесты по одному разу; так их делит CI (docs/ci.md)
   server_tests.py --down          убрать контейнеры этого дерева
 
 Быстро он идёт потому, что миграции стоят уже в шаблоне базы: тест получает готовую копию, а не применяет их заново.
@@ -15,6 +16,7 @@ import argparse
 import ctypes
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -213,8 +215,11 @@ class Tests:
                 raise Refused(f'таких тестов нет: {", ".join(missing)}')
             chosen = {t for found in hit.values() for t in found}
             lists = {b: [t for t in tests if t in chosen] for b, tests in lists.items()}
+        share, shares = self.args.share
+        place = itertools.count()
+        lists = {b: [t for t in tests if next(place) % shares == share - 1] for b, tests in sorted(lists.items(), key=lambda item: item[0].name)}
         lanes, rest = [], []
-        for binary, tests in sorted(lists.items(), key=lambda item: item[0].name):
+        for binary, tests in lists.items():
             if not tests:
                 continue
             if binary.name == SHARED:
@@ -277,7 +282,10 @@ class Tests:
                     print(f'\nУПАЛ {p.binary.name} {name} ({p.log})\n' + '\n'.join(line[:400] for line in said.splitlines()[:10]))
         if shown > self.args.show:
             print(f'\n…и ещё {shown - self.args.show}: в журналах {self.out}')
-        print('\nИтог: ' + ('ЕСТЬ УПАВШИЕ' if bad else 'названные прошли' if self.args.names else 'всё прошло') + f' — {self.subject}')
+        good = 'названные прошли' if self.args.names else 'всё прошло'
+        if self.args.share != (1, 1):
+            good = 'доля {}/{} прошла'.format(*self.args.share)
+        print('\nИтог: ' + ('ЕСТЬ УПАВШИЕ' if bad else good) + f' — {self.subject}')
         return int(bad)
 
     def down(self):
@@ -292,11 +300,19 @@ class Tests:
         return 0
 
 
+def share(text):
+    found = re.fullmatch(r'(\d+)/(\d+)', text)
+    if not found or not 1 <= int(found[1]) <= int(found[2]):
+        raise argparse.ArgumentTypeError('доля — вида 1/3')
+    return int(found[1]), int(found[2])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('names', nargs='*', help='имена тестов; без них — все')
     p.add_argument('--tree', help='дерево mycrm (по умолчанию — то, где лежит скрипт)')
     p.add_argument('--parts', type=int, default=4, help='на сколько процессов делить api (4)')
+    p.add_argument('--share', type=share, default=(1, 1), help='какую долю тестов прогнать, например 1/3 (все)')
     p.add_argument('--jobs', type=int, default=6, help='сколько ядер отдать сборке (6)')
     p.add_argument('--show', type=int, default=15, help='сколько упавших показать с причиной (15); остальные — в журналах')
     p.add_argument('--down', action='store_true', help='убрать контейнеры этого дерева и выйти')

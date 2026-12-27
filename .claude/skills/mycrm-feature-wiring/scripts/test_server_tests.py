@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -142,6 +143,23 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(sorted(t for line in self.ran() for t in line[3:]), ['api_3', 'rules::tests::adds'])
         self.assertIn('таких тестов нет: api_33', self.go('api_3', 'api_33', code=2))
         self.assertEqual(self.ran(), [])
+
+    def test_the_shares_are_everything_once(self):
+        everything = sorted(t for tests in self.binaries.values() for t in tests)
+        for shares in (2, 3):
+            parts = []
+            for i in range(shares):
+                self.assertIn(f'доля {i + 1}/{shares} прошла', self.go('--share', f'{i + 1}/{shares}', code=0))
+                parts.append([t for line in self.ran() for t in line[3:]])
+            self.assertEqual(sorted(t for part in parts for t in part), everything)
+            self.assertLessEqual(max(map(len, parts)) - min(map(len, parts)), 1)
+        for wrong in ('0/3', '4/3', '3'):
+            self.go('--share', wrong, code=2, error='доля — вида 1/3')
+        self.assertEqual(self.ran(), [])
+
+    def test_the_database_is_the_one_of_compose(self):
+        compose = (SCRIPT.parents[4] / 'compose.yaml').read_text()
+        self.assertEqual(re.findall(r'image: (\S+)', compose), re.findall(r"^IMAGE = '(.+)'$", SCRIPT.read_text(), re.M))
 
     def test_failures_are_shown_with_the_reason(self):
         self.binary('api', 'test', {f'api_{i}': 'fail' if i in (2, 3, 7) else 'ok' for i in range(9)})
