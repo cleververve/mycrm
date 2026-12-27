@@ -16,7 +16,7 @@ use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::language::{self, ENGLISH};
 use crate::meta::load_object;
-use crate::records::require_record;
+use crate::records::{require_record, require_visible};
 use crate::{AppState, begin_as};
 
 /// Тексты самой CRM: `[интерфейс, сообщения сервера, слова документов]`.
@@ -523,7 +523,11 @@ async fn record_sources(
 ) -> Result<Vec<(String, String, Option<String>)>, ApiError> {
     let obj = load_object(conn, object).await?;
     let access = Access::load(conn, user).await?;
-    require_record(conn, &access, &obj, id, action, false).await?;
+    if action == Action::Read {
+        require_visible(conn, &access, &obj, id, action).await?;
+    } else {
+        require_record(conn, &access, &obj, id, action, false).await?;
+    }
     let columns: Vec<&str> = language::record_columns(&obj.name)
         .iter()
         .copied()

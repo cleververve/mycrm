@@ -18,7 +18,7 @@ use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::{ObjectMeta, load_object};
 use crate::picklists::Picklists;
-use crate::records::{check_reference, insert_record, mark_converted, raw_record, require_record};
+use crate::records::{check_reference, insert_record, mark_converted, raw_record, require_record, require_visible};
 use crate::rules::ClientTimeZone;
 use crate::triggers::Run;
 use crate::{AppState, begin_as};
@@ -190,7 +190,7 @@ pub async fn conversion(State(state): State<AppState>, user: CurrentUser, Path(i
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let lead = load_object(&mut tx, "lead").await?;
-    require_record(&mut tx, &access, &lead, &id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &lead, &id, Action::Read).await?;
     let system = Run::new(&user).system_access(&mut tx).await?;
     let Future { record, by_name, .. } = future_of(&mut tx, &system, &lead, &id).await?;
     let fields: Vec<Value> = lead

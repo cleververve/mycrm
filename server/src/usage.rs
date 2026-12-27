@@ -11,8 +11,8 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::meta::load_object;
-use crate::records::require_record;
 use crate::seats::Tx;
+use crate::records::require_visible;
 use crate::{AppState, begin_as};
 
 const TYPE_OBJECT: &str = "usage_type";
@@ -64,7 +64,7 @@ async fn open(state: &AppState, user: &CurrentUser, object: &str, id: &str) -> R
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, user).await?;
     let meta = load_object(&mut tx, object).await?;
-    require_record(&mut tx, &access, &meta, id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &meta, id, Action::Read).await?;
     access.require(RECORD_OBJECT, Action::Read)?;
     access.require(SUBSCRIPTION_OBJECT, Action::Read)?;
     Ok((tx, access))

@@ -457,6 +457,7 @@ async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Resu
     let access = Access::load(conn, user).await?;
     let quote = load_object(conn, QUOTE_OBJECT).await?;
     access.require(LINE_OBJECT, Action::Read)?;
+    // С блокировкой, хотя только читает: документ собирают несколько запросов, а суммы в нём должны быть одного сохранения.
     require_record(conn, &access, &quote, id, Action::Read, false).await?;
     let answer = quotes::read_quote(conn, &access, &quote, id).await?;
     let Value::Object(mut answer) = answer else { return Err(ApiError::not_found("record not found")) };

@@ -13,7 +13,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::meta::{FieldMeta, ObjectMeta, load_object};
-use crate::records::require_record;
+use crate::records::require_visible;
 use crate::{AppState, begin_as};
 
 /// Поле с набором значений.
@@ -304,7 +304,7 @@ pub async fn of_product(State(state): State<AppState>, user: CurrentUser, Path(i
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let product = load_object(&mut tx, "product").await?;
-    require_record(&mut tx, &access, &product, &id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &product, &id, Action::Read).await?;
     if access.field_hidden("product", "attribute_overrides") {
         return Err(ApiError::forbidden("your roles do not allow you to see the attributes of products"));
     }
@@ -330,7 +330,7 @@ pub async fn of_component(State(state): State<AppState>, user: CurrentUser, Path
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let component = load_object(&mut tx, OBJECT).await?;
-    require_record(&mut tx, &access, &component, &id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &component, &id, Action::Read).await?;
     if access.field_hidden(OBJECT, "attribute_overrides") {
         return Err(ApiError::forbidden("your roles do not allow you to see the attributes of bundle components"));
     }

@@ -19,7 +19,7 @@ use crate::filter::is_date;
 use crate::meta::load_object;
 use crate::price_rules::invalid;
 use crate::quotes::{self, LINE_OBJECT, MAX_LINES, QUOTE_OBJECT};
-use crate::records::require_record;
+use crate::records::{require_record, require_visible};
 use crate::rules::ClientTimeZone;
 use crate::triggers::Run;
 use crate::{AppState, begin_as};
@@ -287,7 +287,7 @@ pub async fn changes(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let subscription = load_object(&mut tx, SUBSCRIPTION_OBJECT).await?;
-    require_record(&mut tx, &access, &subscription, &id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &subscription, &id, Action::Read).await?;
     let open = |field: &str| !access.field_hidden(SUBSCRIPTION_OBJECT, field);
     let quotes = access.can(QUOTE_OBJECT, Action::Read);
     let sql = format!(

@@ -12,7 +12,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::load_object;
-use crate::records::require_record;
+use crate::records::{require_record, require_visible};
 use crate::{AppState, begin_as};
 
 pub const LINE_OBJECT: &str = "order_line";
@@ -48,8 +48,8 @@ pub async fn plans(State(state): State<AppState>, user: CurrentUser, Path(id): P
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let obj = load_object(&mut tx, PRODUCT_OBJECT).await?;
-    require_record(&mut tx, &access, &obj, &id, Action::Read, false).await?;
-    let edits = match require_record(&mut tx, &access, &obj, &id, Action::Edit, false).await {
+    require_visible(&mut tx, &access, &obj, &id, Action::Read).await?;
+    let edits = match require_visible(&mut tx, &access, &obj, &id, Action::Edit).await {
         Ok(_) => true,
         Err(e) if e.status == StatusCode::FORBIDDEN => false,
         Err(e) => return Err(e),

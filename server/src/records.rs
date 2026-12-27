@@ -144,9 +144,32 @@ pub async fn require_record(
     action: Action,
     deleted: bool,
 ) -> Result<(), ApiError> {
+    checked_record(conn, access, obj, id, action, deleted, " FOR NO KEY UPDATE OF t").await
+}
+
+/// То же для запроса, который запись не меняет: не держит её и не ждёт того, кто её сохраняет.
+pub async fn require_visible(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    id: &str,
+    action: Action,
+) -> Result<(), ApiError> {
+    checked_record(conn, access, obj, id, action, false, "").await
+}
+
+async fn checked_record(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    id: &str,
+    action: Action,
+    deleted: bool,
+    lock: &str,
+) -> Result<(), ApiError> {
     access.require(&obj.name, action)?;
     let sql = format!(
-        "SELECT {} FROM {} t WHERE t.id = $1 AND t.is_deleted = $2 AND {} FOR NO KEY UPDATE OF t",
+        "SELECT {} FROM {} t WHERE t.id = $1 AND t.is_deleted = $2 AND {}{lock}",
         Access::flag(&access.row_condition(&obj.name, action)),
         obj.table(),
         access.row_condition(&obj.name, Action::Read)

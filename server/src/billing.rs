@@ -20,7 +20,7 @@ use crate::meta::load_object;
 use crate::quote_templates::{self, Document, PdfParams};
 use crate::triggers::Run;
 use crate::rules::ClientTimeZone;
-use crate::records::{require_record, update_record};
+use crate::records::{require_record, require_visible, update_record};
 use crate::{AppState, begin_as};
 
 pub const INVOICE_OBJECT: &str = "invoice";
@@ -237,7 +237,7 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let account = load_object(&mut tx, ACCOUNT_OBJECT).await?;
-    require_record(&mut tx, &access, &account, &id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &account, &id, Action::Read).await?;
     access.require(INVOICE_OBJECT, Action::Read)?;
     let open = |object: &str, field: &str| access.can(object, Action::Read) && !access.field_hidden(object, field);
     let sql = format!(
@@ -354,6 +354,7 @@ pub async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> 
     let access = Access::load(conn, user).await?;
     let obj = load_object(conn, INVOICE_OBJECT).await?;
     access.require(INVOICE_LINE_OBJECT, Action::Read)?;
+    // С блокировкой, хотя только читает: документ собирают несколько запросов, а суммы в нём должны быть одного сохранения.
     require_record(conn, &access, &obj, id, Action::Read, false).await?;
     let ids = [id.to_string()];
     let mut invoice = quote_templates::visible(conn, &access, INVOICE_OBJECT, &ids).await?.remove(id).unwrap_or_default();

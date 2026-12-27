@@ -17,7 +17,7 @@ use crate::auth::CurrentUser;
 use crate::batch::{self, Done, Entry, Options};
 use crate::error::ApiError;
 use crate::meta::{ObjectMeta, load_object};
-use crate::records::require_record;
+use crate::records::require_visible;
 use crate::triggers::Run;
 use crate::{AppState, begin_as, quotes};
 
@@ -580,7 +580,7 @@ pub async fn of_product(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let product = load_object(&mut tx, "product").await?;
-    require_record(&mut tx, &access, &product, &id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &product, &id, Action::Read).await?;
     let mut found = offers(&mut tx, &access, &[&id], query.pricebook_id.as_deref()).await?;
     Ok(Json(match found.get_mut(&id) {
         Some(offer) => offer.take(),

@@ -26524,6 +26524,56 @@ async fn app_with(db: &PgPool, pool: sqlx::postgres::PgPoolOptions, settings: &[
     (pool, app)
 }
 
+/// Кто запись только показывает, того, кто её сохраняет, не ждёт.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn readers_do_not_wait_for_a_save(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let subscription = sell(&u, &s.deal, year(&s.seat, 9)).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let lead = u.create("root", "lead", json!({ "last_name": "Lee", "company": "Globex" })).await;
+    let product_of = async |entry: &str| u.ok("root", "GET", &format!("records/pricebook_entry/{entry}"), None).await["product_id"].as_str().unwrap().to_string();
+    let product = product_of(&s.seat).await;
+    let part = json!({ "product_id": product, "component_id": product_of(&s.setup).await, "quantity": 1 });
+    let part = u.create("root", "bundle_component", part).await;
+
+    let mut saving = db.begin().await.unwrap();
+    for object in ["account", "subscription", "quote", "lead", "product", "bundle_component"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM crm.{object} FOR NO KEY UPDATE"))).execute(&mut *saving).await.unwrap();
+    }
+    let paths = [
+        format!("accounts/{account}/billing"),
+        format!("accounts/{account}/usage"),
+        format!("subscriptions/{subscription}/usage"),
+        format!("subscriptions/{subscription}/changes"),
+        format!("quotes/{quote}/lines"),
+        format!("leads/{lead}/conversion"),
+        format!("products/{product}/attributes"),
+        format!("products/{product}/bundle"),
+        format!("products/{product}/order-plans"),
+        format!("bundle-components/{part}/attributes"),
+        format!("records/product/{product}/translations"),
+    ];
+    // Соединений — на всех: иначе вслед за одним застрявшим стояли бы и остальные.
+    let (pool, app) = app_with(&db, sqlx::postgres::PgPoolOptions::new().max_connections(20), &[]).await;
+    let mut reads = tokio::task::JoinSet::new();
+    for path in paths {
+        let (app, cookie) = (app.clone(), u.cookies["root"].clone());
+        reads.spawn(async move {
+            let uri = format!("/api/{path}");
+            let read = tokio::time::timeout(Duration::from_secs(20), call_with(&app, "GET", &uri, None, &[("cookie", &cookie)])).await;
+            read.map_or(Some(path), |(status, _, answer)| {
+                assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
+                None
+            })
+        });
+    }
+    let waiting: Vec<String> = reads.join_all().await.into_iter().flatten().collect();
+    assert!(waiting.is_empty(), "wait for the save: {waiting:#?}");
+    pool.close().await;
+    saving.rollback().await.unwrap();
+}
+
 /// База недоступна или занята — это 503, а истёкший срок и чужая блокировка называют себя сами.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_busy_database_is_not_an_internal_error(db: PgPool) {
