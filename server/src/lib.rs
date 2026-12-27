@@ -109,7 +109,7 @@ pub struct AppState {
     pub flowman: flowman::Flowman,
     /// Сколько запросов пишут разом ([`seats`]).
     pub seats: seats::Seats,
-    /// Сроки запросов, которые только читают; прочие — у соединений пула ([`limits::Limits::connect`]).
+    /// Сроки запросов, которые только читают или правят поля и объекты; прочие — у соединений пула ([`limits::Limits::connect`]).
     pub limits: limits::Limits,
 }
 

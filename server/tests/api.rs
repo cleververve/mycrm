@@ -26808,6 +26808,27 @@ async fn a_read_waits_for_a_lock_less_than_a_save(db: PgPool) {
     pool.close().await;
 }
 
+/// Правка поля ждёт замка таблицы недолго: за ней стоят все, кто открывает записи объекта.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_change_of_a_field_does_not_keep_the_readers_waiting(db: PgPool) {
+    let mut u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let other = lock_record(&db, &u, "root", "account", &acme).await;
+    let (pool, app) = on_one_connection(&db, Limits { change: Duration::from_millis(300), ..Default::default() }).await;
+    let readers = std::mem::replace(&mut u.app, app);
+    let field = json!({ "name": "extra", "label": "Extra", "type": "text", "length": 10 });
+    let change = asked(&u, "POST", "objects/account/fields", Some(field.clone()));
+    wait_for_lock(&db, &change).await;
+    u.app = readers;
+    assert_eq!(at_once(asked(&u, "GET", "records/account", None)).await.0, StatusCode::OK);
+    let (status, answer) = change.await.unwrap();
+    assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "conflict"), "{answer}");
+    assert_eq!(limits_of(&pool).await.1, "150s");
+    other.commit().await.unwrap();
+    u.ok("root", "POST", "objects/account/fields", Some(field)).await;
+    pool.close().await;
+}
+
 /// Брошенную транзакцию база закрывает сама: сохранение, которое её ждало, проходит, а её продолжение — отказ «не сделано ничего».
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn an_abandoned_transaction_lets_the_others_go(db: PgPool) {

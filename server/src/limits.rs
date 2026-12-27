@@ -20,6 +20,8 @@ pub struct Limits {
     pub read: Duration,
     /// Сколько читающий ждёт замка: правка поля запирает таблицу и от него.
     pub read_lock: Duration,
+    /// Сколько ждёт замка правка полей и объектов: за ней стоят все, кто открывает записи.
+    pub change: Duration,
     /// Сколько ждут замка остальные: сохранения и фоновая работа сервера.
     pub lock: Duration,
     /// Сколько транзакция молчит между запросами. Дольше — она брошена: база закрывает её и отпускает замки.
@@ -28,18 +30,21 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { read: Duration::from_secs(30), read_lock: CONNECTION_WAIT, lock: LOCK, idle: IDLE }
+        Self { read: Duration::from_secs(30), read_lock: CONNECTION_WAIT, change: CHANGE, lock: LOCK, idle: IDLE }
     }
 }
 
 /// Сколько ждут соединения из пула. Читающий ждёт замка не дольше: тем временем отказали бы и всем, кому не хватило соединения.
 const CONNECTION_WAIT: Duration = Duration::from_secs(10);
+/// Меньше, чем ждёт замка читающий: правка отступит, и он своё прочтёт.
+const CHANGE: Duration = Duration::from_secs(5);
 /// Перед последним в очереди к записи — сохранения на всех остальных местах, и каждое держит её, пока идёт срок его флоу и триггеров.
 const LONGEST_QUEUE: u64 = (PEOPLE + PROGRAMS - 1) as u64 * TIME_LIMIT.as_secs();
 const LOCK: Duration = Duration::from_secs(150);
 /// Законные паузы внутри транзакции — ответ флоу (5 с) и работа скрипта (срок триггеров); документ печатают и письмо шлют вне её.
 const IDLE: Duration = Duration::from_secs(60);
 
+const _: () = assert!(CHANGE.as_secs() < CONNECTION_WAIT.as_secs());
 const _: () = assert!(LOCK.as_secs() > LONGEST_QUEUE);
 const _: () = assert!(IDLE.as_secs() >= 3 * TIME_LIMIT.as_secs());
 // Кто ждёт брошенной транзакции, дождётся её конца и сохранится.
@@ -48,6 +53,15 @@ const _: () = assert!(IDLE.as_secs() < LOCK.as_secs());
 /// Выгрузки: база считает их столько, сколько нужно, и замка они ждут, как сохранения.
 const EXPORTS: [&str; 4] =
     ["/api/accounting-exports/preview", "/api/accounting-exports/{number}/{file}", "/api/group-members", "/api/role-assignments"];
+
+/// Меняют таблицы записей и запирают их целиком.
+const CHANGES: [&str; 5] = [
+    "/api/objects",
+    "/api/objects/{object}",
+    "/api/objects/{object}/fields",
+    "/api/objects/{object}/fields/{field}",
+    "/api/objects/{object}/owner",
+];
 
 impl Limits {
     /// Сроки, которые есть у каждого соединения сервера. Свои в `options` строки подключения остаются в силе.
@@ -73,20 +87,24 @@ fn milliseconds(limit: Duration) -> String {
 }
 
 tokio::task_local! {
-    static READING: Limits;
+    /// Сроки запроса к базе и ожидания замка.
+    static OWN: (Option<Duration>, Duration);
 }
 
-/// Помнит сроки запроса, который только читает, до его конца.
+/// Помнит до конца запроса его сроки, если они не те, что у соединения: он только читает или правит поля и объекты.
 pub(crate) async fn with_limits(State(limits): State<Limits>, request: Request, next: Next) -> Response {
-    if !seats::is_reader(&request) || EXPORTS.contains(&seats::path(&request)) {
-        return next.run(request).await;
-    }
-    READING.scope(limits, next.run(request)).await
+    let path = seats::path(&request);
+    let own = match seats::is_reader(&request) {
+        true if !EXPORTS.contains(&path) => (Some(limits.read), limits.read_lock),
+        false if CHANGES.contains(&path) => (None, limits.change),
+        _ => return next.run(request).await,
+    };
+    OWN.scope(own, next.run(request)).await
 }
 
 /// Срок запроса к базе и ожидания замка для этой транзакции; пусто — как у соединения.
 pub(crate) fn of_request() -> (String, String) {
-    READING.try_with(|limits| (milliseconds(limits.read), milliseconds(limits.read_lock))).unwrap_or_default()
+    OWN.try_with(|(statement, lock)| (statement.map(milliseconds).unwrap_or_default(), milliseconds(*lock))).unwrap_or_default()
 }
 
 #[cfg(test)]
