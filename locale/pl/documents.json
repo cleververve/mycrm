@@ -68,5 +68,17 @@
  "Please find attached invoice {number} for {total}.": "w załączniku przesyłamy fakturę {number} na kwotę {total}.",
  "Please find attached credit note {number} for {total}.": "w załączniku przesyłamy fakturę korygującą {number} na kwotę {total}.",
  "Please find {number} attached.": "w załączniku przesyłamy dokument {number}.",
- "Kind regards,": "Z poważaniem"
+ "Kind regards,": "Z poważaniem",
+ "Reminder: unpaid invoices": "Przypomnienie: nieopłacone faktury",
+ "Second reminder: unpaid invoices": "Drugie przypomnienie: nieopłacone faktury",
+ "Final reminder: unpaid invoices": "Ostatnie przypomnienie: nieopłacone faktury",
+ "This is a friendly reminder: the invoices below are past their due date and are not paid yet.": "uprzejmie przypominamy, że termin płatności poniższych faktur już minął, a płatność do nas jeszcze nie dotarła.",
+ "If you have already paid, please disregard this letter.": "Jeśli płatność została już dokonana, prosimy zignorować tę wiadomość.",
+ "We have already written to you about unpaid invoices. The invoices below are still open.": "pisaliśmy już do Państwa w sprawie nieopłaconych faktur. Poniższe faktury nadal nie zostały opłacone.",
+ "Please pay them in the next few days, or tell us when we can expect the payment.": "Prosimy o ich opłacenie w najbliższych dniach lub o informację, kiedy możemy spodziewać się płatności.",
+ "Despite our earlier reminders, the invoices below are still not paid.": "mimo naszych wcześniejszych przypomnień poniższe faktury nadal nie zostały opłacone.",
+ "This is our final reminder. Please pay them without delay or contact us today.": "To nasze ostatnie przypomnienie. Prosimy o niezwłoczne ich opłacenie lub o kontakt z nami jeszcze dziś.",
+ "Total due: {total}.": "Razem do zapłaty: {total}.",
+ "The invoices are attached.": "Faktury znajdują się w załączniku.",
+ "{number}: {balance}, due on {due_date}": "{number}: {balance}, termin płatności: {due_date}"
 }

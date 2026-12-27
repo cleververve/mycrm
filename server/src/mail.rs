@@ -25,7 +25,7 @@ use crate::error::ApiError;
 const TLS_PORT: u16 = 465;
 /// Соединение, шифрование и вход.
 const CONNECTING: Duration = Duration::from_secs(40);
-const SENDING: Duration = Duration::from_secs(120);
+const SENDING: Duration = Duration::from_secs(200);
 
 /// Настроена ли почта и как. Ошибка в настройке запуску CRM не мешает: её покажет страница биллинга.
 #[derive(Clone, Default)]
@@ -43,8 +43,8 @@ pub struct Letter {
     pub to: Vec<Address>,
     pub subject: String,
     pub body: String,
-    /// Имя файла и PDF.
-    pub file: (String, Vec<u8>),
+    /// Имена файлов и PDF.
+    pub files: Vec<(String, Vec<u8>)>,
 }
 
 /// Чем кончилась неудачная отправка; текст — слова почтового сервера.
@@ -124,12 +124,11 @@ impl Server {
         for to in letter.to {
             message = message.to(Mailbox::new(None, to));
         }
-        let (name, pdf) = letter.file;
-        message.message_id(Some(format!("<{id}@{}>", self.from.email.domain()))).date_now().multipart(
-            MultiPart::mixed()
-                .singlepart(SinglePart::plain(letter.body))
-                .singlepart(Attachment::new(name).body(pdf, ContentType::parse("application/pdf").expect("a known type"))),
-        )
+        let text = MultiPart::mixed().singlepart(SinglePart::plain(letter.body));
+        let parts = letter.files.into_iter().fold(text, |parts, (name, pdf)| {
+            parts.singlepart(Attachment::new(name).body(pdf, ContentType::parse("application/pdf").expect("a known type")))
+        });
+        message.message_id(Some(format!("<{id}@{}>", self.from.email.domain()))).date_now().multipart(parts)
     }
 
     /// Соединение, по которому уже можно слать. До пароля дело доходит, только когда оно зашифровано; без шифрования — лишь на

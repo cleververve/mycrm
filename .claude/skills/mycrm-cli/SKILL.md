@@ -191,6 +191,11 @@ mycrm api POST /api/approvals/<запрос>/reassign --body '{"level": 1, "user
 `mycrm accounting export --from … --to … --dir …` (`docs/accounting-export.md`). Сначала `--dry-run`: `earlier` — забытое до периода, спросить,
 включать ли его. Второй раз то же не выгрузится. `take-back` — только когда пользователь подтвердил, что файлы в бухгалтерию не загружали.
 
+## Кто просрочил оплату
+
+`mycrm api GET /api/overdue`, письмо клиенту до отправки — `GET /api/accounts/<Id>/reminder` (`docs/reminders.md`). `POST` туда же отправляет письмо
+клиенту: только когда пользователь одобрил текст и адресатов. Молчать о счёте до срока — `remind_after` и `remind_note` счёта.
+
 ## Остальное — `mycrm api`
 
 `mycrm api <МЕТОД> /api/… [--body '…' | @файл | -]`. Маршруты — `server/src/lib.rs`, контракты — `docs/`.

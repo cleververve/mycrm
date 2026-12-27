@@ -24226,6 +24226,170 @@ async fn an_invoice_is_emailed(db: PgPool) {
     }
 }
 
+/// Одно письмо обо всех просроченных счетах клиента, ступень за ступенью; счёт на паузе в него не попадает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_account_is_reminded_of_what_is_overdue(db: PgPool) {
+    let mut u = Users::new(&db, &["root", "dana"]).await;
+    let (_, account) = subscriber(&u).await;
+    let mut ids = Vec::new();
+    for amount in [100.0, 50.0, 7.0, 3.0] {
+        let id = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+        u.create("root", "invoice_line", json!({ "invoice_id": id, "description": "Work", "quantity": 1, "unit_price": amount })).await;
+        issue(&u, &id).await;
+        ids.push(id);
+    }
+    // Последний ещё не просрочен.
+    for (id, days) in ids.iter().zip([30, 10, 5]) {
+        let due = sql_text(&db, &format!("SELECT (crm.local_date(now()) - {days})::text")).await;
+        u.ok("root", "PATCH", &format!("records/invoice/{id}"), Some(json!({ "due_date": due }))).await;
+    }
+    let path = format!("accounts/{account}/reminder");
+    // Кто счетов не меняет, тот видит должников, но не пишет им.
+    let read = u.ok("dana", "GET", "overdue", None).await;
+    assert_eq!((&read["may_remind"], &read["total"]), (&json!(false), &json!(1)));
+    assert_eq!(u.ok("dana", "GET", &format!("accounts/{account}/billing"), None).await["may_remind"], false);
+    u.refused("dana", "GET", &path, None, "forbidden").await;
+    assert_eq!(u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await["may_remind"], true);
+    let listed = u.ok("root", "GET", "overdue", None).await;
+    let first = &listed["accounts"][0];
+    assert_eq!((&listed["total"], &first["name"], &first["invoices"], &first["paused"], &first["days"], &first["last"]), (&json!(1), &json!("Acme"), &json!(3), &json!(0), &json!(30), &Value::Null), "{listed}");
+    assert_eq!((first["debts"][0]["currency"].as_str().unwrap(), first["debts"][0]["amount"].as_str().unwrap().parse::<f64>().unwrap()), ("EUR", 157.0));
+
+    // Какой сегодня день, решает пояс биллинга, а не того, кто смотрит: между этими поясами всегда больше суток.
+    let last = format!("records/invoice/{}", ids[3]);
+    let due = u.ok("root", "GET", &last, None).await["due_date"].clone();
+    let west = sql_text(&db, "SELECT (now() AT TIME ZONE 'Etc/GMT+12')::date::text").await;
+    u.ok("root", "PATCH", &last, Some(json!({ "due_date": west }))).await;
+    for (zone, late) in [("Etc/GMT+12", 3), ("Pacific/Kiritimati", 4)] {
+        sqlx::query("UPDATE crm.billing_settings SET time_zone = $1").bind(zone).execute(&db).await.unwrap();
+        assert_eq!(u.ok("root", "GET", "overdue", None).await["accounts"][0]["invoices"], late, "{zone}");
+    }
+    sqlx::query("UPDATE crm.billing_settings SET time_zone = NULL").execute(&db).await.unwrap();
+    u.ok("root", "PATCH", &last, Some(json!({ "due_date": due }))).await;
+
+    // Пауза — у выставленного счёта; до её конца он стоит отдельно.
+    u.ok("root", "PATCH", &format!("records/invoice/{}", ids[2]), Some(json!({ "remind_after": "2999-01-01", "remind_note": "Disputes it" }))).await;
+    u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "invoice_email": "pay@acme.test", "language": "uk" }))).await;
+    let first = u.ok("root", "GET", "overdue", None).await["accounts"][0].clone();
+    assert_eq!((&first["paused"], &first["paused_until"]), (&json!(1), &json!("2999-01-01")));
+    let draft = u.ok("root", "GET", &path, None).await;
+    assert_eq!((&draft["step"], &draft["to"], &draft["chosen"], &draft["from"]), (&json!(1), &json!("pay@acme.test"), &json!([ids[0], ids[1]]), &Value::Null), "{draft}");
+    let body = draft["body"].as_str().unwrap();
+    assert!(body.contains("INV-000001") && body.contains("INV-000002") && !body.contains("INV-000003") && body.contains("150,00 EUR"), "{body}");
+    assert!(!body.contains("Total") && !body.contains("due on") && !body.contains('{'), "{body}");
+    let paused = &draft["invoices"][2];
+    assert_eq!((&paused["is_paused"], &paused["remind_note"], &paused["days"]), (&json!(true), &json!("Disputes it"), &json!(5)), "{draft}");
+    let one = u.ok("root", "GET", &format!("{path}?step=3&invoices={}", ids[1]), None).await;
+    assert_eq!((&one["step"], &one["next_step"], &one["chosen"]), (&json!(3), &json!(1), &json!([ids[1]])));
+    assert_ne!(one["subject"], draft["subject"]);
+    assert_eq!(u.ok("root", "GET", &format!("{path}?invoices="), None).await["chosen"], json!([]));
+
+    // Свои слова ступени.
+    let templates = u.ok("root", "GET", "quote-templates", None).await;
+    let mut own = templates["templates"].as_array().unwrap().iter().find(|t| t["document"] == "invoice").unwrap().clone();
+    let template = own["id"].as_str().unwrap().to_string();
+    for key in ["id", "has_logo", "last_modified_date", "last_modified_by"] { own.as_object_mut().unwrap().remove(key); }
+    own["reminders"][1] = json!({ "subject": "{company} to {account}", "body": "{total}:\n{invoices}" });
+    own["seller"] = json!("Our Company");
+    u.ok("root", "PUT", &format!("quote-templates/{template}"), Some(own.clone())).await;
+    // Прежний клиент API о напоминаниях не знает и не стирает их.
+    let mut old = own.clone();
+    old.as_object_mut().unwrap().remove("reminders");
+    assert_eq!(u.ok("root", "PUT", &format!("quote-templates/{template}"), Some(old)).await["reminders"], own["reminders"]);
+    // Текст перевели, а потом очистили: письмо — стандартное, а не прежний перевод.
+    sqlx::query("INSERT INTO crm.translation (language, kind, owner, part, source, text) VALUES ('uk', 'template', $1, 'reminder_3_subject', 'Mine', 'Мій')").bind(&template).execute(&db).await.unwrap();
+    let standard = u.ok("root", "GET", &format!("{path}?step=3"), None).await;
+    assert!(standard["subject"].as_str().unwrap().starts_with("Останнє"), "{standard}");
+    own["reminders"][2]["subject"] = json!("a\nb");
+    assert_eq!(u.refused("root", "PUT", &format!("quote-templates/{template}"), Some(own), "invalid_body").await, "reminder_3_subject");
+    let second = u.ok("root", "GET", &format!("{path}?step=2"), None).await;
+    assert_eq!(second["subject"], "Our Company to Acme");
+    assert!(second["body"].as_str().unwrap().starts_with("150,00 EUR:\nINV-000001"), "{second}");
+
+    let letter = |to: &str, subject: &str, step: u8, invoices: &[(&str, &str)], after: Value| {
+        let invoices: Vec<Value> = invoices.iter().map(|(id, balance)| json!({ "id": id, "balance": balance })).collect();
+        json!({ "to": to, "subject": subject, "body": "Text", "step": step, "invoices": invoices, "after": after })
+    };
+    let (a, b, c) = (ids[0].as_str(), ids[1].as_str(), ids[2].as_str());
+    let both = [(a, "100.0"), (b, "50")];
+    u.refused("root", "POST", &path, Some(letter("pay@acme.test", "Hi", 1, &both, Value::Null)), "mail_not_configured").await;
+    let (port, taken) = fake_mail_server().await;
+    u.app = with_mail(&db, port, "pass");
+    for (field, wrong) in [("step", letter("a@x.test", "Hi", 4, &both, Value::Null)), ("invoices", letter("a@x.test", "Hi", 1, &[], Value::Null)), ("invoices", letter("a@x.test", "Hi", 1, &[(a, "100"), (a, "100")], Value::Null)), ("to", letter("Ann", "Hi", 1, &both, Value::Null))] {
+        assert_eq!(u.refused("root", "POST", &path, Some(wrong), "validation_failed").await, field);
+    }
+    // На паузе, с другим остатком и ещё не просроченный.
+    for wrong in [(c, "7"), (a, "99"), (ids[3].as_str(), "3")] {
+        u.refused("root", "POST", &path, Some(letter("a@x.test", "Hi", 1, &[wrong], Value::Null)), "reminder_changed").await;
+    }
+    let (_, refused) = u.call("root", "POST", &path, Some(letter("nobody@acme.test", "Hi", 1, &both, Value::Null))).await;
+    assert_eq!(refused["error"]["message"], "the reminder was not sent: 550 5.1.1 no such user", "{refused}");
+    // Неудача следующей ступени не приближает.
+    let draft = u.ok("root", "GET", &path, None).await;
+    assert_eq!((&draft["step"], &draft["emails"][0]["status"]), (&json!(1), &json!("failed")));
+    let failed = draft["emails"][0]["id"].clone();
+
+    // Двое сразу — одно письмо, в нём оба счёта.
+    let one = || u.call("root", "POST", &path, Some(letter("pay@acme.test", "Hi", 1, &both, failed.clone())));
+    let (x, y) = tokio::join!(one(), one());
+    let code = |answer: &(StatusCode, Value)| if answer.0.is_success() { String::new() } else { error_code(&answer.1).to_string() };
+    let mut codes = [code(&x), code(&y)];
+    codes.sort();
+    assert_eq!(codes, ["", "already_reminded"], "{x:?} {y:?}");
+    let letters = taken.lock().unwrap().clone();
+    assert_eq!(letters.len(), 1);
+    for part in ["filename=\"INV-000001.pdf\"", "filename=\"INV-000002.pdf\""] { assert!(letters[0].contains(part), "{part}"); }
+    assert!(!letters[0].contains("INV-000003"));
+    let reminded = |id: &str| { let (u, id) = (&u, id.to_string()); async move { u.ok("root", "GET", &format!("records/invoice/{id}"), None).await["reminded_date"].is_string() } };
+    assert!(reminded(a).await && reminded(b).await && !reminded(c).await);
+    u.refused("root", "PATCH", &format!("records/invoice/{a}"), Some(json!({ "reminded_date": null })), "read_only_field").await;
+    let draft = u.ok("root", "GET", &path, None).await;
+    assert_eq!((&draft["step"], &draft["invoices"][0]["reminders"], &draft["emails"][0]["invoices"]), (&json!(2), &json!(1), &json!(["INV-000001", "INV-000002"])), "{draft}");
+    assert_eq!(u.ok("root", "GET", "overdue", None).await["accounts"][0]["last"]["step"], 1);
+    // Повтор первой ступени — не вторая, а после последней вторую не предлагают.
+    for (step, next) in [(1, 2), (3, 3)] {
+        sqlx::query("WITH r AS (INSERT INTO crm.payment_reminder (account_id, step, status, recipients, subject, body) VALUES ($1, $2, 'sent', '{x@x.test}', 'S', 'B') RETURNING id)
+                     INSERT INTO crm.payment_reminder_invoice SELECT id, $3, 1 FROM r").bind(&account).bind(step as i16).bind(a).execute(&db).await.unwrap();
+        assert_eq!(u.ok("root", "GET", &path, None).await["next_step"], next);
+    }
+    sqlx::query("DELETE FROM crm.payment_reminder WHERE subject = 'S'").execute(&db).await.unwrap();
+
+    // Заплатили — и о счёте не напоминают; пауза кончилась — напоминают снова, с первой ступени.
+    u.create("root", "payment", json!({ "invoice_id": a, "amount": 100, "paid_on": sql_text(&db, "SELECT crm.local_date(now())::text").await })).await;
+    u.refused("root", "POST", &path, Some(letter("pay@acme.test", "Hi", 2, &both, draft["emails"][0]["id"].clone())), "reminder_changed").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{c}"), Some(json!({ "remind_after": sql_text(&db, "SELECT crm.local_date(now())::text").await }))).await;
+    let draft = u.ok("root", "GET", &path, None).await;
+    assert_eq!((&draft["chosen"], &draft["step"]), (&json!([b, c]), &json!(2)));
+    assert_eq!(u.ok("root", "GET", &format!("{path}?invoices={c}"), None).await["step"], 1);
+
+    // Кому не видны суммы, тот о долге не узнает; кому не виден адрес — не узнает его из прежних писем; без строк счёта письма не отправить.
+    let clerk = u.give_role("dana", "Clerk", json!({ "account": { "read": true, "view_all": true }, "contact": full(), "invoice": { "read": true, "edit": true, "delete": true, "view_all": true, "modify_all": true } })).await;
+    let (_, refused) = u.call("dana", "GET", &path, None).await;
+    assert_eq!(refused["error"]["message"], "your roles do not allow you to view Invoice Line records", "{refused}");
+    sqlx::query("INSERT INTO crm.object_permission (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all) VALUES ($1, 'crm.invoice_line'::regclass, true, false, false, false, true, false) ON CONFLICT (role_id, object_rel) DO UPDATE SET can_read = true, view_all = true").bind(&clerk).execute(&db).await.unwrap();
+    // Видит один счёт из двух: чужое письмо о них — без текста, и второй в нём не назван.
+    u.share("invoice", "private").await;
+    sqlx::query("UPDATE crm.object_permission SET view_all = false, modify_all = false WHERE role_id = $1 AND object_rel = 'crm.invoice'::regclass").bind(&clerk).execute(&db).await.unwrap();
+    let dana = sql_text(&db, "SELECT id::text FROM crm.app_user WHERE username = 'dana'").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{b}"), Some(json!({ "owner_id": dana }))).await;
+    let seen = u.ok("dana", "GET", &path, None).await;
+    assert_eq!((&seen["chosen"], &seen["emails"][0]["invoices"], &seen["emails"][0]["subject"], &seen["emails"][0]["body"]), (&json!([b]), &json!(["INV-000002"]), &Value::Null, &Value::Null), "{seen}");
+    sqlx::query("UPDATE crm.object_permission SET view_all = true, modify_all = true WHERE role_id = $1 AND object_rel = 'crm.invoice'::regclass").bind(&clerk).execute(&db).await.unwrap();
+    sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1 AND column_name IN ('invoice_email', 'remind_note')").bind(&clerk).execute(&db).await.unwrap();
+    let seen = u.ok("dana", "GET", &path, None).await;
+    assert_eq!((&seen["to"], &seen["emails"][0]["recipients"], &seen["emails"][0]["subject"], &seen["invoices"][1]["remind_note"]), (&Value::Null, &json!([]), &json!("Hi"), &Value::Null), "{seen}");
+    // Закрытое в строках — тоже неполный счёт.
+    sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1 AND object_rel = 'crm.invoice_line'::regclass AND column_name = 'amount'").bind(&clerk).execute(&db).await.unwrap();
+    let seen = u.ok("dana", "GET", &path, None).await;
+    assert_eq!(seen["is_partial"], true);
+    let one = letter("pay@acme.test", "Hi", 2, &[(b, "50")], seen["emails"][0]["id"].clone());
+    u.app = with_mail(&db, port, "pass");
+    u.refused("dana", "POST", &path, Some(one), "forbidden").await;
+    sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1 AND column_name = 'balance'").bind(&clerk).execute(&db).await.unwrap();
+    u.refused("dana", "GET", &path, None, "forbidden").await;
+    u.refused("dana", "GET", "overdue", None, "forbidden").await;
+}
+
 /// CSV без BOM построчно, без колонок Id.
 async fn export_file(u: &Users, who: &str, number: &Value, file: &str) -> Vec<String> {
     let request = Request::builder().uri(format!("/api/accounting-exports/{number}/{file}")).header("cookie", &u.cookies[who]).body(Body::empty()).unwrap();
@@ -25266,7 +25430,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     // Сервер и клиент знают одни и те же страницы.
     let client = include_str!("../../web/src/lib/apps.ts");
     let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
-    assert_eq!(pages.len(), 16);
+    assert_eq!(pages.len(), 17);
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }

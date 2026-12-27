@@ -1160,5 +1160,14 @@
  "the server is another one: enter its access token": "det er en anden server: angiv dens adgangstoken",
  "the token must have 16 to 500 characters, without spaces": "tokenet skal have 16 til 500 tegn uden mellemrum",
  "too many saves are waiting for flows: try again in a few seconds": "for mange lagringer venter på flows: prøv igen om et par sekunder",
- "url, secret and token must be text": "url, secret og token skal være tekst"
+ "url, secret and token must be text": "url, secret og token skal være tekst",
+ "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "en mail kan højst påminde om {MAX_INVOICES} fakturaer: send en til om resten",
+ "a reminder is the first, the second or the last one: 1, 2 or 3": "en påmindelse er den første, den anden eller den sidste: 1, 2 eller 3",
+ "a reminder to this account is being sent right now: wait until it is known how that ended": "en påmindelse til denne kunde er ved at blive sendt: vent, til det er klart, hvordan det gik",
+ "choose the invoices to remind of, each of them once": "vælg de fakturaer, der skal påmindes om, hver kun én gang",
+ "the documents of these invoices are too big for one letter: choose fewer": "dokumenterne til disse fakturaer er for store til én mail: vælg færre",
+ "the reminder was not sent: {problem}": "påmindelsen blev ikke sendt: {problem}",
+ "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "disse fakturaer er ændret, siden du åbnede siden: en er betalt, sat på pause eller har en anden restsaldo. Se mailen igennem igen, før du sender den",
+ "this account has been reminded since you opened this page: see the letters below before you send another one": "denne kunde er blevet påmindet, siden du åbnede siden: se mailene nedenfor, før du sender en til",
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "for at se, hvem der er bagud med betalingen, skal du kunne se kunden, beløbene og forfaldsdatoen på fakturaer"
 }

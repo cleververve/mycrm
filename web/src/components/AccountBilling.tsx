@@ -1,5 +1,8 @@
+import { Link } from 'react-router-dom';
+
 import { api, ApiError } from '../api';
 import { useAsync } from '../hooks';
+import { reminderPath } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { t } from '../lib/i18n';
@@ -18,7 +21,7 @@ export function AccountBilling({ id, version }: { id: string; version: unknown }
   );
   if (error) return <ErrorBanner error={error} />;
   if (!data) return null;
-  const { on_hold, balances, upcoming, awaiting } = data;
+  const { on_hold, balances, upcoming, awaiting, may_remind } = data;
   if (!on_hold && balances.length + upcoming.length + awaiting.length === 0) return null;
   return (
     <section className="card account-billing" aria-label={t('Billing')}>
@@ -36,6 +39,11 @@ export function AccountBilling({ id, version }: { id: string; version: unknown }
           <li key={`a${a.currency}`}>{t('{amount} will be invoiced once fulfilled', { amount: money(a.amount, a.currency) })}</li>
         ))}
       </ul>
+      {may_remind && balances.some((b) => Number(b.overdue) > 0) && (
+        <p>
+          <Link to={reminderPath(id)}>{t('Remind of the debt…')}</Link>
+        </p>
+      )}
       {upcoming.length > 0 && (
         <details>
           <summary>

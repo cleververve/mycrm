@@ -1160,5 +1160,14 @@
  "the server is another one: enter its access token": "dette er en annen server: angi tilgangstokenet dens",
  "the token must have 16 to 500 characters, without spaces": "tokenet må ha 16 til 500 tegn, uten mellomrom",
  "too many saves are waiting for flows: try again in a few seconds": "for mange lagringer venter på flyter: prøv igjen om noen sekunder",
- "url, secret and token must be text": "url, secret og token må være tekst"
+ "url, secret and token must be text": "url, secret og token må være tekst",
+ "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "en e-post kan påminne om høyst {MAX_INVOICES} fakturaer: send en til om resten",
+ "a reminder is the first, the second or the last one: 1, 2 or 3": "en påminnelse er den første, den andre eller den siste: 1, 2 eller 3",
+ "a reminder to this account is being sent right now: wait until it is known how that ended": "en påminnelse til denne kunden er i ferd med å bli sendt: vent til det er klart hvordan det gikk",
+ "choose the invoices to remind of, each of them once": "velg fakturaene det skal påminnes om, hver bare én gang",
+ "the documents of these invoices are too big for one letter: choose fewer": "dokumentene til disse fakturaene er for store for én e-post: velg færre",
+ "the reminder was not sent: {problem}": "påminnelsen ble ikke sendt: {problem}",
+ "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "disse fakturaene er endret siden du åpnet siden: en er betalt, satt på pause eller har en annen restsaldo. Se gjennom e-posten igjen før du sender den",
+ "this account has been reminded since you opened this page: see the letters below before you send another one": "denne kunden er blitt påminnet siden du åpnet siden: se e-postene nedenfor før du sender en til",
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "for å se hvem som ligger etter med betalingen, må du kunne se kunden, beløpene og forfallsdatoen på fakturaer"
 }

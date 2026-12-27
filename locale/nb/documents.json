@@ -68,5 +68,17 @@
  "Please find attached invoice {number} for {total}.": "Vedlagt er faktura {number} på {total}.",
  "Please find attached credit note {number} for {total}.": "Vedlagt er kreditnota {number} på {total}.",
  "Please find {number} attached.": "Vedlagt er {number}.",
- "Kind regards,": "Med vennlig hilsen"
+ "Kind regards,": "Med vennlig hilsen",
+ "Reminder: unpaid invoices": "Påminnelse: ubetalte fakturaer",
+ "Second reminder: unpaid invoices": "Andre påminnelse: ubetalte fakturaer",
+ "Final reminder: unpaid invoices": "Siste påminnelse: ubetalte fakturaer",
+ "This is a friendly reminder: the invoices below are past their due date and are not paid yet.": "Dette er en vennlig påminnelse: Fakturaene nedenfor har forfalt og er ennå ikke betalt.",
+ "If you have already paid, please disregard this letter.": "Hvis dere allerede har betalt, kan dere se bort fra denne e-posten.",
+ "We have already written to you about unpaid invoices. The invoices below are still open.": "Vi har allerede skrevet til dere om ubetalte fakturaer. Fakturaene nedenfor er fortsatt ikke betalt.",
+ "Please pay them in the next few days, or tell us when we can expect the payment.": "Vi ber dere betale dem i løpet av de nærmeste dagene eller gi oss beskjed om når vi kan forvente betalingen.",
+ "Despite our earlier reminders, the invoices below are still not paid.": "Til tross for våre tidligere påminnelser er fakturaene nedenfor fortsatt ikke betalt.",
+ "This is our final reminder. Please pay them without delay or contact us today.": "Dette er vår siste påminnelse. Vi ber dere betale dem omgående eller kontakte oss i dag.",
+ "Total due: {total}.": "Totalt å betale: {total}.",
+ "The invoices are attached.": "Fakturaene er vedlagt.",
+ "{number}: {balance}, due on {due_date}": "{number}: {balance}, forfall {due_date}"
 }

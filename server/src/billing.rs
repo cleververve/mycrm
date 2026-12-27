@@ -231,7 +231,7 @@ pub async fn apply_credit(
 // Клиент: сколько должен и что впереди
 // ---------------------------------------------------------------------------
 
-/// `GET /api/accounts/{id}/billing` → `{"on_hold", "balances", "upcoming", "awaiting"}`: долг по валютам, счета на год вперёд и
+/// `GET /api/accounts/{id}/billing` → `{"on_hold", "balances", "upcoming", "awaiting", "may_remind"}`: долг по валютам, счета на год вперёд и
 /// разовое, которое выставят по исполнении. Чего пользователь не видит в самих записях, того нет.
 pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
@@ -245,9 +245,9 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
             'on_hold', CASE WHEN $2 THEN (SELECT coalesce(is_billing_on_hold, false) FROM crm.account WHERE id = $1) END,
             'balances', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.currency), '[]') FROM (
                 SELECT t.currency, sum(greatest(t.balance, 0))::text AS due,
-                       coalesce(sum(t.balance) FILTER (WHERE t.balance > 0 AND t.due_date < crm.local_date(now())), 0)::text AS overdue,
+                       coalesce(sum(t.balance) FILTER (WHERE t.balance > 0 AND t.due_date < d.today), 0)::text AS overdue,
                        (-sum(least(t.balance, 0)))::text AS credit
-                  FROM crm.invoice t WHERE $3 AND t.account_id = $1 AND NOT t.is_deleted AND t.balance <> 0 AND {}
+                  FROM crm.invoice t CROSS JOIN {} WHERE $3 AND t.account_id = $1 AND NOT t.is_deleted AND t.balance <> 0 AND {}
                  GROUP BY t.currency) x),
             'upcoming', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.date, x.currency), '[]') FROM (
                 SELECT y.date, y.currency, sum(y.amount)::text AS amount
@@ -267,11 +267,12 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
                  WHERE $5 AND t.account_id = $1 AND NOT t.is_deleted AND {} AND l.invoice_on = 'Fulfilment' AND l.status <> 'Cancelled'
                    AND l.total_price <> crm.order_line_due(l)
                  GROUP BY t.currency) x))",
+        crate::reminders::TODAY,
         access.row_condition(INVOICE_OBJECT, Action::Read),
         access.row_condition(SUBSCRIPTION_OBJECT, Action::Read),
         access.row_condition(ORDER_OBJECT, Action::Read)
     );
-    let answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
+    let mut answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)
         .bind(&id)
         .bind(!access.field_hidden(ACCOUNT_OBJECT, "is_billing_on_hold"))
@@ -280,6 +281,7 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
         .bind(open(crate::orders::LINE_OBJECT, "total_price"))
         .fetch_one(&mut *tx)
         .await?;
+    answer["may_remind"] = json!(crate::reminders::may_remind(&access));
     Ok(Json(answer))
 }
 

@@ -59,6 +59,7 @@ pub mod quotes;
 pub mod records;
 pub mod record_flows;
 pub mod recycle_bin;
+pub mod reminders;
 pub mod reports;
 pub mod role_assignments;
 pub mod rules;
@@ -235,6 +236,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/invoices/{id}/email", get(invoice_email::draft).post(invoice_email::send))
         .route("/api/mail", get(mail::settings))
         .route("/api/mail/check", post(mail::check))
+        .route("/api/overdue", get(reminders::list))
+        .route("/api/accounts/{id}/reminder", get(reminders::draft).post(reminders::send))
         .route("/api/accounting-exports", get(accounting::list).post(accounting::create))
         .route("/api/accounting-exports/preview", get(accounting::preview))
         .route("/api/accounting-exports/{number}", delete(accounting::take_back))

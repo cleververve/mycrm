@@ -131,9 +131,9 @@ def from_sql() -> dict[str, str]:
 
 
 def main() -> int:
-    # Слова документов переводятся своим словарём.
+    # Слова документов и писем переводятся своим словарём; «— minimum charge» база пишет и в строку счёта.
     documents = set(json.loads((ROOT / "locale/documents.json").read_text()))
-    found = {text: place for text, place in {**dict.fromkeys([*PIECES, *(f"type|{kind}" for kind in KINDS)], "pieces"), **from_sql(), **from_rust(), **from_prelude()}.items() if text not in KINDS and ("{" not in text or text not in documents)}
+    found = {text: place for text, place in {**dict.fromkeys([*PIECES, *(f"type|{kind}" for kind in KINDS)], "pieces"), **from_sql(), **from_rust(), **from_prelude()}.items() if text not in KINDS and (text not in documents or text.startswith("— "))}
     if "--where" in sys.argv:
         for text, place in found.items():
             print(place, "|", text)

@@ -1160,5 +1160,14 @@
  "the server is another one: enter its access token": "це інший сервер: введіть його токен доступу",
  "the token must have 16 to 500 characters, without spaces": "токен має містити від 16 до 500 символів, без пробілів",
  "too many saves are waiting for flows: try again in a few seconds": "забагато збережень чекають на флоу: спробуйте за кілька секунд",
- "url, secret and token must be text": "url, secret і token мають бути текстом"
+ "url, secret and token must be text": "url, secret і token мають бути текстом",
+ "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "лист нагадує не більше ніж про таку кількість рахунків: {MAX_INVOICES}. Про решту надішліть ще один",
+ "a reminder is the first, the second or the last one: 1, 2 or 3": "нагадування буває перше, друге або останнє: 1, 2 або 3",
+ "a reminder to this account is being sent right now: wait until it is known how that ended": "нагадування цьому клієнту саме надсилається: зачекайте, доки стане відомо, чим це скінчилося",
+ "choose the invoices to remind of, each of them once": "виберіть рахунки, про які нагадати, кожен по одному разу",
+ "the documents of these invoices are too big for one letter: choose fewer": "документи цих рахунків завеликі для одного листа: виберіть менше рахунків",
+ "the reminder was not sent: {problem}": "нагадування не надіслано: {problem}",
+ "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "ці рахунки змінилися, відколи ви відкрили сторінку: якийсь оплачено, поставлено на паузу або він має інший залишок. Перегляньте лист ще раз, перш ніж надсилати",
+ "this account has been reminded since you opened this page: see the letters below before you send another one": "цьому клієнту вже нагадали, відколи ви відкрили сторінку: перегляньте листи нижче, перш ніж надсилати ще один",
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "щоб бачити, хто прострочив оплату, вам мають бути видні клієнт, суми й термін оплати рахунків"
 }

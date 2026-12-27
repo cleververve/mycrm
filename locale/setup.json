@@ -413,5 +413,8 @@
 "Invoice Email",
 "Emailed On",
 "Accounting Export",
-"This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same."
+"This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.",
+"Do Not Remind Until",
+"Reason Not to Remind",
+"Reminded On"
 ]

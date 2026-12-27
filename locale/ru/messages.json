@@ -1160,5 +1160,14 @@
  "the server is another one: enter its access token": "это другой сервер: введите его токен доступа",
  "the token must have 16 to 500 characters, without spaces": "токен должен содержать от 16 до 500 символов, без пробелов",
  "too many saves are waiting for flows: try again in a few seconds": "слишком много сохранений ждут флоу: повторите через несколько секунд",
- "url, secret and token must be text": "url, secret и token должны быть текстом"
+ "url, secret and token must be text": "url, secret и token должны быть текстом",
+ "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "письмо напоминает не больше чем о стольких счетах: {MAX_INVOICES}. Об остальных отправьте ещё одно",
+ "a reminder is the first, the second or the last one: 1, 2 or 3": "напоминание бывает первым, вторым или последним: 1, 2 или 3",
+ "a reminder to this account is being sent right now: wait until it is known how that ended": "напоминание этому клиенту как раз отправляется: подождите, пока станет известно, чем это кончилось",
+ "choose the invoices to remind of, each of them once": "выберите счета, о которых напомнить, каждый по одному разу",
+ "the documents of these invoices are too big for one letter: choose fewer": "документы этих счетов слишком велики для одного письма: выберите меньше счетов",
+ "the reminder was not sent: {problem}": "напоминание не отправлено: {problem}",
+ "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "эти счета изменились с тех пор, как вы открыли страницу: какой-то оплачен, поставлен на паузу или у него другой остаток. Просмотрите письмо ещё раз, прежде чем отправлять",
+ "this account has been reminded since you opened this page: see the letters below before you send another one": "этому клиенту уже напомнили с тех пор, как вы открыли страницу: просмотрите письма ниже, прежде чем отправлять ещё одно",
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "чтобы видеть, кто просрочил оплату, вам должны быть видны клиент, суммы и срок оплаты счетов"
 }

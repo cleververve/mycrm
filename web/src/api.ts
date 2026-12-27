@@ -582,6 +582,8 @@ export interface AccountBilling {
   upcoming: { date: string; currency: string; amount: string }[];
   /** Разовое, которое выставят по исполнении. */
   awaiting: { currency: string; amount: string }[];
+  /** Может ли пользователь напомнить о долге. */
+  may_remind: boolean;
 }
 
 export interface BillingSettings {
@@ -621,6 +623,66 @@ export interface InvoiceEmailDraft {
   contacts: { name: string; email: string }[];
   /** Новые впереди. */
   emails: InvoiceEmail[];
+}
+
+/** Просроченный счёт клиента. */
+export interface OverdueInvoice {
+  id: string;
+  name: string;
+  currency: string | null;
+  total: string;
+  balance: string;
+  due_date: string;
+  /** Сколько дней просрочен. */
+  days: number;
+  is_paused: boolean;
+  remind_after: string | null;
+  remind_note: string | null;
+  /** Сколько раз о нём уже писали. */
+  reminders: number;
+  /** Счёт, который пользователь менять не может, он и не напоминает. */
+  may_remind: boolean;
+}
+
+export type ReminderStep = 1 | 2 | 3;
+
+export interface PaymentReminder extends InvoiceEmail {
+  step: ReminderStep;
+  /** Номера счетов, которые пользователь видит. */
+  invoices: string[];
+}
+
+export interface ReminderDraft extends Pick<InvoiceEmailDraft, 'from' | 'to' | 'is_partial' | 'subject' | 'body' | 'contacts'> {
+  account: { id: string; name: string | null };
+  step: ReminderStep;
+  /** Какая ступень следующая после прежних писем. */
+  next_step: ReminderStep;
+  /** Id счетов, о которых письмо. */
+  chosen: string[];
+  /** Все просроченные, самые давние впереди. */
+  invoices: OverdueInvoice[];
+  /** Что осталось на кредит-нотах клиента. */
+  credit: { currency: string | null; amount: string }[];
+  emails: PaymentReminder[];
+}
+
+export interface OverdueAccount {
+  id: string;
+  name: string;
+  debts: { currency: string | null; amount: string }[];
+  since: string;
+  days: number;
+  invoices: number;
+  paused: number;
+  paused_until: string | null;
+  last: { step: ReminderStep; created_date: string } | null;
+}
+
+export interface OverdueList {
+  accounts: OverdueAccount[];
+  /** Всего, вместе с непоказанными. */
+  total: number;
+  may_remind: boolean;
 }
 
 export interface MailSettings {
@@ -2071,6 +2133,8 @@ export interface QuoteTemplateInput {
   /** Письмо со счётом; пусто — стандартное. */
   email_subject: string;
   email_body: string;
+  /** Напоминания о долге, по одному на ступень; пусто — стандартные. */
+  reminders: { subject: string; body: string }[];
 }
 
 export interface QuoteTemplate extends QuoteTemplateInput {
@@ -3071,6 +3135,22 @@ export const api = {
   /** `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. */
   sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null }) =>
     request<InvoiceEmail>('POST', `/invoices/${enc(id)}/email`, body),
+
+  overdue: (signal?: AbortSignal) => request<OverdueList>('GET', '/overdue', undefined, signal),
+
+  /** Без `step` — следующая ступень, без `invoices` — все, кроме тех, что на паузе. */
+  reminder: (account: string, choice: { step: ReminderStep | null; invoices: string[] | null }, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    if (choice.step !== null) query.set('step', String(choice.step));
+    if (choice.invoices !== null) query.set('invoices', choice.invoices.join(','));
+    return request<ReminderDraft>('GET', `/accounts/${enc(account)}/reminder?${query}`, undefined, signal);
+  },
+
+  /** `balance` счетов и `after` — то, что видел отправитель: изменилось — отказ `reminder_changed` или `already_reminded`. */
+  sendReminder: (
+    account: string,
+    body: { to: string; subject: string; body: string; step: ReminderStep; invoices: { id: string; balance: string }[]; after: number | null },
+  ) => request<{ id: number; status: string }>('POST', `/accounts/${enc(account)}/reminder`, body),
 
   mailSettings: (signal?: AbortSignal) => request<MailSettings>('GET', '/mail', undefined, signal),
 

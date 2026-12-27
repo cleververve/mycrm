@@ -1160,5 +1160,14 @@
  "the server is another one: enter its access token": "to inny serwer: podaj jego token dostępu",
  "the token must have 16 to 500 characters, without spaces": "token musi mieć od 16 do 500 znaków, bez spacji",
  "too many saves are waiting for flows: try again in a few seconds": "zbyt wiele zapisów czeka na przepływy: spróbuj ponownie za kilka sekund",
- "url, secret and token must be text": "url, secret i token muszą być tekstem"
+ "url, secret and token must be text": "url, secret i token muszą być tekstem",
+ "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "jedna wiadomość może przypominać najwyżej o tylu fakturach: {MAX_INVOICES}. O pozostałych wyślij kolejną",
+ "a reminder is the first, the second or the last one: 1, 2 or 3": "przypomnienie jest pierwsze, drugie lub ostatnie: 1, 2 lub 3",
+ "a reminder to this account is being sent right now: wait until it is known how that ended": "przypomnienie do tego klienta jest właśnie wysyłane: poczekaj, aż będzie wiadomo, czym to się skończyło",
+ "choose the invoices to remind of, each of them once": "wybierz faktury, o których przypomnieć, każdą tylko raz",
+ "the documents of these invoices are too big for one letter: choose fewer": "dokumenty tych faktur są za duże na jedną wiadomość: wybierz mniej faktur",
+ "the reminder was not sent: {problem}": "przypomnienie nie zostało wysłane: {problem}",
+ "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "te faktury zmieniły się od otwarcia tej strony: któraś została opłacona, wstrzymana lub ma inną kwotę do zapłaty. Sprawdź wiadomość jeszcze raz przed wysłaniem",
+ "this account has been reminded since you opened this page: see the letters below before you send another one": "temu klientowi przypomniano już po otwarciu tej strony: zobacz wiadomości poniżej, zanim wyślesz kolejną",
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "aby widzieć, kto zalega z płatnością, musisz widzieć klienta, kwoty i termin płatności faktur"
 }

@@ -11,7 +11,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
-use crate::billing::require_invoice;
+use crate::billing::{INVOICE_LINE_OBJECT, require_invoice};
 use crate::error::{ApiError, ApiJson};
 use crate::language::{self, Cache};
 use crate::mail::{Failure, Letter, addresses, foreign};
@@ -20,7 +20,7 @@ use crate::quote_templates::{self, Document, Template};
 use crate::{AppState, begin_as, system_update};
 
 const CONTACT_OBJECT: &str = "contact";
-const MAX_RECIPIENTS: usize = 20;
+pub(crate) const MAX_RECIPIENTS: usize = 20;
 
 /// Письма счёта, новые впереди. Отправка, которая началась и за пять минут не кончилась, осталась без сервера: чем она
 /// кончилась, неизвестно.
@@ -37,9 +37,13 @@ const NEEDED: [(&str, &[&str]); 2] =
     [("invoice", &["account_id", "currency", "total", "issue_date", "due_date"]), ("invoice_line", &["description", "quantity", "unit_price", "amount"])];
 
 /// Закрыта ли пользователю часть счёта: в документ, который собирают его правами, она не попадёт.
-fn is_partial(access: &Access, data: &Value) -> bool {
+pub(crate) fn is_partial(access: &Access, data: &Value) -> bool {
     !data["invoice"]["account"]["id"].is_string()
         || NEEDED.iter().any(|(object, fields)| !access.can(object, Action::Read) || fields.iter().any(|field| access.field_hidden(object, field)))
+}
+
+pub(crate) fn partial() -> ApiError {
+    ApiError::forbidden("your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it")
 }
 
 /// Письмо можно слать только о выставленном счёте.
@@ -63,6 +67,7 @@ pub async fn draft(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     require_invoice(&mut tx, &access, &id, Action::Edit, false).await?;
+    access.require(INVOICE_LINE_OBJECT, Action::Read)?;
     require_issued(&mut tx, &id).await?;
     let mut template = quote_templates::template(&mut tx, Document::Invoice, None).await?;
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
@@ -72,22 +77,9 @@ pub async fn draft(
     let sees_address = sees_account && !access.field_hidden("account", "invoice_email");
     let contacts = contacts(&mut tx, &access, account["id"].as_str()).await?;
     let mut emails: Value = sqlx::query_scalar(EMAILS).bind(&id).fetch_one(&mut *tx).await?;
-    // Чужое письмо — без того, что его читателю закрыто в самом счёте и у клиента.
     let sees_text = account["name"].is_string() && !TOLD.iter().any(|field| access.field_hidden("invoice", field));
-    let sees_recipients = sees_address && access.can(CONTACT_OBJECT, Action::Read) && !access.field_hidden(CONTACT_OBJECT, "email");
     for email in emails.as_array_mut().into_iter().flatten() {
-        if email["sent_by_id"] != user.id.as_str() {
-            if !sees_text {
-                email["subject"] = Value::Null;
-                email["body"] = Value::Null;
-            }
-            if !sees_recipients {
-                email["recipients"] = json!([]);
-                // Отказ почтового сервера обычно называет адрес.
-                email["error"] = Value::Null;
-            }
-        }
-        language::put(email, "error", |text| language::but(text, foreign(text).as_deref()));
+        without_hidden(email, &access, &user, sees_text, sees_address);
     }
     Ok(Json(json!({
         "from": state.mail.from(),
@@ -101,8 +93,25 @@ pub async fn draft(
     })))
 }
 
+/// Прежнее письмо: чужое — без того, что его читателю закрыто в самом счёте и у клиента.
+pub(crate) fn without_hidden(email: &mut Value, access: &Access, user: &CurrentUser, sees_text: bool, sees_address: bool) {
+    let sees_recipients = sees_address && access.can(CONTACT_OBJECT, Action::Read) && !access.field_hidden(CONTACT_OBJECT, "email");
+    if email["sent_by_id"] != user.id.as_str() {
+        if !sees_text {
+            email["subject"] = Value::Null;
+            email["body"] = Value::Null;
+        }
+        if !sees_recipients {
+            email["recipients"] = json!([]);
+            // Отказ почтового сервера обычно называет адрес.
+            email["error"] = Value::Null;
+        }
+    }
+    language::put(email, "error", |text| language::but(text, foreign(text).as_deref()));
+}
+
 /// Контакты клиента с адресом, которые видит пользователь.
-async fn contacts(conn: &mut PgConnection, access: &Access, account: Option<&str>) -> Result<Value, ApiError> {
+pub(crate) async fn contacts(conn: &mut PgConnection, access: &Access, account: Option<&str>) -> Result<Value, ApiError> {
     let open = access.can(CONTACT_OBJECT, Action::Read) && !["name", "email", "account_id"].iter().any(|field| access.field_hidden(CONTACT_OBJECT, field));
     let Some(account) = account.filter(|_| open) else { return Ok(json!([])) };
     let sql = format!(
@@ -135,24 +144,18 @@ pub async fn send(
     ApiJson(body): ApiJson<SendBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let to = recipients(&body.to)?;
-    let (subject, text) = (body.subject.trim().to_string(), body.body.trim().to_string());
-    let wrong = |field: &str, text: &str| Err(ApiError::bad_request("validation_failed", text).with_field(field));
-    if subject.is_empty() || subject.contains(['\r', '\n']) || subject.chars().count() > 300 {
-        return wrong("subject", "enter the subject: one line, at most 300 characters");
-    }
-    if text.is_empty() || text.chars().count() > 20_000 {
-        return wrong("body", "enter the text of the letter: at most 20,000 characters");
-    }
+    let (subject, text) = words(&body.subject, &body.body)?;
 
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     require_invoice(&mut tx, &access, &id, Action::Edit, false).await?;
+    access.require(INVOICE_LINE_OBJECT, Action::Read)?;
     state.mail.require()?;
     require_issued(&mut tx, &id).await?;
     let mut template = quote_templates::template(&mut tx, Document::Invoice, None).await?;
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     if is_partial(&access, &data) {
-        return Err(ApiError::forbidden("your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it"));
+        return Err(partial());
     }
     tx.commit().await?;
     let file = quote_templates::file(&state, Document::Invoice, &template, data).await?;
@@ -185,7 +188,7 @@ pub async fn send(
     tx.commit().await?;
 
     // Отдельной задачей: закроют страницу — письмо всё равно уйдёт, и исход запишется.
-    let letter = Letter { to, subject, body: text, file };
+    let letter = Letter { to, subject, body: text, files: vec![file] };
     tokio::spawn(deliver(state, user.id, id, email, letter))
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string()))?
@@ -194,28 +197,9 @@ pub async fn send(
 /// Отправляет письмо `email` и записывает, чем это кончилось.
 async fn deliver(state: AppState, user: String, id: String, email: i64, letter: Letter) -> Result<(StatusCode, Json<Value>), ApiError> {
     let sent = state.mail.send(letter).await;
-    let (status, error) = match &sent {
-        Ok(()) => ("sent", None),
-        Err(Failure::NotSent(error)) => ("failed", Some(error)),
-        Err(Failure::Unknown(error)) => ("unknown", Some(error)),
-    };
+    let (status, error) = outcome(&sent);
     sqlx::query("UPDATE crm.invoice_email SET status = $2, error = $3 WHERE id = $1").bind(email).bind(status).bind(error).execute(&state.db).await?;
-    match sent {
-        Ok(()) => {}
-        Err(Failure::NotSent(problem)) => {
-            let mut error = ApiError::bad_request("mail_failed", format!("the invoice was not sent: {problem}"));
-            error.foreign = foreign(&problem);
-            return Err(error);
-        }
-        Err(Failure::Unknown(problem)) => {
-            tracing::error!("an invoice email: {problem}");
-            return Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                "mail_uncertain",
-                "the connection to the mail server broke off, and the letter may have been sent: ask the customer or look in your mailbox before you send it again",
-            ));
-        }
-    }
+    sent.map_err(|failure| failed(failure, |problem| format!("the invoice was not sent: {problem}")))?;
     let mut tx = begin_as(&state.db, &user).await?;
     system_update(&mut tx).await?;
     sqlx::query("UPDATE crm.invoice SET emailed_date = now() WHERE id = $1").bind(&id).execute(&mut *tx).await?;
@@ -225,7 +209,48 @@ async fn deliver(state: AppState, user: String, id: String, email: i64, letter: 
     Ok((StatusCode::CREATED, Json(made)))
 }
 
-fn recipients(text: &str) -> Result<Vec<Address>, ApiError> {
+/// Чем кончилась отправка — для журнала писем.
+pub(crate) fn outcome(sent: &Result<(), Failure>) -> (&'static str, Option<&str>) {
+    match sent {
+        Ok(()) => ("sent", None),
+        Err(Failure::NotSent(error)) => ("failed", Some(error)),
+        Err(Failure::Unknown(error)) => ("unknown", Some(error)),
+    }
+}
+
+/// И для отправителя.
+pub(crate) fn failed(failure: Failure, say: impl FnOnce(&str) -> String) -> ApiError {
+    match failure {
+        Failure::NotSent(problem) => {
+            let mut error = ApiError::bad_request("mail_failed", say(&problem));
+            error.foreign = foreign(&problem);
+            error
+        }
+        Failure::Unknown(problem) => {
+            tracing::error!("a letter to a customer: {problem}");
+            ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "mail_uncertain",
+                "the connection to the mail server broke off, and the letter may have been sent: ask the customer or look in your mailbox before you send it again",
+            )
+        }
+    }
+}
+
+/// Тема и текст, которые набрал отправитель.
+pub(crate) fn words(subject: &str, body: &str) -> Result<(String, String), ApiError> {
+    let wrong = |field: &str, text: &str| Err(ApiError::bad_request("validation_failed", text).with_field(field));
+    let (subject, body) = (subject.trim(), body.trim());
+    if subject.is_empty() || subject.contains(['\r', '\n']) || subject.chars().count() > 300 {
+        return wrong("subject", "enter the subject: one line, at most 300 characters");
+    }
+    if body.is_empty() || body.chars().count() > 20_000 {
+        return wrong("body", "enter the text of the letter: at most 20,000 characters");
+    }
+    Ok((subject.to_string(), body.to_string()))
+}
+
+pub(crate) fn recipients(text: &str) -> Result<Vec<Address>, ApiError> {
     let wrong = |text: String| ApiError::bad_request("validation_failed", text).with_field("to");
     let to = addresses(text).map_err(|part| wrong(format!("\"{part}\" is not an email address")))?;
     match to.len() {
@@ -273,7 +298,7 @@ fn letter(data: &Value, template: &Template) -> (String, String) {
 }
 
 /// Ставит значения на места `{name}`; незнакомое в скобках остаётся, а в самих значениях скобки ничего не значат.
-fn filled(text: &str, values: &[(&str, Option<String>)]) -> String {
+pub(crate) fn filled(text: &str, values: &[(&str, Option<String>)]) -> String {
     let mut done = String::new();
     let mut rest = text;
     while let Some(start) = rest.find('{') {
@@ -296,7 +321,7 @@ fn filled(text: &str, values: &[(&str, Option<String>)]) -> String {
 
 /// Сумма, как её пишут на языке документа: разделители — из перевода образца «1,234.5», как и в самом документе. Знака нет: у
 /// кредит-ноты минус понятен и так.
-fn money(amount: &str, sample: &str) -> Option<String> {
+pub(crate) fn money(amount: &str, sample: &str) -> Option<String> {
     let amount = amount.parse::<Decimal>().ok()?.abs().round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
     let text = format!("{amount:.2}");
     let (whole, cents) = text.split_once('.')?;
@@ -313,7 +338,7 @@ fn money(amount: &str, sample: &str) -> Option<String> {
 }
 
 /// 2027-01-31 → 31 Jan 2027.
-fn day(date: &str, say: impl Fn(&str) -> String) -> Option<String> {
+pub(crate) fn day(date: &str, say: impl Fn(&str) -> String) -> Option<String> {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let mut parts = date.split('-');
     let (year, month, day) = (parts.next()?, parts.next()?.parse::<usize>().ok()?, parts.next()?.parse::<u8>().ok()?);
