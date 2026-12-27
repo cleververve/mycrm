@@ -140,7 +140,7 @@ export function matchesCondition(
     case 'lookup':
     case 'masterdetail':
     case 'id': {
-      if (field.type === 'picklist' && (op === 'in' || op === 'not_in')) {
+      if (op === 'in' || op === 'not_in') {
         const any = !isBlank(value) && list.includes(String(value));
         return op === 'in' ? any : !any;
       }

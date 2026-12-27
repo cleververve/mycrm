@@ -18,7 +18,7 @@
 //! - флажок: `eq`;
 //! - пиклист: `eq`, `ne`, `in`, `not_in`;
 //! - мультипиклист: `in` (есть хотя бы одно из значений), `not_in` (нет ни одного);
-//! - ссылка и Id: `eq`, `ne`;
+//! - ссылка и Id: `eq`, `ne`, `in`, `not_in` (до [`MAX_IDS`] значений);
 //! - ссылка на пользователя: ещё и `me` — тот, кто смотрит список (без `value`);
 //! - все, кроме флажка: `empty`, `not_empty` (без `value`).
 //!
@@ -331,6 +331,9 @@ pub(crate) fn is_date(text: &str) -> bool {
     y >= 1 && (1..=days).contains(&d)
 }
 
+/// Столько записей и в одной пачке: связанные читают сразу для всей.
+const MAX_IDS: usize = 200;
+
 /// Больше дней в `last_n_days` и `next_n_days` не бывает.
 const MAX_PERIOD_DAYS: u32 = 9999;
 
@@ -561,8 +564,11 @@ impl Condition {
             ("picklist" | "lookup" | "masterdetail" | "id", "ne") => {
                 format!("{column} IS DISTINCT FROM {}", bind(binds, self.text(&self.value)?))
             }
-            ("picklist", "in") => format!("{column} = ANY({})", self.text_array(binds)?),
-            ("picklist", "not_in") => {
+            ("lookup" | "masterdetail" | "id", "in" | "not_in") if self.value.as_array().is_some_and(|ids| ids.len() > MAX_IDS) => {
+                return Err(self.invalid(format!("at most {MAX_IDS} values")));
+            }
+            ("picklist" | "lookup" | "masterdetail" | "id", "in") => format!("{column} = ANY({})", self.text_array(binds)?),
+            ("picklist" | "lookup" | "masterdetail" | "id", "not_in") => {
                 format!("NOT coalesce({column} = ANY({}), false)", self.text_array(binds)?)
             }
             ("multipicklist", "in") => format!("{column} && {}", self.text_array(binds)?),

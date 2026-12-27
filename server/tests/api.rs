@@ -1663,6 +1663,14 @@ async fn list_filters(db: PgPool) {
         ("maker_id", "ne", json!(acme), "BC"),
         ("maker_id", "empty", Value::Null, "C"),
         ("id", "eq", json!(a), "A"),
+        ("id", "in", json!([a, acme]), "A"),
+        ("id", "not_in", json!([a]), "BC"),
+        ("maker_id", "in", json!([a, acme]), "A"),
+        ("maker_id", "in", json!([a]), ""),
+        // Отрицание подходит и записи без ссылки.
+        ("maker_id", "not_in", json!([acme]), "BC"),
+        ("id", "in", json!(vec![&a; 200]), "A"),
+        ("id", "not_in", json!(vec![&a; 200]), "BC"),
     ] {
         let condition = if value.is_null() {
             json!([{ "field": field, "op": op }])
@@ -1713,6 +1721,10 @@ async fn list_filters(db: PgPool) {
         (json!({ "field": "note", "op": "empty", "value": "x" }), "invalid_filter"),
         (json!({ "field": "color", "op": "in", "value": [] }), "invalid_filter"),
         (json!({ "field": "color", "op": "in", "value": "red" }), "invalid_filter"),
+        (json!({ "field": "id", "op": "in", "value": [] }), "invalid_filter"),
+        (json!({ "field": "id", "op": "in", "value": a }), "invalid_filter"),
+        (json!({ "field": "id", "op": "in", "value": vec![&a; 201] }), "invalid_filter"),
+        (json!({ "field": "maker_id", "op": "not_in", "value": vec![&a; 201] }), "invalid_filter"),
         (json!({ "field": "note", "op": "eq", "value": "x", "extra": 1 }), "invalid_filter"),
         (json!({ "field": "amount", "op": "gt", "value": "abc" }), "invalid_value"),
         (json!({ "field": "due", "op": "gt", "value": "2026-02-30" }), "invalid_value"),

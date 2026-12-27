@@ -190,6 +190,10 @@ describe('visibility conditions', () => {
     expect(test('account_id', '001A', 'eq', '001A')).toBe(true);
     expect(test('account_id', '001B', 'eq', '001A')).toBe(false);
     expect(test('account_id', '001B', 'ne', '001A')).toBe(true);
+    expect(test('account_id', '001B', 'in', ['001A', '001B'])).toBe(true);
+    expect(test('account_id', '001C', 'in', ['001A', '001B'])).toBe(false);
+    expect(test('account_id', '001C', 'not_in', ['001A', '001B'])).toBe(true);
+    expect(test('account_id', null, 'not_in', ['001A'])).toBe(true);
     expect(test('owner_id', ME, 'me')).toBe(true);
     expect(test('owner_id', OTHER, 'me')).toBe(false);
     expect(test('owner_id', null, 'me')).toBe(false);
