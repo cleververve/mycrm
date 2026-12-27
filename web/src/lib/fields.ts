@@ -224,7 +224,41 @@ export function initialFormValues(
   for (const field of editableFields(describe)) {
     values[field.name] = record
       ? toFormValue(field, record[field.name])
-      : (preset[field.name] ?? defaultFormValue(field));
+      : (preset[field.name] ?? (isPicklist(field) ? emptyChoice(field) : defaultFormValue(field)));
+  }
+  return record ? values : withPicklistDefaults(describe, values, preset);
+}
+
+const isPicklist = (field: FieldMeta) => field.type === 'picklist' || field.type === 'multipicklist';
+const emptyChoice = (field: FieldMeta): FormValue => (field.type === 'multipicklist' ? [] : '');
+
+/**
+ * Умолчания пиклистов новой записи — по тому же правилу, что на сервере (`server/src/picklists.rs`): управляющий раньше
+ * зависимых, на одном уровне — по имени. Умолчание, которого не пускает зависимость самого поля или уже заполненного
+ * поля, зависимого от него, не ставится.
+ */
+function withPicklistDefaults(describe: ObjectDescribe, start: FormValues, preset: FormValues): FormValues {
+  const byName = new Map(describe.fields.map((f) => [f.name, f]));
+  // Круг в цепочке управляющих база не запрещает: он обрывается на числе полей.
+  const depth = (field: FieldMeta) => {
+    let count = 0;
+    for (let up = byName.get(field.controlling_field ?? ''); up && count < byName.size; up = byName.get(up.controlling_field ?? '')) count += 1;
+    return count;
+  };
+  const candidates = editableFields(describe)
+    .filter((f) => isPicklist(f) && preset[f.name] === undefined)
+    .map((field) => ({ field, depth: depth(field) }))
+    .sort((a, b) => a.depth - b.depth || (a.field.name < b.field.name ? -1 : 1));
+  const chosen = (value: FormValue | undefined) => (Array.isArray(value) ? value : typeof value === 'string' && value !== '' ? [value] : []);
+  let values = start;
+  for (const { field } of candidates) {
+    const next = { ...values, [field.name]: defaultFormValue(field) };
+    const touched = describe.fields.filter((f) => isPicklist(f) && (f === field || f.controlling_field === field.name));
+    const holds = touched.every((f) => {
+      const allowed = allowedPicklistValues(f, next, describe.fields).map((v) => v.value);
+      return chosen(next[f.name]).every((v) => allowed.includes(v));
+    });
+    if (holds) values = next;
   }
   return values;
 }

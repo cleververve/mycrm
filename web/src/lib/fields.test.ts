@@ -200,7 +200,8 @@ describe('form values', () => {
   it('starts a new record from defaults and sends only filled fields', () => {
     const values = initialFormValues(item, null);
     expect(values.country).toBe('ua');
-    expect(values.tags).toEqual(['hot']);
+    // Умолчание `hot` разрешено только активному, а новая запись не активна.
+    expect(values.tags).toEqual([]);
     expect(values.is_active).toBe(false);
     expect(values.name).toBe('');
     // Флажок уходит всегда: запись получает то, что видно в форме.
@@ -208,14 +209,48 @@ describe('form values', () => {
       name: 'New',
       quantity: '7',
       country: 'ua',
-      tags: ['hot'],
       is_active: false,
     });
     expect(buildPayload(item, { ...values, is_active: true }, null)).toMatchObject({ is_active: true });
 
     const preset = initialFormValues(item, null, { is_active: true });
     expect(preset.is_active).toBe(true);
+    expect(preset.tags).toEqual(['hot']);
     expect(buildPayload(item, { ...preset, is_active: false }, null)).toMatchObject({ is_active: false });
+  });
+
+  it('gives a new record only the defaults that the picklist dependencies allow', () => {
+    // Как в `server/src/picklists.rs`: завод B — умолчание, но разрешён только в US.
+    const plant = (region: Partial<FieldMeta> = {}, extra: FieldMeta[] = []): ObjectDescribe => ({
+      ...item,
+      fields: [
+        // Зависимый стоит раньше управляющего: порядок полей в форме ни на что не влияет.
+        field('plant', 'picklist', {
+          controlling_field: 'region',
+          picklist_values: [value('a'), value('b', { default: true })],
+          dependencies: { eu: ['a'], us: ['a', 'b'] },
+        }),
+        field('region', 'picklist', { picklist_values: [value('eu', { default: true }), value('us')], ...region }),
+        ...extra,
+      ],
+    });
+    expect(initialFormValues(plant(), null)).toEqual({ region: 'eu', plant: '' });
+    const american = { picklist_values: [value('eu'), value('us', { default: true })] };
+    expect(initialFormValues(plant(american), null)).toEqual({ region: 'us', plant: 'b' });
+    // Значение из адреса — такое же управляющее, как умолчание.
+    expect(initialFormValues(plant(), null, { region: 'us' })).toEqual({ region: 'us', plant: 'b' });
+    // Заполненного зависимого умолчание управляющего не портит.
+    expect(initialFormValues(plant(), null, { plant: 'b' })).toEqual({ region: '', plant: 'b' });
+    // Управляющее заполняет не форма — ограничивать нечем.
+    expect(initialFormValues(plant({ read_only: true }), null)).toEqual({ plant: 'b' });
+    // Цепочка: у линии управляющий — завод, который сам остался пустым.
+    const line = field('line', 'multipicklist', {
+      controlling_field: 'plant',
+      picklist_values: [value('l1', { default: true }), value('l2', { default: true })],
+      dependencies: { b: ['l1', 'l2'] },
+    });
+    expect(initialFormValues(plant({}, [line]), null)).toEqual({ region: 'eu', plant: '', line: [] });
+    expect(initialFormValues(plant(american, [line]), null)).toEqual({ region: 'us', plant: 'b', line: ['l1', 'l2'] });
   });
 
   it('presets values of a new record only', () => {
