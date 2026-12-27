@@ -33,6 +33,7 @@ pub mod error;
 pub mod groups;
 pub mod filter;
 pub mod flow_worker;
+pub mod flowman;
 pub mod flows;
 pub mod forecast;
 pub mod formula;
@@ -99,6 +100,7 @@ pub struct AppState {
     pub backups: Option<std::path::PathBuf>,
     /// Почтовый сервер, через который уходят счета.
     pub mail: mail::Mail,
+    pub flowman: flowman::Flowman,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -177,6 +179,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/records/{object}/{id}/flows", get(record_flows::of_record))
         .route("/api/records/{object}/{id}/flows/{button}", post(record_flows::press))
         .route("/api/flow-runs/{call}", post(record_flows::ended))
+        .route("/api/flowman", get(flowman::get).put(flowman::put).delete(flowman::delete))
+        .route("/api/flowman/flows", get(flowman::flows))
         .route("/api/approvals", get(approvals::list))
         .route("/api/approvals/count", get(approvals::count))
         .route("/api/approvals/{id}/decision", post(approvals::decide))

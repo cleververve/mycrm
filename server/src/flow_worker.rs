@@ -18,6 +18,7 @@ use tokio::task::{Id, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::action_plans::{listen, woken};
+use crate::flowman::Link;
 use crate::flows::webhook;
 
 /// Сюда пишут триггер `_a_flow_event` и нажатие кнопки.
@@ -50,10 +51,43 @@ struct Taken {
     is_late: bool,
     /// С этой попытки пошли трое суток серии.
     starts_series: bool,
-    url: String,
-    secret: String,
+    target: Target,
     /// JSON текстом базы: через `serde_json::Value` длинные числа потеряли бы точность.
     body: String,
+}
+
+/// Куда звать.
+enum Target {
+    /// Вписанный адрес webhook и секрет подписи.
+    Webhook { url: String, secret: String },
+    /// Флоу подключённого Flowman.
+    Flow { link: Link, id: i64 },
+}
+
+impl Target {
+    /// Адрес и номер флоу: по ним узнают, тот же ли он.
+    fn address(&self) -> (&str, Option<i64>) {
+        match self {
+            Self::Webhook { url, .. } => (url, None),
+            Self::Flow { link, id } => (&link.url, Some(*id)),
+        }
+    }
+
+    /// Право на вызов: в текст ошибки не идёт.
+    fn hidden(&self) -> [&str; 2] {
+        match self {
+            Self::Webhook { url, secret } => [url.rsplit('/').next().unwrap_or_default(), secret],
+            Self::Flow { link, .. } => [&link.token, ""],
+        }
+    }
+
+    async fn call(&self, body: &Box<RawValue>, settings: Settings) -> Result<Called, Error> {
+        match self {
+            // `call`, а не `deliver`: ключ повтора в теле уже есть, а `deliver` пропускает тело через `serde_json::Value`.
+            Self::Webhook { url, secret } => webhook(url, secret, settings)?.call(body).await,
+            Self::Flow { link, id } => link.flows(settings)?.start(*id, body).await.map(Called::Note),
+        }
+    }
 }
 
 /// Первая готовая доставка очереди: с ней уйдут остальные из её транзакции.
@@ -376,13 +410,14 @@ async fn lease_call(conn: &mut PgConnection, lead: Lead, lease: Duration) -> Res
     .bind(lease.as_secs_f64())
     .execute(&mut *conn)
     .await?;
-    let (attempts, is_late, url, secret, body): (i32, bool, String, String, String) = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT c.attempts, c.is_late, s.url, s.secret,
+    let (attempts, is_late, url, secret, flow_id, body): (i32, bool, String, String, Option<i64>, String) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT c.attempts, c.is_late, coalesce(s.url, f.url), coalesce(s.secret, f.token), s.flow_id,
                 jsonb_build_object('id', $1::uuid, 'object', (SELECT relname FROM pg_class WHERE oid = s.object_rel), 'event', $3::text, 'moment', 'after',
                                    'user_id', $4::text, 'at', to_char($5::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                                    'records', c.records)::text
-           FROM crm.flow_subscription s,
-                (SELECT max(d.attempts) AS attempts, bool_or(d.give_up_at <= now()) AS is_late,
+           FROM crm.flow_subscription s
+           LEFT JOIN crm.flowman_connection f ON f.id = s.is_connected
+          CROSS JOIN (SELECT max(d.attempts) AS attempts, bool_or(d.give_up_at <= now()) AS is_late,
                         jsonb_agg({RECORD} || jsonb_build_object('index', d.place - 1) ORDER BY d.place) AS records
                    FROM (SELECT x.*, crm.flow_give_up_at(x) AS give_up_at, row_number() OVER (ORDER BY x.number) AS place FROM crm.flow_delivery x
                           WHERE x.call_id = $1::uuid AND x.status = 'sending') d) c
@@ -395,7 +430,11 @@ async fn lease_call(conn: &mut PgConnection, lead: Lead, lease: Duration) -> Res
     .bind(&lead.created_date)
     .fetch_one(conn)
     .await?;
-    Ok(Taken { id: lead.call, attempts, is_late, starts_series: lead.starts_series, url, secret, body })
+    let target = match flow_id {
+        Some(id) => Target::Flow { link: Link { url, token: secret }, id },
+        None => Target::Webhook { url, secret },
+    };
+    Ok(Taken { id: lead.call, attempts, is_late, starts_series: lead.starts_series, target, body })
 }
 
 async fn deliver(db: PgPool, roots: Arc<Vec<Vec<u8>>>, call: Taken) {
@@ -406,10 +445,9 @@ async fn deliver(db: PgPool, roots: Arc<Vec<Vec<u8>>>, call: Taken) {
 }
 
 async fn send(call: &Taken, roots: &[Vec<u8>]) -> Outcome {
-    // `call`, а не `deliver`: ключ повтора в теле уже есть, а `deliver` пропускает тело через `serde_json::Value`.
     let called = async {
         let body = RawValue::from_string(call.body.clone()).map_err(|_| Error::Invalid("the body".to_string()))?;
-        webhook(&call.url, &call.secret, settings(roots.to_vec()))?.call(&body).await
+        call.target.call(&body, settings(roots.to_vec())).await
     };
     let called = called.await;
     // Запуск уже начат, и повторять нечего, но настройка не та.
@@ -437,9 +475,8 @@ async fn send(call: &Taken, roots: &[Vec<u8>]) -> Outcome {
 /// Причина без адреса и секрета: ответивший мог их процитировать. Управляющие знаки убраны первыми — ими можно было бы
 /// разорвать и секрет, а NUL база не примет.
 fn shown(error: &Error, call: &Taken) -> String {
-    let id = call.url.rsplit('/').next().unwrap_or_default();
     let text: String = error.to_string().chars().filter(|c| !c.is_control()).collect();
-    [id, &call.secret].iter().filter(|hidden| !hidden.is_empty()).fold(text, |text, hidden| text.replace(*hidden, "…"))
+    call.target.hidden().iter().filter(|hidden| !hidden.is_empty()).fold(text, |text, hidden| text.replace(*hidden, "…"))
 }
 
 /// Записывает исход всем доставкам вызова, если аренда всё ещё эта.
@@ -480,18 +517,21 @@ async fn finish(db: &PgPool, call: &Taken, outcome: Outcome) -> Result<(), sqlx:
     Ok(())
 }
 
-/// Возвращает вызов в очередь, а подписку останавливает: предел у Flowman — на адрес, и следующая получила бы тот же ответ.
+/// Возвращает вызов в очередь, а подписку останавливает: предел у Flowman — на адрес или на весь сервер, и следующая получила бы тот же ответ.
 /// Самому вызову это не в счёт — ни в паузу, ни в трое суток.
 async fn pause(db: &PgPool, call: &Taken, error: &str, after: Duration) -> Result<(), sqlx::Error> {
     // Сначала пауза: иначе вызов тут же взяли бы снова. Не дольше часа, что бы ни велел чужой узел: потом спросят ещё раз.
-    // Адрес тем временем сменили — прежний новому не указ.
+    // Адрес или флоу тем временем сменили — прежний новому не указ.
+    let (url, flow_id) = call.target.address();
     sqlx::query(
         "UPDATE crm.flow_subscription s SET paused_until = greatest(s.paused_until, now() + make_interval(secs => $2))
-          WHERE s.id = (SELECT subscription_id FROM crm.flow_delivery WHERE call_id = $1::uuid LIMIT 1) AND s.url = $3",
+          WHERE s.id = (SELECT subscription_id FROM crm.flow_delivery WHERE call_id = $1::uuid LIMIT 1)
+            AND s.flow_id IS NOT DISTINCT FROM $4 AND coalesce(s.url, (SELECT url FROM crm.flowman_connection)) = $3",
     )
     .bind(&call.id)
     .bind(after.as_secs_f64().clamp(1.0, 3600.0))
-    .bind(&call.url)
+    .bind(url)
+    .bind(flow_id)
     .execute(db)
     .await?;
     sqlx::query(

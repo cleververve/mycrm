@@ -1,0 +1,160 @@
+//! Подключение Flowman (MC-74, контракт — `docs/flows.md`): один адрес и один токен на всю CRM. С ним флоу выбирают из списка, а
+//! не вписывают адреса webhook. Ни в журнал, ни в ошибки не идут ни токен, ни адрес, ни слова самого Flowman.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use flowman_client::{Client, Error, RecordFlows, Settings};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use url::Url;
+
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::flows::{Hidden, invalid, wake};
+use crate::{AppState, begin_as};
+
+/// Как сервер связывается с Flowman. Копия дешёвая.
+#[derive(Clone, Default)]
+pub struct Flowman {
+    /// Свои корневые сертификаты (`CRM_FLOWMAN_CA`).
+    roots: Arc<Vec<Vec<u8>>>,
+}
+
+impl Flowman {
+    pub fn new(roots: Vec<Vec<u8>>) -> Self {
+        Self { roots: Arc::new(roots) }
+    }
+
+    /// Флоу по подключению; `timeout` — на весь ответ, соединения ждут не дольше.
+    pub(crate) fn flows(&self, link: &Link, timeout: Duration) -> Result<RecordFlows, Error> {
+        let settings = Settings {
+            connect_timeout: timeout.min(Duration::from_secs(5)),
+            timeout,
+            attempts: 1,
+            longest_answer: LONGEST_ANSWER,
+            extra_roots: self.roots.to_vec(),
+            ..Settings::default()
+        };
+        link.flows(settings)
+    }
+}
+
+const LONGEST_ANSWER: usize = 8 << 20;
+
+/// Адрес и токен. Без `Debug`: токен — право вызвать любой из флоу.
+#[derive(sqlx::FromRow)]
+pub(crate) struct Link {
+    pub url: String,
+    pub token: String,
+}
+
+impl Link {
+    pub fn flows(&self, settings: Settings) -> Result<RecordFlows, Error> {
+        Client::new(&self.url, settings)?.record_flows(&self.token)
+    }
+}
+
+/// Подключение. Держит его до конца транзакции: удаление и правка подождут.
+pub(crate) async fn link(conn: &mut PgConnection) -> Result<Option<Link>, ApiError> {
+    Ok(sqlx::query_as("SELECT url, token FROM crm.flowman_connection FOR KEY SHARE").fetch_optional(conn).await?)
+}
+
+pub(crate) fn not_connected() -> ApiError {
+    ApiError::conflict("not_connected", "Flowman is not connected: set its address and token first")
+}
+
+async fn read(conn: &mut PgConnection) -> Result<Value, ApiError> {
+    let found = sqlx::query_scalar("SELECT jsonb_build_object('url', url, 'token_tail', right(token, 4)) FROM crm.flowman_connection");
+    Ok(found.fetch_optional(conn).await?.unwrap_or(Value::Null))
+}
+
+/// `GET /api/flowman` — `{"url", "token_tail"}` или `null`.
+pub async fn get(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    Ok(Json(read(&mut tx).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Body {
+    url: String,
+    #[serde(default)]
+    token: Option<Hidden>,
+}
+
+/// Адрес, каким его понял разбор; пароля и параметров в нём нет.
+fn address(url: &str) -> Result<Url, ApiError> {
+    let parsed = Url::parse(url.trim()).ok().filter(|url| url.as_str().chars().count() <= 2000 && Client::new(url.as_str(), Settings::default()).is_ok());
+    parsed.ok_or_else(|| invalid("the address must look like https://<server>, with no user name and no parameters", "url"))
+}
+
+/// `PUT /api/flowman`. Без `token` остаётся прежний, если узел тот же: иначе его получил бы другой сервер.
+pub async fn put(State(state): State<AppState>, user: CurrentUser, ApiJson(body): ApiJson<Body>) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let url = address(&body.url)?;
+    let token = body.token.map(|token| token.0.trim().to_string()).filter(|token| !token.is_empty());
+    if let Some(token) = &token
+        && !((16..=500).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_graphic()))
+    {
+        return Err(invalid("the token must have 16 to 500 characters, without spaces", "token"));
+    }
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let old: Option<Link> = sqlx::query_as("SELECT url, token FROM crm.flowman_connection FOR UPDATE").fetch_optional(&mut *tx).await?;
+    let token = match (token, old) {
+        (Some(token), _) => token,
+        (None, Some(old)) if Url::parse(&old.url).is_ok_and(|old| old.origin() == url.origin()) => old.token,
+        (None, Some(_)) => return Err(invalid("the server is another one: enter its access token", "token")),
+        (None, None) => return Err(invalid("the access token is required", "token")),
+    };
+    sqlx::query(
+        "INSERT INTO crm.flowman_connection (url, token, last_modified_by_id) VALUES ($1, $2, $3)
+         ON CONFLICT (id) DO UPDATE SET url = excluded.url, token = excluded.token, last_modified_by_id = excluded.last_modified_by_id, last_modified_date = now()",
+    )
+    .bind(url.as_str())
+    .bind(token)
+    .bind(&user.id)
+    .execute(&mut *tx)
+    .await?;
+    // Подождать просил прежний.
+    sqlx::query("UPDATE crm.flow_subscription SET paused_until = NULL WHERE flow_id IS NOT NULL AND paused_until IS NOT NULL").execute(&mut *tx).await?;
+    wake(&mut tx).await?;
+    let saved = read(&mut tx).await?;
+    tx.commit().await?;
+    Ok(Json(saved))
+}
+
+/// `DELETE /api/flowman`.
+pub async fn delete(State(state): State<AppState>, user: CurrentUser) -> Result<StatusCode, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let deleted = sqlx::query("DELETE FROM crm.flowman_connection").execute(&mut *tx).await;
+    deleted.map_err(|error| match error.as_database_error().and_then(|error| error.code()).as_deref() {
+        // foreign_key_violation: на подключение ссылаются выбранные флоу.
+        Some("23503") => ApiError::conflict("in_use", "some objects use flows chosen from this Flowman: delete those flows first"),
+        _ => error.into(),
+    })?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/flowman/flows` — флоу, которые можно выбрать: `{"flows": [{"id", "name", "description"}]}`.
+pub async fn flows(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    // Соединение с базой ответа чужого сервера не ждёт.
+    let link = link(&mut *state.db.acquire().await?).await?.ok_or_else(not_connected)?;
+    let listed = async { state.flowman.flows(&link, Duration::from_secs(10))?.list().await };
+    let flows = listed.await.map_err(|error| match error {
+        Error::Refused { status: 401 | 403, .. } => {
+            let text = "Flowman does not accept the access token: it must belong to an editor or an administrator and not be expired";
+            ApiError::new(StatusCode::BAD_GATEWAY, "flowman_refused", text)
+        }
+        _ => ApiError::new(StatusCode::BAD_GATEWAY, "flowman_unavailable", "Flowman did not answer: check its address and that it is running"),
+    })?;
+    Ok(Json(json!({ "flows": flows })))
+}

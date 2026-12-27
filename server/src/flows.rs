@@ -18,6 +18,7 @@ use crate::access::is_admin_object;
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::flow_worker::{NOT_ACCEPTED, OUT_OF_TIME};
+use crate::flowman::{link, not_connected};
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::page_bounds_within;
 use crate::{AppState, begin_as, formula};
@@ -26,14 +27,14 @@ const MAX_FLOWS: i64 = 20;
 const MAX_SENT: usize = 100;
 const EVENTS: [&str; 4] = ["created", "changed", "deleted", "restored"];
 
-/// Адрес webhook или секрет подписи. Ни `Debug`, ни значения в ошибке разбора: и то, и другое — право на вызов флоу.
-pub struct Hidden(String);
+/// Адрес webhook, секрет подписи или токен. Ни `Debug`, ни значения в ошибке разбора: каждое из них — право на вызов флоу.
+pub struct Hidden(pub(crate) String);
 
 impl<'de> Deserialize<'de> for Hidden {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match Value::deserialize(deserializer)? {
             Value::String(text) => Ok(Self(text)),
-            _ => Err(D::Error::custom("url and secret must be text")),
+            _ => Err(D::Error::custom("url, secret and token must be text")),
         }
     }
 }
@@ -50,7 +51,7 @@ enum Kind {
 }
 
 /// Подписка целиком: чего в запросе нет, о том не догадываются. Не прислать можно `url` и `secret` — останутся прежние — и то,
-/// что есть лишь у кнопки: `kind` и `roles`.
+/// что есть не у каждой: `kind`, `roles`, `flow_id` и `flow_name`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlowBody {
@@ -66,13 +67,18 @@ pub struct FlowBody {
     /// Id ролей, которым видна кнопка.
     #[serde(default)]
     roles: Vec<String>,
+    /// Флоу из списка подключённого Flowman; тогда адреса и секрета нет.
+    #[serde(default)]
+    flow_id: Option<i64>,
+    #[serde(default)]
+    flow_name: Option<String>,
     #[serde(default)]
     url: Option<Hidden>,
     #[serde(default)]
     secret: Option<Hidden>,
 }
 
-fn invalid(message: impl Into<String>, field: &str) -> ApiError {
+pub(crate) fn invalid(message: impl Into<String>, field: &str) -> ApiError {
     ApiError::bad_request("validation_failed", message).with_field(field)
 }
 
@@ -108,8 +114,8 @@ impl FlowBody {
         }
     }
 
-    /// Проверяет и приводит к виду, в котором подписка хранится. `is_new` — адрес и секрет обязательны.
-    async fn check(&mut self, conn: &mut PgConnection, obj: &ObjectMeta, is_new: bool) -> Result<(), ApiError> {
+    /// Проверяет и приводит к виду, в котором подписка хранится. `needs_address` — прежних адреса и секрета нет.
+    async fn check(&mut self, conn: &mut PgConnection, obj: &ObjectMeta, needs_address: bool) -> Result<(), ApiError> {
         self.label = self.label.trim().to_string();
         if self.label.is_empty() || self.label.chars().count() > 80 {
             return Err(invalid("the name must have 1 to 80 characters", "label"));
@@ -155,15 +161,43 @@ impl FlowBody {
 
         if let Some(user) = &self.ignored_user_id {
             // И пользователь из корзины: уйдя туда, он не мешает менять остальное.
-            let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE id = $1::text)").bind(user).fetch_one(conn).await?;
+            let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE id = $1::text)").bind(user).fetch_one(&mut *conn).await?;
             if !known {
                 return Err(invalid("this user does not exist", "ignored_user_id"));
             }
         }
 
+        if self.flow_id.is_some() { self.check_flow(conn).await } else { self.check_address(needs_address) }
+    }
+
+    /// Флоу из списка. Есть ли он ещё, Flowman не спрашивают: настройка не должна зависеть от того, работает ли он сейчас.
+    async fn check_flow(&mut self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        if self.flow_id.is_some_and(|id| id < 1) {
+            return Err(invalid("choose a flow from the list", "flow_id"));
+        }
+        let name = self.flow_name.take().unwrap_or_default().trim().to_string();
+        if name.is_empty() || name.chars().count() > 500 {
+            return Err(invalid("the name of the flow must have 1 to 500 characters", "flow_name"));
+        }
+        self.flow_name = Some(name);
+        for (is_given, field) in [(self.url.is_some(), "url"), (self.secret.is_some(), "secret")] {
+            if is_given {
+                return Err(invalid("a flow chosen from the list has no webhook address and no secret of its own", field));
+            }
+        }
+        match link(conn).await? {
+            Some(_) => Ok(()),
+            None => Err(not_connected()),
+        }
+    }
+
+    fn check_address(&mut self, is_required: bool) -> Result<(), ApiError> {
+        if self.flow_name.is_some() {
+            return Err(invalid("the name goes only with a flow chosen from the list", "flow_name"));
+        }
         for (given, name, required) in [(&mut self.url, "url", "the url is required"), (&mut self.secret, "secret", "the secret is required")] {
             given.take_if(|value| value.0.trim().is_empty());
-            if is_new && given.is_none() {
+            if is_required && given.is_none() {
                 return Err(invalid(required, name));
             }
         }
@@ -187,7 +221,8 @@ impl FlowBody {
 /// Подписка в ответе. От адреса — один узел, секрета нет совсем.
 const FLOW_JSON: &str = "jsonb_build_object(
     'id', s.id, 'kind', s.kind, 'label', s.label, 'is_active', s.is_active, 'events', s.events, 'watched_fields', s.watched_fields,
-    'sent_fields', s.sent_fields, 'host', substring(s.url FROM '://([^/]+)/'),
+    'sent_fields', s.sent_fields, 'flow_id', s.flow_id, 'flow_name', s.flow_name,
+    'host', substring(coalesce(s.url, (SELECT url FROM crm.flowman_connection)) FROM '://([^/]+)/'),
     'ignored_user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = s.ignored_user_id),
     'roles', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'name', r.name) ORDER BY lower(r.name), r.id), '[]')
                 FROM crm.flow_subscription_role x JOIN crm.role r ON r.id = x.role_id AND NOT r.is_deleted WHERE x.subscription_id = s.id),
@@ -227,12 +262,14 @@ async fn save(
     mut body: FlowBody,
 ) -> Result<Value, ApiError> {
     lock(conn, obj).await?;
+    let mut had_address = false;
     let sql = match id {
         Some(id) => {
-            read_one(conn, obj, id).await?;
+            had_address = read_one(conn, obj, id).await?["flow_id"].is_null();
             "UPDATE crm.flow_subscription
                 SET label = $3, is_active = $4, events = $5, watched_fields = $6, sent_fields = $7, ignored_user_id = $8, paused_until = NULL,
-                    url = coalesce($9, url), secret = coalesce($10, secret), last_modified_by_id = $11, last_modified_date = now(), kind = $12
+                    url = CASE WHEN $13::bigint IS NULL THEN coalesce($9, url) END, secret = CASE WHEN $13::bigint IS NULL THEN coalesce($10, secret) END,
+                    last_modified_by_id = $11, last_modified_date = now(), kind = $12, flow_id = $13, flow_name = $14
               WHERE object_rel = $1::regclass AND id::text = $2 RETURNING id::text"
         }
         None => {
@@ -244,11 +281,12 @@ async fn save(
                 return Err(ApiError::bad_request("too_many_flows", format!("an object can have at most {MAX_FLOWS} flows")));
             }
             "INSERT INTO crm.flow_subscription
-                    (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id, kind)
-             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12 WHERE $2::text IS NULL RETURNING id::text"
+                    (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id, kind,
+                     flow_id, flow_name)
+             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14 WHERE $2::text IS NULL RETURNING id::text"
         }
     };
-    body.check(conn, obj, id.is_none()).await?;
+    body.check(conn, obj, !had_address).await?;
     let id: String = sqlx::query_scalar(sql)
         .bind(obj.table())
         .bind(id)
@@ -262,6 +300,8 @@ async fn save(
         .bind(body.secret.map(|secret| secret.0))
         .bind(&user.id)
         .bind(if body.kind == Kind::Button { "button" } else { "events" })
+        .bind(body.flow_id)
+        .bind(&body.flow_name)
         .fetch_one(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM crm.flow_subscription_role WHERE subscription_id = $1::uuid").bind(&id).execute(&mut *conn).await?;

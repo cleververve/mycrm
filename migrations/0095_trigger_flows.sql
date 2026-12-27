@@ -96,3 +96,32 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+
+-- ---------------------------------------------------------------------------
+-- Подключение Flowman: одно на CRM. Флоу выбирают из его списка, и тогда адреса и секрета у подписки нет.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE crm.flowman_connection (
+    id                  boolean       PRIMARY KEY DEFAULT true CONSTRAINT flowman_connection_one_check CHECK (id),
+    url                 text          NOT NULL,
+    token               text          NOT NULL,
+    last_modified_by_id crm.record_id REFERENCES crm.app_user (id) ON DELETE SET NULL,
+    last_modified_date  timestamptz   NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE crm.flowman_connection IS 'Адрес Flowman и токен доступа к нему. Токен API не отдаёт.';
+COMMENT ON COLUMN crm.flowman_connection.token IS 'Право вызвать любой флоу для записей: не показывать и не писать в журнал.';
+
+ALTER TABLE crm.flow_subscription
+    ADD COLUMN flow_id bigint,
+    ADD COLUMN flow_name text,
+    -- Есть выбранные флоу — подключение не удалить.
+    ADD COLUMN is_connected boolean GENERATED ALWAYS AS (CASE WHEN flow_id IS NOT NULL THEN true END) STORED
+        CONSTRAINT flow_subscription_connection_fk REFERENCES crm.flowman_connection (id),
+    ALTER COLUMN url DROP NOT NULL,
+    ALTER COLUMN secret DROP NOT NULL,
+    ADD CONSTRAINT flow_subscription_address_check
+        CHECK (CASE WHEN flow_id IS NULL THEN flow_name IS NULL AND url IS NOT NULL AND secret IS NOT NULL
+                    ELSE flow_name IS NOT NULL AND url IS NULL AND secret IS NULL END);
+
+COMMENT ON COLUMN crm.flow_subscription.flow_id IS 'Флоу из списка Flowman; NULL — вписан адрес webhook.';
+COMMENT ON COLUMN crm.flow_subscription.flow_name IS 'Как он назывался, когда его выбрали.';

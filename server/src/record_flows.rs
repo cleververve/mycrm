@@ -76,7 +76,7 @@ async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Resu
                     'created_date', d.created_date, 'is_recent', d.created_date > now() - interval '1 hour',
                     'status', d.status, 'run_status', {RUN_STATUS}, 'run_ended_at', d.run_ended_at)
                 || CASE WHEN $2 THEN jsonb_build_object('error', d.error, 'run_error', d.run_error, 'run_id', d.run_id,
-                                                        'flowman_url', substring(s.url FROM '^https?://[^/]+/') || 'executions') ELSE '{{}}' END
+                                                        'flowman_url', coalesce(substring(s.url FROM '^https?://[^/]+/'), (SELECT rtrim(url, '/') || '/' FROM crm.flowman_connection)) || 'executions') ELSE '{{}}' END
            FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id
           WHERE d.record_id = $3 AND d.status <> 'skipped' AND {seen}
           ORDER BY d.number DESC LIMIT $4"

@@ -28,6 +28,8 @@ use tokio::sync::{mpsc, oneshot};
 use tower::ServiceExt;
 
 const SECRET: &str = "made-up secret for the tests";
+/// Токен подключения.
+const TOKEN: &str = "flowman_pat_made_up_for_the_tests";
 const HOOK: &str = "made-up-webhook-id";
 const LONGEST: Duration = Duration::from_secs(60);
 /// Кто-то ждёт замка другой транзакции.
@@ -47,7 +49,7 @@ struct Crm {
 
 impl Crm {
     async fn new(db: &PgPool) -> Self {
-        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default() });
+        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default() });
         let (mut cookies, mut ids) = (HashMap::new(), HashMap::new());
         for name in ["root", "dana"] {
             let mut tx = db.begin().await.unwrap();
@@ -74,6 +76,11 @@ impl Crm {
 
     /// Запрос с этим входом: cookie или токен.
     async fn send(&self, entry: (&str, &str), method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.request(entry, method, path, body).await
+    }
+
+    /// То же, чтобы запрос шёл сам по себе, пока тест отвечает за Flowman.
+    fn request(&self, entry: (&str, &str), method: &str, path: &str, body: Option<Value>) -> impl Future<Output = (StatusCode, Value)> + Send + use<> {
         let request = Request::builder()
             .method(method)
             .uri(format!("/api/{path}"))
@@ -81,13 +88,16 @@ impl Crm {
             .header("content-type", "application/json")
             .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        // Ни один ответ, удачный или нет, не выдаёт ни адреса, ни секрета.
-        assert!(!text.contains(HOOK) && !text.contains(SECRET) && !text.contains("/webhook/a"), "{method} {path}: {text}");
-        (status, if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap() })
+        let (app, what) = (self.app.clone(), format!("{method} {path}"));
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            // Ни один ответ, удачный или нет, не выдаёт ни адреса, ни секрета.
+            assert!(![HOOK, SECRET, TOKEN, "/webhook/a"].iter().any(|hidden| text.contains(hidden)), "{what}: {text}");
+            (status, if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap() })
+        }
     }
 
     async fn ok(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> Value {
@@ -120,6 +130,11 @@ impl Crm {
     async fn flow(&self, object: &str, body: Value) -> String {
         let made = self.ok("root", "POST", &format!("objects/{object}/flows"), Some(body)).await;
         format!("objects/{object}/flows/{}", made["id"].as_str().unwrap())
+    }
+
+    /// Подключает Flowman по этому адресу.
+    async fn connect(&self, url: &str) -> Value {
+        self.ok("root", "PUT", "flowman", Some(json!({ "url": url, "token": TOKEN }))).await
     }
 
     async fn rows(&self, flow: &str) -> Vec<Value> {
@@ -250,7 +265,7 @@ async fn receive(State(calls): State<mpsc::UnboundedSender<Call>>, request: Axum
     let (head, body) = request.into_parts();
     let text = String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap();
     let (answer, answered) = oneshot::channel();
-    let body = serde_json::from_str(&text).unwrap();
+    let body = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap() };
     let _ = calls.send(Call { path: head.uri.to_string(), headers: head.headers, text, body, answer });
     match answered.await {
         Ok(response) => response.into_response(),
@@ -285,6 +300,14 @@ impl Flowman {
         let mut button = self.flow(json!({ "kind": "button", "label": "Send to billing", "events": [], "roles": roles }));
         button.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
         button
+    }
+
+    /// То же, но флоу выбран из списка.
+    fn chosen(&self, changes: Value) -> Value {
+        let mut flow = self.flow(json!({ "flow_id": 7, "flow_name": "Won deals" }));
+        flow.as_object_mut().unwrap().retain(|key, _| key != "url" && key != "secret");
+        flow.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        flow
     }
 
     /// Подписка на всё, с этими отличиями.
@@ -827,7 +850,7 @@ async fn flows_are_set_up_by_administrators(db: PgPool) {
     let id = made["id"].as_str().unwrap();
     let expected = json!({
         "id": id, "kind": "events", "roles": [], "label": "Accounts", "is_active": true, "events": ["created", "deleted"], "watched_fields": ["name", "phone"],
-        "sent_fields": ["name", "phone"], "ignored_user": { "id": crm.ids["dana"], "name": "dana" }, "host": flowman.url.strip_prefix("http://").unwrap(),
+        "flow_id": null, "flow_name": null, "sent_fields": ["name", "phone"], "ignored_user": { "id": crm.ids["dana"], "name": "dana" }, "host": flowman.url.strip_prefix("http://").unwrap(),
         "counts": { "pending": 0, "failed": 0 }, "last_done_at": null });
     assert_eq!(made, expected);
     let path = format!("objects/account/flows/{id}");
@@ -2026,4 +2049,167 @@ async fn a_large_transaction_is_several_calls(db: PgPool) {
     }
     calls.sort();
     assert_eq!(calls, ["A1 A2", "A3", "A4", "A5 A6"]);
+}
+
+/// Подключение — одно, у администратора, и токена никто не увидит; без токена прежний остаётся только у того же узла.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn flowman_is_connected_once(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let put = async |body: Value| crm.refused("PUT", "flowman", Some(body)).await;
+    assert_eq!(crm.ok("root", "GET", "flowman", None).await, Value::Null);
+    assert_eq!(crm.refused("GET", "flowman/flows", None).await, (409, "not_connected".into(), Value::Null));
+    let chosen = flowman.chosen(json!({}));
+    assert_eq!(crm.refused("POST", "objects/account/flows", Some(chosen.clone())).await, (409, "not_connected".into(), Value::Null));
+    for (method, path) in [("GET", "flowman"), ("PUT", "flowman"), ("DELETE", "flowman"), ("GET", "flowman/flows")] {
+        let body = (method == "PUT").then(|| json!({ "url": flowman.url, "token": TOKEN }));
+        assert_eq!(crm.call("dana", method, path, body).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+        let entry = crm.token("root").await;
+        assert_eq!(crm.send(("authorization", &entry), method, path, None).await.0, StatusCode::FORBIDDEN, "a program: {method} {path}");
+    }
+
+    let wrong = |field: &str| (400, "validation_failed".to_string(), json!(field));
+    for url in ["", "flows.example", "ftp://flows.example", "https://user:pass@flows.example", "https://flows.example/?a=1", &format!("https://{}.example", "a".repeat(2000))] {
+        assert_eq!(put(json!({ "url": url, "token": TOKEN })).await, wrong("url"), "{url}");
+    }
+    for token in ["", "short", "with a space in the middle", "со строкой не из латиницы"] {
+        assert_eq!(put(json!({ "url": flowman.url, "token": token })).await, wrong("token"), "{token}");
+    }
+    assert_eq!(put(json!({ "url": flowman.url })).await, wrong("token"));
+    assert_eq!(put(json!({ "url": flowman.url, "token": 5 })).await.0, 422);
+    assert_eq!(crm.ok("root", "GET", "flowman", None).await, Value::Null, "nothing of this is saved");
+
+    let connected = crm.connect(&flowman.url).await;
+    assert_eq!(connected, json!({ "url": format!("{}/", flowman.url), "token_tail": &TOKEN[TOKEN.len() - 4..] }));
+    assert_eq!(crm.ok("root", "GET", "flowman", None).await, connected);
+    // Тот же узел — токен прежний, другой порт — уже другой сервер.
+    let under = json!({ "url": format!("{}/flows", flowman.url), "token": null });
+    assert_eq!(crm.ok("root", "PUT", "flowman", Some(under)).await["url"], format!("{}/flows", flowman.url));
+    let other = Flowman::new().await;
+    for url in [&other.url, &flowman.url.replace("http:", "https:")] {
+        assert_eq!(put(json!({ "url": url })).await, wrong("token"), "{url}");
+    }
+    let mut ask = async |status: u16, body: String| {
+        let answer = tokio::spawn(crm.request(("cookie", &crm.cookies["root"]), "GET", "flowman/flows", None));
+        let call = flowman.next().await;
+        assert_eq!((call.path.as_str(), call.headers["authorization"].to_str().unwrap()), ("/flows/mycrm/flows", format!("Bearer {TOKEN}").as_str()));
+        call.reply(status, body);
+        let (status, answer) = answer.await.unwrap();
+        (status.as_u16(), answer)
+    };
+    let flows = json!({ "flows": [{ "id": 7, "name": "Won deals", "description": null }, { "id": 9, "name": "Zeta", "description": "z" }] });
+    assert_eq!(ask(200, flows.to_string()).await, (200, flows));
+    for (status, body, code) in [
+        (401, format!("the token {TOKEN} is unknown"), "flowman_refused"),
+        (403, "no".into(), "flowman_refused"),
+        (404, "no".into(), "flowman_unavailable"),
+        (500, format!("{TOKEN}"), "flowman_unavailable"),
+        (200, "<html>".into(), "flowman_unavailable"),
+    ] {
+        let (answered, answer) = ask(status, body).await;
+        assert_eq!((answered, &answer["error"]["code"]), (502, &json!(code)), "{status}: {answer}");
+    }
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    crm.connect(&format!("http://{free}")).await;
+    assert_eq!(crm.refused("GET", "flowman/flows", None).await, (502, "flowman_unavailable".into(), Value::Null));
+
+    // Пока из списка выбран хоть один флоу, подключение не удалить.
+    let flow = crm.flow("account", chosen).await;
+    assert_eq!(crm.refused("DELETE", "flowman", None).await, (409, "in_use".into(), Value::Null));
+    crm.ok("root", "DELETE", &flow, None).await;
+    crm.ok("root", "DELETE", "flowman", None).await;
+    assert_eq!(crm.ok("root", "GET", "flowman", None).await, Value::Null);
+}
+
+/// Флоу из списка: без адреса и секрета; вернуться к адресу можно, только вписав оба.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_flow_is_chosen_from_the_list(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let flowman = Flowman::new().await;
+    crm.connect(&flowman.url).await;
+    let chosen = |changes: Value| flowman.chosen(changes);
+    for (changes, field) in [
+        (json!({ "flow_id": 0 }), "flow_id"),
+        (json!({ "flow_name": " " }), "flow_name"),
+        (json!({ "flow_name": null }), "flow_name"),
+        (json!({ "flow_name": "x".repeat(501) }), "flow_name"),
+        (json!({ "flow_id": null }), "flow_name"),
+        (json!({ "url": format!("{}/webhook/{HOOK}", flowman.url) }), "url"),
+        (json!({ "secret": SECRET }), "secret"),
+    ] {
+        assert_eq!(crm.refused("POST", "objects/account/flows", Some(chosen(changes.clone()))).await, (400, "validation_failed".into(), json!(field)), "{changes}");
+    }
+    let made = crm.ok("root", "POST", "objects/account/flows", Some(chosen(json!({ "flow_name": " Won deals " })))).await;
+    let host = flowman.url.strip_prefix("http://").unwrap();
+    assert_eq!((&made["flow_id"], &made["flow_name"], &made["host"]), (&json!(7), &json!("Won deals"), &json!(host)));
+    let flow = format!("objects/account/flows/{}", made["id"].as_str().unwrap());
+
+    let address = json!({ "url": format!("{}/webhook/{HOOK}", flowman.url), "secret": SECRET });
+    let mut manual = flowman.flow(json!({}));
+    for (key, field) in [("url", "url"), ("secret", "secret")] {
+        manual.as_object_mut().unwrap().remove(key);
+        assert_eq!(crm.refused("PUT", &flow, Some(manual.clone())).await, (400, "validation_failed".into(), json!(field)), "there was no {key}");
+        manual[key] = address[key].clone();
+    }
+    let saved = crm.ok("root", "PUT", &flow, Some(manual.clone())).await;
+    assert_eq!((&saved["flow_id"], &saved["flow_name"], &saved["host"]), (&Value::Null, &Value::Null, &json!(host)));
+    // Теперь адрес есть, и слать его снова не надо.
+    for key in ["url", "secret"] {
+        manual.as_object_mut().unwrap().remove(key);
+    }
+    crm.ok("root", "PUT", &flow, Some(manual)).await;
+    crm.ok("root", "PUT", &flow, Some(chosen(json!({})))).await;
+    let kept: (Option<String>, Option<String>) = sqlx::query_as("SELECT url, secret FROM crm.flow_subscription").fetch_one(&db).await.unwrap();
+    assert_eq!(kept, (None, None), "the old address is forgotten");
+}
+
+/// Выбранный флоу получает то же тело, но по токену подключения, и повторяют его так же.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_chosen_flow_is_started_with_the_token(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.connect(&flowman.url).await;
+    let flow = crm.flow("account", flowman.chosen(json!({ "events": ["created"] }))).await;
+    let _worker = Worker::new(&db);
+    let ids = crm.batch((0..3).map(|n| json!({ "name": format!("A{n}") })).collect()).await;
+    let call = flowman.next().await;
+    assert_eq!((call.path.as_str(), call.headers["authorization"].to_str().unwrap()), ("/mycrm/flows/7/events", format!("Bearer {TOKEN}").as_str()));
+    assert!(!call.headers.contains_key("x-hub-signature-256"));
+    assert_eq!((call.records(), &call.body["event"]), (ids, &json!("created")));
+    let body = call.text.clone();
+    call.reply(502, "gone");
+    crm.until("SELECT count(*) = 3 FROM crm.flow_delivery WHERE status = 'pending' AND attempts = 1").await;
+    crm.hurry("next_try_at = now()").await;
+    let again = flowman.next().await;
+    assert_eq!(again.text, body);
+    again.reply(202, r#"{"status":"duplicate"}"#);
+    crm.until("SELECT count(*) = 3 FROM crm.flow_delivery WHERE status = 'done' AND run_id IS NULL").await;
+
+    // Токен отозвали, а Flowman его ещё и процитировал.
+    let acme = crm.account("Acme").await;
+    flowman.next().await.reply(401, format!("the token {TOKEN} is revoked"));
+    crm.status(&acme, "failed").await;
+    let failed = &crm.rows(&flow).await[0];
+    assert_eq!(failed["error"], "Flowman refused with 401: the token … is revoked");
+    assert_eq!(crm.card("root", &acme).await["runs"][0]["flowman_url"], format!("{}/executions", flowman.url));
+
+    // Подключение сменили — ждавшие уходят новому, и пауза прежнего им не указ.
+    let acme = crm.account("Busy").await;
+    flowman.next().await.reply_with(429, "slow down", &[("retry-after", "3000")]);
+    crm.until("SELECT coalesce(paused_until > now() + interval '40 minutes', false) FROM crm.flow_subscription").await;
+    crm.status(&acme, "pending").await;
+    let mut next = Flowman::new().await;
+    crm.connect(&next.url).await;
+    let call = next.next().await;
+    assert_eq!(call.about().0, acme);
+    call.accept(9);
+    crm.status(&acme, "done").await;
+
+    // Кнопка — тоже флоу из списка.
+    let standard = crm.role("Standard User").await;
+    let button = crm.flow("account", next.button(&[&standard], json!({ "flow_id": 8, "flow_name": "Bill", "url": null, "secret": null }))).await;
+    assert_eq!(crm.press("dana", &acme, button.rsplit('/').next().unwrap()).await.0, 202);
+    let call = next.next().await;
+    assert_eq!((call.path.as_str(), &call.body["event"]), ("/mycrm/flows/8/events", &json!("requested")));
+    call.accept(10);
 }
