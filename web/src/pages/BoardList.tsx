@@ -23,7 +23,7 @@ const RecordBoard = onDemand(() => import('../components/RecordBoard'), 'default
 const NO_COUNTS: BoardCounts = { columns: [] };
 
 /** Список записей доской (docs/board.md): отбор, представления и выгрузка — те же, что у таблицы. */
-export function BoardList({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged, search, onSearch, board }: ListPageProps & { board: Board }) {
+export function BoardList({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged, search, onSearch, q, board }: ListPageProps & { board: Board }) {
   const object = describe.name;
   const { objects } = useObjects();
   const { available } = fields;
@@ -35,15 +35,15 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   const sort = usableSort(url.sort, available, objects);
   const savedView = viewParam(view);
 
-  // Набор текста в поиске и условии — один запрос, а не на каждую букву.
-  const selectionKey = JSON.stringify([search.trim(), filterKey(filter)]);
-  const settled = useDebounced(selectionKey, 250);
-  const latest = useRef({ q: '', filter: NO_FILTER as ListFilter });
-  if (selectionKey === settled) latest.current = { q: search.trim(), filter };
+  // Набор текста в условии — один запрос, а не на каждую букву; у поиска так же.
+  const filterText = filterKey(filter);
+  const settled = useDebounced(filterText, 250);
+  const latest = useRef<ListFilter>(NO_FILTER);
+  if (filterText === settled) latest.current = filter;
   const query = useMemo(
-    () => listQuery({ view: { id: view.id }, sort, include: [], ...latest.current }),
+    () => listQuery({ view: { id: view.id }, sort, include: [], q, filter: latest.current }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [view.id, sort, settled],
+    [view.id, sort, settled, q],
   );
 
   const [version, setVersion] = useState(0);
@@ -106,7 +106,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         search={search}
         onSearch={onSearch}
         exporting={exporting}
-        onExport={() => void exportCsv(listQuery({ view, sort, q: search.trim(), filter, include: url.columns.filter(isRelated) }), url.columns.flatMap((name) => available.find((f) => f.name === name) ?? []), total)}
+        onExport={() => void exportCsv(listQuery({ view, sort, q, filter, include: url.columns.filter(isRelated) }), url.columns.flatMap((name) => available.find((f) => f.name === name) ?? []), total)}
         settings={<ListSettings board onBoard={() => url.setBoard(null)} />}
       >
         <button type="button" aria-expanded={filtering} onClick={() => setFiltering(!filtering)}>

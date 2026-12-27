@@ -3,7 +3,7 @@
 // и в запросе страницы, и в выгрузке CSV (`listQuery` в lib/views.ts). Сервер подменён на уровне
 // модуля `../api`, таблица — настоящая. И предупреждение администратору у общего представления
 // (`warnings`, `viewWarnings` в lib/views.ts).
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -433,5 +433,141 @@ describe('RecordList: accepting quotes', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(mocks.saveRecords).toHaveBeenCalledTimes(2));
     expect(mocks.saveRecords.mock.calls[1]![1].records).toEqual([{ id: 'Q1', name: 'Mine', _seen: { name: 'Bob' } }]);
+  });
+});
+
+describe('RecordList: Back returns the same list', () => {
+  /** 130 записей; с «acme» в названии — каждая вторая. */
+  const ALL = Array.from({ length: 130 }, (_, n) => ({ id: `C${n}`, name: `${n % 2 ? 'Acme' : 'Globex'} ${n}`, phone: null, _access: { read: true, edit: true, delete: true } }));
+  let server = ALL;
+  beforeEach(() => {
+    server = ALL;
+    mocks.listRecords.mockImplementation(async (_object: string, { q = '', limit = 50, offset = 0 }: ListQuery) => {
+      const found = server.filter((r) => r.name.toLowerCase().includes(q));
+      return { records: found.slice(offset, offset + limit), total: found.length, limit, offset };
+    });
+  });
+  const search = () => screen.getByLabelText<HTMLInputElement>('Search by name');
+  const at = (router: ReturnType<typeof open>) => router.state.location.pathname + router.state.location.search;
+  const asked = () => pageQueries().map(({ q, offset, sort }) => ({ q, offset, sort }));
+  const go = (router: ReturnType<typeof open>, to: string | number) => act(() => (typeof to === 'number' ? router.navigate(to) : router.navigate(to)));
+
+  it('with its search and page, and the address changes once per word', async () => {
+    const router = open('/o/contact', []);
+    await screen.findByText('Globex 0');
+    const changes: string[] = [];
+    const stop = router.subscribe(({ historyAction, location }) => changes.push(`${historyAction} ${location.search}`));
+    for (const text of ['a', 'ac', 'acm', 'acme']) fireEvent.change(search(), { target: { value: text } });
+    await waitFor(() => expect(screen.queryByText('Globex 0')).toBeNull());
+    stop();
+    expect(new Set(changes)).toEqual(new Set(['REPLACE ?q=acme']));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to next page' }));
+    await screen.findByText('Acme 101');
+    expect(at(router)).toBe('/o/contact?q=acme&page=2');
+
+    await go(router, '/o/contact/C101');
+    mocks.listRecords.mockClear();
+    await go(router, -1);
+    await screen.findByText('Acme 101');
+    expect(search().value).toBe('acme');
+    // Сразу та же страница: ни первой, ни списка без поиска не спрашивали.
+    expect(asked()).toEqual([{ q: 'acme', offset: 50, sort: 'name' }]);
+    expect(at(router)).toBe('/o/contact?q=acme&page=2');
+  });
+
+  it('with its scroll and the focus on the record that was opened', async () => {
+    const scroller = () => document.querySelector<HTMLElement>('.dg-virtualScroller')!;
+    const router = open('/o/contact?page=2', []);
+    const cell = (await screen.findByText('Globex 60')).closest<HTMLElement>('[role="gridcell"]')!;
+    act(() => cell.focus());
+    fireEvent.click(cell);
+    scroller().scrollTop = 120;
+    fireEvent.scroll(scroller());
+    await go(router, '/o/contact/C60');
+    await go(router, -1);
+    await screen.findByText('Globex 60');
+    await waitFor(() => expect(scroller().scrollTop).toBe(120));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByText('Globex 60').closest('[role="gridcell"]')));
+    // Открытый заново по ссылке список фокуса не берёт.
+    await go(router, '/elsewhere');
+    await go(router, '/o/contact?page=2');
+    await screen.findByText('Globex 60');
+    expect([document.activeElement, scroller().scrollTop]).toEqual([document.body, 0]);
+  });
+
+  it('and does not touch what is typed when the address takes it', async () => {
+    const router = open('/o/contact', []);
+    await screen.findByText('Globex 0');
+    fireEvent.change(search(), { target: { value: 'acme ' } });
+    await waitFor(() => expect(screen.queryByText('Globex 0')).toBeNull());
+    expect([at(router), search().value]).toEqual(['/o/contact?q=acme', 'acme ']);
+  });
+
+  it('while a link opens it clean, and then Back brings the search again', async () => {
+    const router = open('/o/contact?q=acme&page=2', []);
+    await screen.findByText('Acme 101');
+    await go(router, '/o/contact');
+    await screen.findByText('Globex 0');
+    expect(search().value).toBe('');
+    // Прежний поиск не дописывается в чистый адрес, когда истечёт ожидание набора.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+    expect(at(router)).toBe('/o/contact');
+    await go(router, -1);
+    await screen.findByText('Acme 101');
+    expect(search().value).toBe('acme');
+    expect(at(router)).toBe('/o/contact?q=acme&page=2');
+  });
+
+  it('also over a shorter list: its number of records does not cut the page', async () => {
+    const router = open('/o/contact?page=3', []);
+    await screen.findByText('Globex 100');
+    await go(router, '/o/contact?q=acme+101');
+    await screen.findByText('Acme 101');
+    await waitFor(() => expect(screen.queryByText('Globex 100')).toBeNull());
+    await go(router, -1);
+    await screen.findByText('Globex 100');
+    expect(at(router)).toBe('/o/contact?page=3');
+  });
+
+  it('from the first page after another order or search, and from the last one when there are fewer records', async () => {
+    const router = open('/o/contact?page=3', []);
+    await screen.findByText('Globex 100');
+    fireEvent.click(screen.getByText('phone'));
+    await waitFor(() => expect(asked().at(-1)).toEqual({ q: '', offset: 0, sort: 'phone' }));
+    expect(at(router)).toBe('/o/contact?sort=phone');
+    await go(router, '/o/contact?page=3');
+    await screen.findByText('Globex 100');
+    fireEvent.change(search(), { target: { value: 'acme' } });
+    await waitFor(() => expect(at(router)).toBe('/o/contact?q=acme'));
+
+    const filter = JSON.stringify({ conditions: [{ field: 'phone', op: 'is_empty' }] });
+    await go(router, `/o/contact?${new URLSearchParams({ filter, page: '3' })}`);
+    fireEvent.click(await screen.findByRole('button', { name: /^Remove filter/ }));
+    await waitFor(() => expect(at(router)).toBe('/o/contact'));
+
+    server = ALL.slice(0, 60);
+    await go(router, '/o/contact/C1');
+    await go(router, '/o/contact?page=3');
+    await waitFor(() => expect(at(router)).toBe('/o/contact?page=2'));
+    expect(await screen.findByText('Globex 58')).toBeTruthy();
+  });
+
+  it('without asking about the edits when the page itself is gone after Save', async () => {
+    server = ALL.slice(0, 52);
+    const router = open('/o/contact?page=2', []);
+    await screen.findByText('Globex 50');
+    for (const [was, now] of [['Globex 50', 'Mine'], ['Acme 51', '']] as const) {
+      fireEvent.click(within(screen.getByText(was).closest<HTMLElement>('[role="row"]')!).getByRole('button', { name: 'Edit name' }));
+      const box = await screen.findByDisplayValue(was);
+      fireEvent.change(box, { target: { value: now } });
+      fireEvent.keyDown(box, { key: 'Enter' });
+    }
+    // Первая сохранилась, у второй ошибка, а записей стало 40: второй страницы больше нет.
+    server = ALL.slice(0, 40);
+    mocks.saveRecords.mockResolvedValue([{ id: 'C50', action: 'updated' }]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(at(router)).toBe('/o/contact'));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByText('1 record changed')).toBeTruthy();
   });
 });

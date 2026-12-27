@@ -6,6 +6,11 @@
 - Страница списка (MC-40): таблица — `RecordTable` в `RecordList.tsx`, доска — `BoardList.tsx` и `RecordBoard.tsx`; общее — в
   `pages/listState.ts` и `components/ListParts.tsx`, туда и добавлять новое для обоих видов. Новое свойство представления — в
   `ListViewInput`, `isModified`, `viewInput`, `ALL_VIEW` (`lib/views.ts`) и в «Edit view» (`ViewBar`), иначе правка названия его сотрёт.
+- Адрес списка (MC-78) — источник отбора: `q`, `page`, `size` рядом с `filter` и `sort`; правка — только `useListParams` и `useListSearch`, с
+  `replace`. Новый параметр отбора обязан сбросить `page`. Грид сам просит первую страницу на новый порядок и пока не знает числа записей:
+  обе просьбы на «назад» — лишние (`listedKey`, `rowCount` = −1).
+- Новая страница — в `pages.tsx` через `onDemand`, а не обычным `import`: иначе таблица или графики попадут в первую загрузку (ловит
+  `onDemand.test.tsx`). Описание объекта в памяти между страницами не держать: в нём права, а карточка ждёт его вместе с записью.
 - Доска: `cards` и `total` колонок меняются одним `setState`; перечитывание после отказа не должно стирать его текст (`keepError`).
 - Клиент: `toFilter` приводит значение флажка к boolean — операции без значения должны быть в
   `WITHOUT_VALUE` (`web/src/lib/filters.ts`), иначе сервер получит `value: false` и откажет.

@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   useBlocker,
+  useLocation,
   useNavigate,
   useParams,
   useSearchParams,
@@ -12,9 +13,9 @@ import {
   useGridApiRef,
   type GridColDef,
   type GridFilterModel,
-  type GridPaginationModel,
   type GridRowId,
   type GridRowSelectionModel,
+  type GridScrollParams,
 } from '@cleververve/datagrid';
 
 import {
@@ -30,7 +31,7 @@ import { CellEditor, CellView, InlineEditContext, RowMarker, type InlineEditValu
 import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { FilterChips, ListHeader, ListNotices } from '../components/ListParts';
-import { useAsync, useDebounced } from '../hooks';
+import { useAsync } from '../hooks';
 import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, startsText, wouldAccept } from '../lib/acceptance';
 import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
@@ -81,9 +82,8 @@ import {
 } from '../lib/relatedFields';
 import { chooseView, listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
 import { BoardList } from './BoardList';
-import { useCsvExport, useFilterModel, useListParams, type ListPageProps } from './listState';
+import { PAGE_SIZES, useCsvExport, useFilterModel, useListParams, useListSearch, type ListPageProps } from './listState';
 
-const PAGE_SIZES = [25, 50, 100];
 const LOCALE_TEXT = gridLocaleText({ filterValueTrue: t('Yes'), filterValueFalse: t('No') });
 const SLOTS = { columnsManagement: ColumnsManagement };
 
@@ -144,14 +144,14 @@ export function RecordList() {
 }
 
 /** Представление таблицей или доской: что из двух — в нём самом и в адресе страницы (docs/board.md). */
-function ListPage(props: Omit<ListPageProps, 'search' | 'onSearch'>) {
+function ListPage(props: Omit<ListPageProps, 'search' | 'onSearch' | 'q'>) {
   const { describe, view: saved } = props;
   const [params] = useSearchParams();
-  const [search, setSearch] = useState('');
+  const searching = useListSearch();
   const view = useMemo(() => ({ ...saved, board: usableBoard(saved.board, describe) }), [saved, describe]);
   const text = params.get('board');
   const board = useMemo(() => usableBoard(parseBoardParam(text, view.board), describe), [text, view.board, describe]);
-  const page = { ...props, view, search, onSearch: setSearch };
+  const page = { ...props, ...searching, view };
   return board ? <BoardList {...page} board={board} /> : <RecordTable {...page} />;
 }
 
@@ -195,6 +195,8 @@ const MARKER_COLUMN: GridColDef<RecordData> = {
   renderHeader: () => null,
   renderCell: (params) => <RowMarker row={params.row} />,
 };
+/** Где остановились на списке: прокрутка и ячейка с фокусом. Ключ — запись истории браузера, поэтому находит их только «назад». */
+const leftAt = new Map<string, { scroll: GridScrollParams; cell: { id: GridRowId; field: string } | null }>();
 const WAIT_SAVING = t('Saving… wait until it finishes');
 const NO_SELECTION: GridRowSelectionModel = { type: 'include', ids: new Set() };
 
@@ -209,7 +211,7 @@ function focusGrid(box: HTMLElement | null) {
   (cell ?? box)?.focus();
 }
 
-function RecordTable({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged, search, onSearch }: ListPageProps) {
+function RecordTable({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged, search, onSearch, q: query }: ListPageProps) {
   const object = describe.name;
   const apiRef = useGridApiRef();
   const { objects, me } = useObjects();
@@ -255,16 +257,13 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const { columns: visible } = url;
   // Поля связанных записей запрашиваются, только когда показаны; от порядка колонок запрос не зависит.
   const include = useMemo(() => visible.filter(isRelated).sort(), [visible]);
-  const [pagination, setPagination] = useState<GridPaginationModel>({ page: 0, pageSize: 50 });
-  const query = useDebounced(search.trim(), 250);
-
-  // Новый отбор или порядок открывается с первой страницы, откуда бы он ни пришёл.
+  const { pagination, setPagination } = url;
   const listKey = `${sort} ${filterKey(filter)}`;
-  const [pagedKey, setPagedKey] = useState(listKey);
-  if (listKey !== pagedKey) {
-    setPagedKey(listKey);
-    setPagination((p) => ({ ...p, page: 0 }));
-  }
+  // На новый порядок или фильтр грид просит первую страницу ещё до этого эффекта, а страница уже названа в адресе: вернулись на третью.
+  const listedKey = useRef(listKey);
+  useLayoutEffect(() => {
+    listedKey.current = listKey;
+  }, [listKey]);
 
   // --- Правка в ячейках (docs/inline-edit.md) ---
   // Ячейки правят существующие записи: поле, которое роли дают только в новых, — только для чтения.
@@ -429,8 +428,11 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const viewId = view.id;
   const blocker = useBlocker(
     useCallback(
-      (({ currentLocation, nextLocation }) =>
-        dirtyRef.current && isLeaving(currentLocation, nextLocation, viewId)) satisfies BlockerFunction,
+      (({ currentLocation, nextLocation, historyAction }) =>
+        dirtyRef.current &&
+        // Свою правку адреса список делает, уже спросив, а страницу за последней грид меняет и без вопроса.
+        !(historyAction === 'REPLACE' && currentLocation.pathname === nextLocation.pathname) &&
+        isLeaving(currentLocation, nextLocation, viewId)) satisfies BlockerFunction,
       [viewId],
     ),
   );
@@ -459,6 +461,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   // оно называется в каждом запросе списка — страницы, перечитывания после Save, экспорта.
   const savedView = viewParam(view);
   const listed = { view, sort, q: query, filter, include };
+  /** О каких записях список: у другого отбора и число записей другое. */
+  const selectedKey = `${savedView}|${listKey}|${query}`;
   const loadPage = async (signal?: AbortSignal) => {
     const list = await api.listRecords(
       object,
@@ -472,12 +476,14 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     // Названия связанных записей нужны и скрытым колонкам: их могут включить.
     const ids = new Set([...lookupIds(available, list.records), ...filterRecordIds(filter, available)]);
     const names = await api.names([...ids], signal);
-    return { list, names };
+    return { list, names, of: selectedKey };
   };
   const page = useAsync(
     (signal) => loadPage(signal),
     [object, savedView, pagination.page, pagination.pageSize, listKey, query, available, include.join(), canEdit],
   );
+  // Вернулись на четвёртую страницу: пока не известно, сколько записей, грид не должен счесть её лишней и уйти на первую.
+  const rowCount = pagination.page > 0 && page.data?.of !== selectedKey ? -1 : (page.data?.list.total ?? 0);
   // Представление удалили, пока список открыт: сервер его не знает, и каждый запрос с ним отвергнут.
   // Перечень перечитывается — список откроется с представления по умолчанию и скажет, что прежнего нет.
   // С несохранёнными правками остаётся ошибка: переход на другое представление их бы стёр.
@@ -488,6 +494,26 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     // Перечень не прочитался — остаётся ошибка самого списка.
     if (gone) onViewsGoneRef.current().catch(() => undefined);
   }, [gone]);
+  const { key: entry } = useLocation();
+  const [back] = useState(() => leftAt.get(entry));
+  const returned = useRef(false);
+  const loaded = page.data !== null;
+  useLayoutEffect(() => {
+    const grid = apiRef.current;
+    if (!back || !loaded || !grid || returned.current) return;
+    returned.current = true;
+    // Человек уже занят другим — фокус не отбирать.
+    if (back.cell && grid.getRow(back.cell.id) && !document.activeElement?.matches('input, textarea, select, button, a')) grid.setCellFocus(back.cell.id, back.cell.field);
+    // Высоту строк грид получит следующей отрисовкой: до неё прокручивать нечего.
+    requestAnimationFrame(() => grid.scroll(back.scroll));
+  }, [apiRef, back, loaded]);
+  useEffect(
+    () => () => {
+      const grid = apiRef.current;
+      if (grid) leftAt.set(entry, { scroll: grid.getScrollPosition(), cell: grid.state.focus.cell });
+    },
+    [apiRef, entry],
+  );
   /** Ключ запроса страницы: перечитывание после Save не должно затереть более свежую загрузку. */
   const loadKey = `${object}|${savedView}|${pagination.page}|${pagination.pageSize}|${listKey}|${query}|${include.join()}|${canEdit}`;
   const loadKeyRef = useRef(loadKey);
@@ -740,12 +766,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       <ListHeader
         describe={describe}
         search={search}
-        onSearch={(text) =>
-          guard(() => {
-            onSearch(text);
-            setPagination((p) => ({ ...p, page: 0 }));
-          })
-        }
+        onSearch={(text) => guard(() => onSearch(text))}
         exporting={exporting}
         onExport={() =>
           guard(
@@ -894,12 +915,14 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
             pagination
             paginationMode="server"
             paginationModel={pagination}
-            onPaginationModelChange={(next) =>
+            onPaginationModelChange={(next) => {
+              if (listedKey.current !== listKey) return;
               // Страницу за последней грид возвращает сам; правки по Id такую смену переживают.
-              isGridClamp(pagination, next, page.data?.list.total ?? 0) ? setPagination(next) : guard(() => setPagination(next))
-            }
+              if (isGridClamp(pagination, next, rowCount)) setPagination(next);
+              else guard(() => setPagination(next));
+            }}
             pageSizeOptions={PAGE_SIZES}
-            rowCount={page.data?.list.total ?? 0}
+            rowCount={rowCount}
             disableRowSelectionOnClick
             checkboxSelection={canEdit}
             disableRowSelectionExcludeModel

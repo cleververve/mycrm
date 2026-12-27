@@ -383,3 +383,15 @@ it('дорожка «Other» называет значение поля на к�
   expect(item('Task 1').textContent).toContain('Assigned ToZoe');
   expect(item('Task 2').textContent).not.toContain('Assigned To');
 });
+
+it('«назад» из карточки возвращает доску с прежним поиском', async () => {
+  const router = await opened();
+  fireEvent.change(screen.getByLabelText('Search by name'), { target: { value: 'Task 1' } });
+  await waitFor(() => expect(router.state.location.search).toBe('?q=Task+1'));
+  await act(() => router.navigate('/elsewhere'));
+  mocks.countColumns.mockClear();
+  await act(() => router.navigate(-1));
+  await screen.findByText('Task 1');
+  expect(screen.getByLabelText<HTMLInputElement>('Search by name').value).toBe('Task 1');
+  expect(mocks.countColumns.mock.calls.map((call) => (call[2] as ListQuery).q)).toEqual(['Task 1']);
+});

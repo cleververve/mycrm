@@ -1215,7 +1215,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add a `usePageTitle(text)` hook where each page renders its `h1`, and focus `main` when the pathname changes.
 - Effort: S
 
-### [R20261224-31] Restore the list search and page after Back
+### [R20261224-31] Restore the list search and page after Back [RESOLVED as of 2026-12-27]
+- Status: done, MC-78: search, page and page size live in the URL of the table and the board; the table also returns to its scroll and focused cell
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/pages/RecordList.tsx:342-343
@@ -1255,8 +1256,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-36] Load the record page in parallel and cache object descriptions
-- Severity: P3
 - Status: partly, MC-78: the record is requested together with its description and layout, and each related list together with its description (one wait less each); descriptions are not cached on purpose: they carry access rights, and the page waits for the record anyway
+- Severity: P3
 - Area: performance
 - Location: web/src/pages/RecordPage.tsx:95-112; web/src/components/RelatedLists.tsx:25-42; server/src/meta.rs:119-262
 - Problem: The page waits for the description and layout, then the record, then names; each related list repeats the same sequence, and descriptions are never cached. A page with 10 related lists makes 30+ requests against 10 connections.

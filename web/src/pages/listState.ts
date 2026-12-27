@@ -1,8 +1,9 @@
 // Общее у таблицы и доски списка: состояние в адресе страницы, фильтр, выгрузка.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
 
 import type { Board, FieldMeta, FilterMode, ListFilter, ListQuery, ListView, ObjectDescribe } from '../api';
+import { useDebounced } from '../hooks';
 import { boardParam } from '../lib/board';
 import { downloadCsv } from '../lib/csv';
 import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
@@ -26,15 +27,16 @@ export interface ListPageProps {
   /** Строка поиска: общая у таблицы и доски. */
   search: string;
   onSearch: (text: string) => void;
+  /** Поиск, по которому отобран список: набранное, когда его перестали менять. */
+  q: string;
 }
 
-/**
- * То, чем список отличается от своего представления, живёт в адресе страницы:
- * его можно переслать, а «назад» из карточки возвращает тот же список.
- */
-export function useListParams(fields: ListFields, view: ListView) {
-  const [params, setParams] = useSearchParams();
+export const PAGE_SIZES = [25, 50, 100];
+const PAGE_SIZE = 50;
 
+/** Адрес списка и правка его параметров: новых записей в истории браузера она не делает. */
+function useAddress() {
+  const [params, setParams] = useSearchParams();
   const set = (changes: Record<string, string | null>) =>
     setParams(
       (current) => {
@@ -47,25 +49,63 @@ export function useListParams(fields: ListFields, view: ListView) {
       },
       { replace: true },
     );
+  return { params, set };
+}
+
+/** Поиск по названию: набранное остаётся в поле, а в адрес уходит, когда набирать перестали. */
+export function useListSearch() {
+  const { params, set } = useAddress();
+  const { key } = useLocation();
+  const came = useNavigationType();
+  const q = (params.get('q') ?? '').trim();
+  const [search, setSearch] = useState(q);
+  // Перешли по ссылке или «назад» на тот же список: поиск — из нового адреса. Свои правки адреса — всегда REPLACE.
+  const [seen, setSeen] = useState(key);
+  if (key !== seen) {
+    setSeen(key);
+    if (came !== 'REPLACE') setSearch(q);
+  }
+  const text = search.trim();
+  const settled = useDebounced(text, 250);
+  useEffect(() => {
+    if (settled === text && text !== q) set({ q: text || null, page: null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settled, text, q]);
+  return { search, onSearch: setSearch, q };
+}
+
+/**
+ * То, чем список отличается от своего представления, живёт в адресе страницы, и поиск со страницей тоже:
+ * его можно переслать, а «назад» из карточки возвращает тот же список.
+ */
+export function useListParams(fields: ListFields, view: ListView) {
+  const { params, set } = useAddress();
 
   const columnsText = params.get('columns');
   const modeText = params.get('filters');
   const filterMode: FilterMode = modeText === 'row' || modeText === 'panel' ? modeText : view.filter_mode;
   const modeParam = (mode: FilterMode) => (mode === view.filter_mode ? null : mode);
+  const page = Math.max(1, Number(/^\d{1,6}$/.exec(params.get('page') ?? '')?.[0] ?? 1)) - 1;
+  const size = Number(params.get('size'));
+  const pageSize = PAGE_SIZES.includes(size) ? size : PAGE_SIZE;
+  // Другой отбор или порядок открывается с первой страницы: `page: null`.
   return {
     filterText: params.get('filter'),
-    setFilter: (filter: ListFilter) => set({ filter: filterParam(filter, view.filter) }),
+    setFilter: (filter: ListFilter) => set({ filter: filterParam(filter, view.filter), page: null }),
     filterMode,
     setFilterMode: (mode: FilterMode) => set({ filters: modeParam(mode) }),
     /** Другой способ фильтрации с пустым фильтром: прежний он показать не может. */
     setFilterModeCleared: (mode: FilterMode) =>
-      set({ filters: modeParam(mode), filter: filterParam(NO_FILTER, view.filter) }),
+      set({ filters: modeParam(mode), filter: filterParam(NO_FILTER, view.filter), page: null }),
     sort: params.get('sort') || view.sort,
-    setSort: (sort: string) => set({ sort: sort === view.sort ? null : sort }),
+    setSort: (sort: string) => set({ sort: sort === view.sort ? null : sort, page: null }),
     columns: useMemo(() => columnsFromParam(columnsText, view, fields), [columnsText, view, fields]),
     setColumns: (columns: string[]) => set({ columns: columnsParam(columns, view, fields) }),
     setBoard: (board: Board | null) => set({ board: boardParam(board, view.board) }),
-    reset: () => set({ filter: null, sort: null, columns: null, filters: null, board: null }),
+    pagination: useMemo(() => ({ page, pageSize }), [page, pageSize]),
+    setPagination: (next: { page: number; pageSize: number }) =>
+      set({ page: next.page === 0 ? null : String(next.page + 1), size: next.pageSize === PAGE_SIZE ? null : String(next.pageSize) }),
+    reset: () => set({ filter: null, sort: null, columns: null, filters: null, board: null, page: null }),
   };
 }
 
