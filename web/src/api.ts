@@ -1,4 +1,5 @@
 // Клиент HTTP API сервера mycrm.
+import { withCode } from './lib/errorCode';
 import { language as spoken, t } from './lib/i18n';
 import { requestLanguage } from './lib/languages';
 
@@ -473,8 +474,10 @@ export class ApiError extends Error {
     readonly line: number | null = null,
     /** То же у группы строк. */
     readonly group: number | null = null,
+    /** Номер запроса у ошибки 5xx; в `message` он уже есть. */
+    readonly requestId: string | null = null,
   ) {
-    super(message);
+    super(withCode(message, requestId));
     this.name = 'ApiError';
   }
 }
@@ -540,7 +543,7 @@ async function answer<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const error = (
       payload as {
-        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[]; line?: number | null; group?: number | null };
+        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[]; line?: number | null; group?: number | null; request_id?: string };
       } | null
     )?.error;
     // 401 с этим кодом — сессии нет или она кончилась; неверный пароль приходит с другим кодом.
@@ -553,6 +556,7 @@ async function answer<T>(response: Response): Promise<T> {
       Array.isArray(error?.errors) ? error.errors : [],
       error?.line ?? null,
       error?.group ?? null,
+      error?.request_id ?? null,
     );
   }
   return payload as T;

@@ -2837,5 +2837,6 @@
  "After saving, managers will have the owner's access to {object} records of their subordinates.": "Po zapisaniu kierownicy będą mieć dostęp właściciela do rekordów obiektu {object} swoich podwładnych.",
  "Add this contact first, or choose none.": "Najpierw dodaj ten kontakt albo usuń wybór.",
  "This part of the CRM did not load: a new version was released, or the connection was lost.": "Ta część CRM nie została wczytana: wydano nową wersję lub utracono połączenie.",
- "Reload the page": "Odśwież stronę"
+ "Reload the page": "Odśwież stronę",
+ "{message} (error code: {code})": "{message} (kod błędu: {code})"
 }

@@ -23,6 +23,8 @@
 ## Ответы
 
 - Каждый ответ `/api/*`: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, CSP `default-src 'none'; frame-ancestors 'none'`.
+- `X-Request-Id` — номер запроса; ответы с секретом не сжимаются: [server-log.md](server-log.md). Без входа, кроме самого входа и списка языков,
+  отвечает `GET /api/health`: только «да» и «нет».
 - Страница: CSP — только свои скрипты и адреса, `Referrer-Policy: same-origin`, `nosniff` (`server/src/web.rs`).
 - По сети — только HTTPS: [https.md](https.md).
 

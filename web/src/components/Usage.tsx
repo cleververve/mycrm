@@ -119,7 +119,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
       const look = before?.used == null
         ? t('Check the table before you try again.')
         : t('Check the table before you try again: the period from {date} had {amount} used.', { date: formatDate(before.period_start), amount: amountOf(before.used) });
-      setFailed(lost ? uncertainError(t('the usage'), look) : reason);
+      setFailed(lost ? uncertainError(t('the usage'), look, reason) : reason);
       if (lost) reload();
     } finally {
       setSaving(false);

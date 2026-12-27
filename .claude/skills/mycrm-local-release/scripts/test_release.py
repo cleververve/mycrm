@@ -75,6 +75,7 @@ elif a[0] == 'exec':
             if 'to_regclass' not in sql and not stands: sys.exit('relation "_sqlx_migrations" does not exist')
             print('\n'.join(stands))
         elif sql == 'SELECT 1': hang('ready'); print(1)
+        elif sql == 'ANALYZE': hang('analyze'); D.joinpath('admin').open('a').write(f'ANALYZE {f.name}\n')
         else: f.write_text(sys.stdin.read())
 '''
 # Сборка, чей потомок не слушает сигналов родителя и пишет в папку, пока жив.
@@ -124,7 +125,8 @@ fn main() {
         if *act == "fail" || (*act == "fail-live" && live) { eprintln!("migration {v} failed"); std::process::exit(1); }
         let mut lines: Vec<String> = text.lines().map(String::from).collect();
         lines.push(format!("mig {v}"));
-        if *act == "lose" || (*act == "lose-live" && live) { lines.retain(|l| l != "crm.account 3"); lines.push("crm.account 1".into()); } else { lines.push(format!("crm.new_{v} 0")); }
+        if *act == "lose" || (*act == "lose-live" && live) { lines.retain(|l| l != "crm.account 3"); lines.push("crm.account 1".into()); }
+        else if *act == "sweep" || *act == "forget" { lines.retain(|l| l != "crm.session 5"); if *act == "sweep" { lines.push("crm.session 1".into()); } } else { lines.push(format!("crm.new_{v} 0")); }
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
         if *act == "die-once" && live { eprintln!("panicked after migration"); std::process::exit(1); }
     }
@@ -720,6 +722,17 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(before, out)
         self.assertIn('crm.account 3', (self.fake / '5432' / before).read_text())
         self.assertFalse((self.dir / 'state/release-env').exists())
+        # Статистика собрана у базы из копии и до того, как на неё перешли.
+        made, analyzed, renamed, *_ = (self.fake / 'admin').read_text().splitlines()
+        self.assertEqual(analyzed, 'ANALYZE ' + re.search('"(.+)"', made)[1])
+        self.assertTrue(renamed.startswith('ALTER DATABASE'))
+
+    def test_a_copy_without_statistics_is_still_restored(self):
+        copy = self.dir / 'copy.dump'
+        copy.write_text('crm.account 2\nmig 60\n')
+        (self.fake / 'fail-analyze').touch()
+        self.assertIn('статистику для запросов собрать не вышло', self.release('restore', copy, '--swap', code=0))
+        self.assertIn('crm.account 2', self.base())
 
     def test_restore_on_a_new_computer(self):
         """База пустая, CRM ещё не запускали; скрипт сам знает, где лежит дерево."""
@@ -879,6 +892,15 @@ class ReleaseTest(unittest.TestCase):
         self.untouched(head)
         self.release('deploy', 'mc-1', '--allow-loss', code=0)
         self.assertIn('crm.account 1', self.base())
+
+    def test_rows_the_server_removes_itself_are_shown_and_not_lost(self):
+        (self.fake / '5432/crm').write_text('crm.account 3\ncrm.session 5\nmig 60\n')
+        self.commit(self.tree, [(60, 'add'), (61, 'forget')])
+        self.assertIn('убавляет строки: crm.session', self.release('check', 'mc-1', code=1))  # таблицы не стало вовсе
+        self.commit(self.tree, [(60, 'add'), (61, 'sweep')])
+        out = self.release('deploy', 'mc-1', code=0)
+        self.assertEqual(out.count('crm.session: 5 → 1'), 2, out)  # на пробе и на рабочей базе
+        self.assertIn('crm.session 1', self.base())
 
     def test_a_stopped_crm_needs_its_environment(self):
         self.old.kill()

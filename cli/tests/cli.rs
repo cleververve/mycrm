@@ -143,6 +143,17 @@ fn requests_carry_the_token_and_do_not_follow_redirects() {
 }
 
 #[test]
+fn a_breakdown_of_the_server_shows_its_number() {
+    let numbered = |body: &str| ("500 Internal Server Error", "x-request-id: 1a2b3c4d".to_string(), body.to_string());
+    let server = Server::start(vec![numbered(r#"{"error":{"code":"internal_error","message":"internal server error","request_id":"1a2b3c4d"}}"#), numbered("")]);
+    let home = Home::signed_in("number", &server);
+    for code in ["internal_error", "unexpected_answer"] {
+        let said = err(&home.run(&["api", "GET", "/api/me"], &[], ""));
+        assert!(said.contains(code) && said.contains(r#""request_id": "1a2b3c4d""#), "{said}");
+    }
+}
+
+#[test]
 fn logout_keeps_the_session_it_could_not_close() {
     let server = Server::start(vec![answer("500 Internal Server Error", "{}"), answer("204 No Content", "")]);
     let home = Home::signed_in("logout", &server);

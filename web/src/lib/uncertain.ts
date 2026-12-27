@@ -1,4 +1,5 @@
 import { ApiError } from '../api';
+import { withCode } from './errorCode';
 import { t } from './i18n';
 
 /** Отказы до записи: флоу до сохранения заняты; соединения с базой не досталось. Обрыв посреди работы — другой код, `connection_lost`. */
@@ -15,6 +16,7 @@ export function staysUncertain(before: boolean, error: Error): boolean {
 }
 
 /** Запрос, который нельзя повторять не глядя: второй раз он записал бы то же самое ещё раз. `look` — предложение, где проверить. */
-export function uncertainError(what: string, look: string): Error {
-  return new Error(`${t('The answer did not arrive, so this may be recorded already: {what}.', { what })} ${look}`);
+export function uncertainError(what: string, look: string, cause: Error): Error {
+  const message = `${t('The answer did not arrive, so this may be recorded already: {what}.', { what })} ${look}`;
+  return new Error(withCode(message, cause instanceof ApiError ? cause.requestId : null));
 }

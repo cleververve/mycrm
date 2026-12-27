@@ -10,7 +10,7 @@ use serde_json::json;
 use sqlx::postgres::PgDatabaseError;
 
 /// Ошибка API. Тело ответа: `{"error": {"code", "message", "field"}}`, а когда
-/// ошибок несколько (сработали правила проверки), ещё и `"errors": [{"message", "field"}]`.
+/// ошибок несколько (сработали правила проверки), ещё и `"errors": [{"message", "field"}]`; у 5xx — `"request_id"`.
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -156,8 +156,18 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.body() }))).into_response()
+        answer(self.status, self.body())
     }
+}
+
+/// Ответ с ошибкой; у 5xx в нём и номер запроса — его называют, когда жалуются.
+pub(crate) fn answer(status: StatusCode, mut error: serde_json::Value) -> Response {
+    if status.is_server_error()
+        && let Some(id) = crate::request_log::id()
+    {
+        error["request_id"] = id.into();
+    }
+    (status, Json(json!({ "error": error }))).into_response()
 }
 
 /// JSON-тело запроса. В отличие от `axum::Json`, отвечает на негодное тело

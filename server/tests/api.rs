@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgPool};
 use tower::ServiceExt;
 
+mod common;
+use common::wait_for_lock;
+
 async fn system_user(db: &PgPool) -> String {
     sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await.unwrap()
 }
@@ -28,7 +31,7 @@ const PATIENT: Duration = Duration::from_secs(120);
 
 /// Приложение без сессии: так его видит тот, кто ещё не вошёл.
 fn anonymous_app(db: &PgPool) -> Router {
-    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() })
+    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() })
 }
 
 /// Выполняет команду с параметром-id пользователя от имени системного пользователя.
@@ -277,7 +280,7 @@ async fn sign_in_and_out(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn plain_http_cookie_is_opt_in(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
+    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() });
     let body = json!({ "username": "dana", "password": "correct horse" });
     let (_, headers, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
@@ -4152,7 +4155,7 @@ impl Users {
 
     /// Те же пользователи у сервера, который даёт триггерам пачки всего 3 секунды.
     fn hurried(mut self, db: &PgPool) -> Self {
-        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
+        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() });
         self
     }
 
@@ -12448,28 +12451,6 @@ async fn sharing_waits_for_an_owner_change(db: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
     assert_eq!(share_rows(&db, &acme).await, 0);
     u.refused("eve", "GET", &format!("records/account/{acme}"), None, "not_found").await;
-}
-
-/// Ждёт, пока запрос `task` встанет на блокировку строки; падает, если он закончился
-/// раньше: тест гонки тогда ничего не проверил бы.
-async fn wait_for_lock<T>(db: &PgPool, task: &tokio::task::JoinHandle<T>) {
-    let mut polls = 0;
-    loop {
-        assert!(!task.is_finished(), "the request finished without waiting for the row lock");
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
-        )
-        .fetch_one(db)
-        .await
-        .unwrap();
-        if waiting {
-            return;
-        }
-        polls += 1;
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        assert!(polls < 2_000, "the request neither waits nor finishes");
-    }
 }
 
 /// Транзакция «от имени» `who`, держащая блокировку строки записи `id`, как её держат
@@ -24323,7 +24304,7 @@ fn mail_state(db: &PgPool, port: u16, password: &str) -> AppState {
         "CRM_SMTP_PORT" => Some(port.to_string()),
         _ => settings.iter().find(|(key, _)| name == format!("CRM_SMTP_{key}")).map(|(_, value)| value.to_string()),
     });
-    AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail, flowman: Default::default(), seats: Default::default(), limits: Default::default() }
+    AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail, flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() }
 }
 
 /// Выставленный счёт уходит клиенту письмом на его языке; отказ, обрыв и повторное нажатие видны отправителю.
@@ -25651,7 +25632,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_session_over_https_stays_there(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
+    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() });
     let https = plain.clone().layer(axum::Extension(mycrm_server::web::Encrypted));
     for (app, secure) in [(plain, false), (https, true)] {
         let body = json!({ "username": "dana", "password": "correct horse" });
@@ -25671,7 +25652,7 @@ async fn an_administrator_is_told_when_the_backups_stop(db: PgPool) {
 
     let folder = std::env::temp_dir().join(format!("mycrm-backups-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
-    u.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: Some(folder.clone()), mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
+    u.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: Some(folder.clone()), mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() });
     let state = async || u.ok("root", "GET", "backups", None).await;
     assert_eq!(state().await, json!({ "problem": "late", "last": null }), "no folder");
     std::fs::create_dir(&folder).unwrap();
@@ -26984,7 +26965,7 @@ async fn a_snapshot_locks_all_the_records_it_reads(db: PgPool) {
 /// Сервер с одним соединением и этими сроками чтения: что осталось на соединении, увидит следующий запрос.
 async fn on_one_connection(db: &PgPool, limits: Limits) -> (PgPool, Router) {
     let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(limits.connect((*db.connect_options()).clone())).await.unwrap();
-    let app = app(AppState { db: pool.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits });
+    let app = app(AppState { db: pool.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits, health: Default::default() });
     (pool, app)
 }
 

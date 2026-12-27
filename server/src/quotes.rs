@@ -1711,7 +1711,7 @@ pub async fn calculate(
             if let Some(group) = group {
                 answer["group"] = json!(group);
             }
-            Ok((error.status, Json(json!({ "error": answer }))).into_response())
+            Ok(crate::error::answer(error.status, answer))
         }
     }
 }

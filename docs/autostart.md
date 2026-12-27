@@ -5,7 +5,7 @@
 | Служба | Что делает |
 |---|---|
 | `mycrm-db` | запускает контейнер `mycrm-db-1` и ждёт, пока база ответит (до 5 минут: Docker поднимается не сразу) |
-| `mycrm-server` | сервер и страница CRM ([https.md](https.md)), после базы; журнал — `~/.local/state/mycrm/server.log` |
+| `mycrm-server` | сервер и страница CRM ([https.md](https.md)), после базы; журнал — `~/.local/state/mycrm/server.log`, что в нём и как проверить сервер — [server-log.md](server-log.md) |
 | `mycrm-backup` + таймер | ночная копия, см. [backup.md](backup.md) |
 
 ## Установка

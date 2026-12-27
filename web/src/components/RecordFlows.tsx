@@ -60,7 +60,7 @@ export function RecordFlows({ object, id, isAdmin }: Props) {
       setPressed(({ [button.id]: _, ...others }) => others);
       const isLost = staysUncertain(lost.current.has(button.id), why);
       if (isLost) lost.current.add(button.id);
-      setFailed(isLost ? uncertainError(button.label, t('Check the runs below before you press it again.')) : why);
+      setFailed(isLost ? uncertainError(button.label, t('Check the runs below before you press it again.'), why) : why);
       if (e instanceof ApiError && e.code === 'unauthorized') return;
     }
     restart();

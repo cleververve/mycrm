@@ -16,7 +16,7 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use crate::auth::{CurrentUser, random_token, token_hash};
 use crate::error::{ApiError, ApiJson};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, request_log};
 
 const PREFIX: &str = "mcrm_";
 const MAX_TOKENS: i64 = 20;
@@ -101,6 +101,7 @@ pub async fn admit(State(db): State<PgPool>, mut request: Request, next: Next) -
         Ok(program) => program,
         Err(error) => return error.into_response(),
     };
+    request_log::by_user(&program.user.id);
     if !is_for_programs(&request) {
         let message = "an API token works only with records and descriptions of objects: sign in to the CRM to do this";
         return ApiError::new(StatusCode::FORBIDDEN, "not_for_programs", message).into_response();

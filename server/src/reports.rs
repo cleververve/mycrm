@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use tokio::sync::Semaphore;
+use tracing::Instrument;
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
@@ -685,7 +686,7 @@ pub async fn run(
         let result = calculate(&mut tx, &access, &definition, plan).await?;
         tx.commit().await?;
         Ok::<_, ApiError>(result)
-    }));
+    }).in_current_span());
     let mut result = calculation.await.map_err(|e| ApiError::from(sqlx::Error::Protocol(format!("report task: {e}"))))??;
     for (list, object, field) in picklists.into_iter().flatten() {
         for group in result[list].as_array_mut().into_iter().flatten() {

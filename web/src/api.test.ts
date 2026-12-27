@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { api, ApiError } from './api';
 import { setTexts } from './lib/i18n';
+import { uncertainError } from './lib/uncertain';
 
 const answers = (status: number, body: unknown) => {
   const fetched = vi.fn((_url: string, _init: RequestInit) =>
@@ -33,6 +34,17 @@ it('asks for translated names on a working page and only for translated messages
   at('/quote-templates', 'en');
   await api.listQuoteTemplates();
   expect([headers()['x-language'], headers()['x-message-language']]).toEqual([undefined, undefined]);
+});
+
+it('names the number of a request that broke down', async () => {
+  const failed = async (status: number, error: object) => {
+    answers(status, { error: { code: 'x', message: 'internal server error', field: null, ...error } });
+    return (await api.me().catch((e: unknown) => e)) as ApiError;
+  };
+  const error = await failed(500, { request_id: '1a2b3c4d' });
+  expect([error.message, error.requestId]).toEqual(['internal server error (error code: 1a2b3c4d)', '1a2b3c4d']);
+  expect(uncertainError('the plan', 'Look at the list.', error).message).toMatch(/Look at the list\. \(error code: 1a2b3c4d\)$/);
+  expect((await failed(409, {})).message).toBe('internal server error');
 });
 
 it('brings the line of the code that is wrong', async () => {

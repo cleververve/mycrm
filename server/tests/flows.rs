@@ -94,7 +94,7 @@ impl Crm {
     }
 
     async fn with(db: &PgPool, trigger_time: Duration, seats: Seats) -> Self {
-        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats, limits: Default::default() });
+        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats, limits: Default::default(), health: Default::default() });
         let (mut cookies, mut ids) = (HashMap::new(), HashMap::new());
         for name in ["root", "dana"] {
             let mut tx = db.begin().await.unwrap();

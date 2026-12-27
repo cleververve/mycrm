@@ -2837,5 +2837,6 @@
  "After saving, managers will have the owner's access to {object} records of their subordinates.": "Når du har gemt, får ledere ejerens adgang til deres underordnedes poster i {object}.",
  "Add this contact first, or choose none.": "Tilføj først denne kontaktperson, eller fjern valget.",
  "This part of the CRM did not load: a new version was released, or the connection was lost.": "Denne del af CRM blev ikke indlæst: Der er udgivet en ny version, eller forbindelsen blev afbrudt.",
- "Reload the page": "Genindlæs siden"
+ "Reload the page": "Genindlæs siden",
+ "{message} (error code: {code})": "{message} (fejlkode: {code})"
 }

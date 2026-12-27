@@ -891,6 +891,20 @@ master-detail, сводные поля, стандартные объекты п
 - [ ] Формула квоты, которая читает по ссылке другой объект: его таблицу снимок заранее не запирает. Правка числа знаков поля там в тот же миг —
   и формула увидит таблицу пустой.
 
+## MC-82 — Журнал запросов, проверка работы, сжатие ответов
+
+Остаток ревью о наблюдении за сервером (`-39`, `-19`, `-93`…`-96`). Контракт — `docs/server-log.md`.
+
+- [x] У каждого запроса номер: в `X-Request-Id`, в строках журнала, в теле ошибок 5xx; страница и `mycrm` его показывают. В журнале — ошибки 5xx,
+  запросы дольше секунды и оборванные; значений, почты и токенов нет.
+- [x] `GET /api/health` без входа: отвечает ли база и ходит ли фоновый работник.
+- [x] JSON и CSV от 1 КБ — в gzip: список из 200 клиентов — 21 КБ вместо 206. Ответы с секретом не сжимаются.
+- [x] Вести базы фоновому работнику собираются: проход — после секунды тишины, но не позже пяти.
+- [x] Выкатка: `ANALYZE` после восстановления копии; убыль строк `billing_queue`, `flow_delivery` и `session` — не потеря, но печатается.
+- [ ] Проверка работы не смотрит отправку флоу (`flow_worker`): её остановка видна только по недоставленным событиям.
+- [ ] Черновики счетов работник тоже убирает сам, когда выставлять нечего: случись это в минуту выкатки, скрипт назовёт это потерей строк. Не считать
+  их нельзя — это данные.
+
 ## MC-75 — Панель над списком записей
 
 Просьба пользователя (2026-12-27): кнопок над списком много, и **New** стоит далеко от поиска.
@@ -1133,8 +1147,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Store the compiled script beside each trigger in `Run`, or in a process cache keyed by source hash. Keep a fresh runtime per record.
 - Effort: S
 
-### [R20261224-19] Split the client bundle by route and compress API responses
-- Status: partly, MC-78: the client is split by route (MC-56 had compressed its files); API responses are still not compressed
+### [R20261224-19] Split the client bundle by route and compress API responses [RESOLVED as of 2026-12-27]
+- Status: done, MC-78: the client is split by route (MC-56 had compressed its files); MC-82: JSON and CSV answers from 1 KB are compressed with gzip, 206 KB → 21 KB for 200 accounts
 - Severity: P3
 - Area: performance
 - Location: web/src/main.tsx:10-61; server/Cargo.toml; server/src/lib.rs:239-241
@@ -1318,7 +1332,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Accept an optional `last_modified_date` in PATCH and return 409 `record_changed`. As a first step re-read the record in `startEdit`.
 - Effort: M
 
-### [R20261224-39] Add a request log, a request id and a health endpoint
+### [R20261224-39] Add a request log, a request id and a health endpoint [RESOLVED as of 2026-12-27]
+- Status: done, MC-82: у запроса номер (`X-Request-Id`, журнал, ошибки 5xx), в журнале — ошибки 5xx и запросы дольше секунды, `GET /api/health` — база и фоновый работник (`docs/server-log.md`)
 - Severity: P3
 - Area: reliability
 - Location: server/src/lib.rs:84-241; server/src/main.rs:36
@@ -1884,7 +1899,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Add the label or number of the row to each `aria-label`.
 - Effort: S
 
-### [R20261224-93] Merge queued wake-ups before the background worker runs a pass
+### [R20261224-93] Merge queued wake-ups before the background worker runs a pass [RESOLVED as of 2026-12-27]
+- Status: done, MC-82: проход начинается после секунды тишины, но не позже пяти секунд
 - Severity: P4
 - Area: performance
 - Location: server/src/action_plans.rs:454-493; server/src/billing.rs:33-97; migrations/0077_usage.sql:568-600
@@ -1893,7 +1909,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: After the first notification keep receiving until 1-2 quiet seconds pass, with an upper limit, and then run the pass.
 - Effort: S
 
-### [R20261224-94] Refresh planner statistics after restoring a backup
+### [R20261224-94] Refresh planner statistics after restoring a backup [RESOLVED as of 2026-12-27]
+- Status: done, MC-82: `ANALYZE` сразу после `pg_restore`, раньше пробы и обмена
 - Severity: P4
 - Area: performance
 - Location: .claude/skills/mycrm-local-release/scripts/release.py:550-628 (`restore`, `swap`)
@@ -1902,7 +1919,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Run `ANALYZE` right after `pg_restore`.
 - Effort: S
 
-### [R20261224-95] Do not count rows removed by the running server as migration loss
+### [R20261224-95] Do not count rows removed by the running server as migration loss [RESOLVED as of 2026-12-27]
+- Status: done, MC-82: `billing_queue`, `flow_delivery` и `session` печатаются, но потерей не считаются; исчезнувшая таблица — по-прежнему потеря
 - Severity: P4
 - Area: devops
 - Location: .claude/skills/mycrm-local-release/scripts/release.py:160-161, 376-398, 474-482; server/src/main.rs:163-175; server/src/billing.rs:91-94
@@ -1911,7 +1929,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Ignore a short list of transient tables in `lost()` but still print them; add a test.
 - Effort: S
 
-### [R20261224-96] Make the two report race tests wait for the lock instead of 500 ms
+### [R20261224-96] Make the two report race tests wait for the lock instead of 500 ms [RESOLVED as of 2026-12-27]
+- Status: done, MC-82: `wait_for_lock` — в `server/tests/common`
 - Severity: P4
 - Area: devops
 - Location: server/tests/reports.rs:488-503, 601-615

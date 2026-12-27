@@ -27,6 +27,7 @@ use tokio::sync::Semaphore;
 use crate::AppState;
 use crate::attempts::{Address, Attempts, Key};
 use crate::error::{ApiError, ApiJson};
+use crate::request_log;
 use crate::tokens::{self, Program};
 use crate::web::Encrypted;
 
@@ -99,6 +100,7 @@ impl FromRequestParts<AppState> for CurrentUser {
         .await?;
         let (id, is_admin) =
             user.ok_or_else(|| ApiError::unauthorized("the session has ended, sign in again"))?;
+        request_log::by_user(&id);
         Ok(CurrentUser { id, is_admin })
     }
 }

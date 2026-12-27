@@ -41,6 +41,8 @@ COUNTS = """SELECT table_schema||'.'||table_name||' '||(xpath('/row/c/text()', q
 table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE'
 AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"""
 VERSIONS = 'SELECT version FROM _sqlx_migrations WHERE success ORDER BY 1'
+# Отсюда сервер убирает строки и сам, едва запустится: счета пересчитаны, событие отправлено, сессия кончилась.
+TRANSIENT = ('crm.billing_queue', 'crm.flow_delivery', 'crm.session')
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Во сколько раз дольше --wait ждать живой процесс: рабочая база медленнее пробной, а прежняя сборка может ждать, пока
 # PostgreSQL бросит оборванную миграцию.
@@ -207,7 +209,7 @@ def changes(before, after):
 
 
 def lost(diff):
-    return sorted(t for t, (a, b) in diff.items() if (b or 0) < (a or 0) or b is None)
+    return sorted(t for t, (a, b) in diff.items() if b is None or b < (a or 0) and t not in TRANSIENT)
 
 
 def show(diff):
@@ -703,6 +705,10 @@ class Release:
             with open(source, 'rb') as f:
                 run('docker', 'exec', '-i', self.args.container, 'pg_restore', '--exit-on-error', '-U', self.db.user, '-d', fresh, stdin=f, what='pg_restore')
             copy = Database(self.args.container, self.db.url._replace(path='/' + fresh).geturl())
+            try:
+                copy.psql('ANALYZE')  # у развёрнутой базы нет статистики, и списки были бы медленными, пока её не соберёт autovacuum
+            except Refused as e:
+                say(f'Внимание: статистику для запросов собрать не вышло, первое время CRM может быть медленной: {e}')
             versions = copy.versions()
             say(f'Копия {source.name}: миграции до {max(versions, default=0):04}. Число строк сейчас → в копии:')
             try:

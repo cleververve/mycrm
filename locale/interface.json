@@ -2733,6 +2733,7 @@
  "{label}: {value} ({share})",
  "{label}: {value}, {share} of the first stage",
  "{language} is active",
+ "{message} (error code: {code})",
  "{names} and {count, plural, one {# more} other {# more}}",
  "{name} (default)",
  "{name} (group)",

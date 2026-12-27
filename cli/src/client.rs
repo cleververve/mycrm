@@ -14,7 +14,7 @@ const COOKIE: &str = "mycrm_session";
 /// Почему команда не удалась.
 #[derive(Debug)]
 pub enum Failure {
-    /// Отказ сервера: статус и тело `{"error": {...}}` как есть.
+    /// Отказ сервера: статус и тело `{"error": {...}}` как есть; у ошибки сервера в нём и номер запроса.
     Refused { status: u16, body: Value },
     /// Ошибка на стороне CLI: файл, сеть, аргументы.
     Local { message: String },
@@ -27,10 +27,7 @@ impl Failure {
 
     pub fn to_json(&self) -> Value {
         match self {
-            Failure::Refused { status, body } => match body.get("error") {
-                Some(error) => json!({ "status": status, "error": error }),
-                None => json!({ "status": status, "error": { "code": "unexpected_answer", "message": "the server answered without an error body" } }),
-            },
+            Failure::Refused { status, body } => json!({ "status": status, "error": body["error"] }),
             Failure::Local { message } => json!({ "error": { "code": "cli", "message": message } }),
         }
     }
@@ -215,7 +212,14 @@ impl Client {
         // Выгрузки и обзоры бывают больше предела ureq по умолчанию (10 МБ).
         let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| self.unreachable(e))?;
         if !status.is_success() {
-            return Err(Failure::Refused { status: status.as_u16(), body: serde_json::from_str(&text).unwrap_or(Value::Null) });
+            let mut body = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if body.get("error").is_none() {
+                body = json!({ "error": { "code": "unexpected_answer", "message": "the server answered without an error body" } });
+                if let Some(id) = response.headers().get("x-request-id").and_then(|id| id.to_str().ok()) {
+                    body["error"]["request_id"] = id.into();
+                }
+            }
+            return Err(Failure::Refused { status: status.as_u16(), body });
         }
         Ok((text, cookies))
     }

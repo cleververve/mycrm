@@ -130,7 +130,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       }
       setError(uncertainError(what, isCredit
         ? t('Check what is left to pay and the related lists of this credit note before you try again.')
-        : t('Check what is left to pay and the related lists of this invoice before you try again.')));
+        : t('Check what is left to pay and the related lists of this invoice before you try again.'), failed));
       setUncertain(true);
     }
     await refresh();

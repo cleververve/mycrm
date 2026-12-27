@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::postgres::PgListener;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
+use tokio::time::timeout;
 
 use crate::access::{Access, Action};
 use crate::action_plan_templates::{Assignee, DaysFrom, TaskBody, TemplateBody};
@@ -21,6 +22,7 @@ use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
 use crate::flowman::Flowman;
+use crate::health::Health;
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::{record_not_found, require_record};
 use crate::rules::ClientTimeZone;
@@ -30,7 +32,10 @@ use crate::{AppState, before_flows, begin_as};
 pub const TASK: &str = "task";
 const ORDER_LINE: &str = crate::orders::LINE_OBJECT;
 /// Как часто сервер ищет планы, у которых подошёл срок повторения.
-const TICK: Duration = Duration::from_secs(300);
+pub(crate) const TICK: Duration = Duration::from_secs(300);
+/// Вести базы идут пачками (загрузка usage — по одной на 200 строк): проход ждёт, пока они не стихнут, но не дольше `LONGEST`.
+const QUIET: Duration = Duration::from_secs(1);
+const LONGEST: Duration = Duration::from_secs(5);
 /// Почему задача не создана — для тех, кто видит план: полный текст мог бы назвать скрытое от них поле.
 const NOT_CREATED: &str = "the task could not be created: ask your administrator";
 /// Начатых и законченных планов в ответе.
@@ -480,7 +485,7 @@ pub(crate) async fn listen(db: &PgPool, channels: &[&str]) -> Result<PgListener,
 }
 
 /// Проверяет планы, черновики счетов и раз в сутки сводные суммы по курсам, пока работает сервер; первый раз — сразу после запуска.
-pub async fn keep_going(db: PgPool) {
+pub async fn keep_going(db: PgPool, health: Health) {
     let mut listener = None;
     let mut timer = tokio::time::interval(TICK);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -490,7 +495,10 @@ pub async fn keep_going(db: PgPool) {
         }
         tokio::select! {
             _ = timer.tick() => {}
-            () = woken("action plans", &mut listener) => {}
+            () = woken("action plans", &mut listener) => {
+                let more = async { while timeout(QUIET, woken("action plans", &mut listener)).await.is_ok() {} };
+                let _ = timeout(LONGEST, more).await;
+            }
         }
         let plans = db.clone();
         if let Err(error) = guarded(async move { tick(&plans).await }).await {
@@ -504,6 +512,7 @@ pub async fn keep_going(db: PgPool) {
         if let Err(error) = guarded(async move { crate::currencies::tick(&rates).await }).await {
             tracing::error!("roll-up totals by exchange rates: {} ({})", error.message, error.code);
         }
+        health.worker_passed();
     }
 }
 

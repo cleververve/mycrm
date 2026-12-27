@@ -15,7 +15,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::header::{
-    ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
+    ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
@@ -34,6 +34,8 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::server::TlsStream;
 use tower::ServiceExt;
+
+use crate::compress::takes_gzip;
 
 // ---------------------------------------------------------------------------
 // Собранный клиент
@@ -117,9 +119,8 @@ impl Client {
             (X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (VARY, "accept-encoding"),
         ];
-        let packs = request.headers().get_all(ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|v| v.trim() == "gzip");
         match &file.gzip {
-            Some(gzip) if packs => (headers, [(CONTENT_ENCODING, "gzip")], gzip.clone()).into_response(),
+            Some(gzip) if takes_gzip(request.headers()) => (headers, [(CONTENT_ENCODING, "gzip")], gzip.clone()).into_response(),
             _ => (headers, file.plain.clone()).into_response(),
         }
     }

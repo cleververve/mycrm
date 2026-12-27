@@ -24,6 +24,7 @@ pub mod billing;
 pub mod board;
 pub mod bundles;
 pub mod by_key;
+pub mod compress;
 pub mod condition_logic;
 pub mod config_rules;
 pub mod configurator;
@@ -39,6 +40,7 @@ pub mod flowman;
 pub mod flows;
 pub mod forecast;
 pub mod formula;
+pub mod health;
 pub mod history;
 pub mod home;
 pub mod import;
@@ -62,6 +64,7 @@ pub mod record_flows;
 pub mod recycle_bin;
 pub mod reminders;
 pub mod reports;
+mod request_log;
 pub mod role_assignments;
 pub mod rules;
 pub mod script;
@@ -111,6 +114,7 @@ pub struct AppState {
     pub seats: seats::Seats,
     /// Сроки запросов, которые только читают или правят поля и объекты; прочие — у соединений пула ([`limits::Limits::connect`]).
     pub limits: limits::Limits,
+    pub health: health::Health,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -312,6 +316,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/group-members/users", get(groups::users))
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
+        .route("/api/health", get(health::show))
         .layer(axum::middleware::from_fn(rules::with_time_zone))
         .layer(axum::middleware::from_fn_with_state(state.limits, limits::with_limits))
         // Внутри входа программ: места у них свои.
@@ -327,6 +332,9 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .layer(axum::middleware::from_fn(auth::security_headers))
         .layer(axum::Extension(attempts::Attempts::default()))
+        .layer(axum::middleware::from_fn(compress::compressed))
+        // Снаружи всех: номер есть и у отказа любого слоя.
+        .layer(axum::middleware::from_fn(request_log::with_id))
         .with_state(state)
 }
 

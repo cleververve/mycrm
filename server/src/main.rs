@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use mycrm_server::flowman::Flowman;
+use mycrm_server::health::Health;
 use mycrm_server::limits::{self, Limits};
 use mycrm_server::mail::Mail;
 use mycrm_server::seats::Seats;
@@ -183,7 +184,8 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     let flowman = Flowman::new(flowman_roots.clone());
-    tokio::spawn(flowman.clone().during(mycrm_server::action_plans::keep_going(db.clone())));
+    let health = Health::default();
+    tokio::spawn(flowman.clone().during(mycrm_server::action_plans::keep_going(db.clone(), health.clone())));
     let (stopping, stopped) = watch::channel(false);
     let mut terminated = signal(SignalKind::terminate())?;
     tokio::spawn(async move {
@@ -200,7 +202,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let flows = tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()));
-    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman, seats: Seats::default(), limits: Limits::default() });
+    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman, seats: Seats::default(), limits: Limits::default(), health });
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,

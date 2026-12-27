@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
+mod common;
+use common::wait_for_lock;
+
 /// `root` — администратор, остальные — с ролью «Standard User».
 struct Crm {
     app: Router,
@@ -20,7 +23,7 @@ struct Crm {
 
 impl Crm {
     async fn new(db: &PgPool, names: &[&'static str]) -> Self {
-        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: mycrm_server::triggers::TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
+        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: mycrm_server::triggers::TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() });
         let (mut cookies, mut ids) = (HashMap::new(), HashMap::new());
         for name in names {
             let mut tx = db.begin().await.unwrap();
@@ -493,13 +496,11 @@ async fn a_shared_report_waits_for_the_deletion_of_its_field(db: PgPool) {
     sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *deletion).await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('crm.formula'))").execute(&mut *deletion).await.unwrap();
     let body = json!({ "label": "x", "shared": true, "definition": report(json!({ "field": "code" }), count()) });
-    let delete = async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        sqlx::query("SELECT crm.drop_field('crm.gizmo'::regclass, 'code')").execute(&mut *deletion).await.unwrap();
-        deletion.commit().await.unwrap();
-    };
-    let (refusal, ()) = tokio::join!(u.refused("root", "POST", "reports", Some(body)), delete);
-    assert_eq!(refusal, ("unknown_field".into(), json!("code")));
+    let request = tokio::spawn(async move { u.refused("root", "POST", "reports", Some(body)).await });
+    wait_for_lock(&db, &request).await;
+    sqlx::query("SELECT crm.drop_field('crm.gizmo'::regclass, 'code')").execute(&mut *deletion).await.unwrap();
+    deletion.commit().await.unwrap();
+    assert_eq!(request.await.unwrap(), ("unknown_field".into(), json!("code")));
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -606,13 +607,11 @@ async fn a_dashboard_waits_for_the_deletion_of_its_report(db: PgPool) {
     let id = saved["id"].as_str().unwrap();
     let mut deletion = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM crm.report WHERE id::text = $1 FOR UPDATE").bind(id).execute(&mut *deletion).await.unwrap();
-    let delete = async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        sqlx::query("DELETE FROM crm.report WHERE id::text = $1").bind(id).execute(&mut *deletion).await.unwrap();
-        deletion.commit().await.unwrap();
-    };
-    let (refusal, ()) = tokio::join!(u.refused("root", "PUT", &path, Some(body)), delete);
-    assert_eq!(refusal, ("invalid_dashboard".into(), json!("items.0.report_id")));
+    let request = tokio::spawn(async move { u.refused("root", "PUT", &path, Some(body)).await });
+    wait_for_lock(&db, &request).await;
+    sqlx::query("DELETE FROM crm.report WHERE id::text = $1").bind(id).execute(&mut *deletion).await.unwrap();
+    deletion.commit().await.unwrap();
+    assert_eq!(request.await.unwrap(), ("invalid_dashboard".into(), json!("items.0.report_id")));
 }
 
 fn section(label: &str, charts: Value) -> Value {
