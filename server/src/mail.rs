@@ -124,7 +124,8 @@ impl Server {
         for to in letter.to {
             message = message.to(Mailbox::new(None, to));
         }
-        let text = MultiPart::mixed().singlepart(SinglePart::plain(letter.body));
+        // Почтовые программы, которые рисуют PDF прямо в письме, ставят его вплотную к последней строке текста.
+        let text = MultiPart::mixed().singlepart(SinglePart::plain(letter.body + "\n\n"));
         let parts = letter.files.into_iter().fold(text, |parts, (name, pdf)| {
             parts.singlepart(Attachment::new(name).body(pdf, ContentType::parse("application/pdf").expect("a known type")))
         });
@@ -245,6 +246,14 @@ mod tests {
             assert_eq!(mail(settings).0.unwrap().err().unwrap(), problem);
         }
         assert!(mail(&[full[0], ("FROM", "Example, Billing")]).from().is_none());
+    }
+
+    #[test]
+    fn an_attached_pdf_does_not_touch_the_text() {
+        let server = mail(&[("HOST", "smtp.example.com"), ("FROM", "billing@example.com")]).0.unwrap().ok().unwrap();
+        let letter = Letter { to: vec!["a@example.com".parse().unwrap()], subject: "s".into(), body: "Kind regards,".into(), files: vec![("a.pdf".into(), vec![1])] };
+        let text = String::from_utf8(server.message("id", letter).unwrap().formatted()).unwrap();
+        assert!(text.contains("Kind regards,\r\n\r\n\r\n--"), "{text}");
     }
 
     #[test]
