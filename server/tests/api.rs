@@ -12,6 +12,7 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use http_body_util::BodyExt;
+use mycrm_server::limits::Limits;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::{AppState, app, auth};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ const PATIENT: Duration = Duration::from_secs(120);
 
 /// Приложение без сессии: так его видит тот, кто ещё не вошёл.
 fn anonymous_app(db: &PgPool) -> Router {
-    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default() })
+    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() })
 }
 
 /// Выполняет команду с параметром-id пользователя от имени системного пользователя.
@@ -276,7 +277,7 @@ async fn sign_in_and_out(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn plain_http_cookie_is_opt_in(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default() });
+    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
     let body = json!({ "username": "dana", "password": "correct horse" });
     let (_, headers, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
@@ -4151,7 +4152,7 @@ impl Users {
 
     /// Те же пользователи у сервера, который даёт триггерам пачки всего 3 секунды.
     fn hurried(mut self, db: &PgPool) -> Self {
-        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default() });
+        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
         self
     }
 
@@ -5178,6 +5179,18 @@ async fn a_build_with_new_migrations_leaves_the_database_alone(db: PgPool) {
         String::from_utf8(done.stderr).unwrap()
     };
     assert!(run(&["grant-admin", "nobody"]).await.contains("no user \"nobody\""));
+    // Команде и миграциям сроков работающего сервера нет.
+    user_with_password(&db, "dana", "correct horse").await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION crm.say_limits() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'limits: % %', current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout'); END $$;
+         CREATE TRIGGER say_limits BEFORE UPDATE ON crm.app_user FOR EACH ROW EXECUTE FUNCTION crm.say_limits()",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let error = run(&["grant-admin", "dana"]).await;
+    assert!(error.contains("limits: 0 0"), "{error}");
     // База, которой не хватает последней миграции.
     sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1").bind(last).execute(&db).await.unwrap();
     for args in [&["grant-admin", "nobody"][..], &[]] {
@@ -24109,12 +24122,16 @@ async fn fake_mail_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>
 
 /// Приложение с почтой на порту `port`.
 fn with_mail(db: &PgPool, port: u16, password: &str) -> Router {
+    app(mail_state(db, port, password))
+}
+
+fn mail_state(db: &PgPool, port: u16, password: &str) -> AppState {
     let settings = [("HOST", "127.0.0.1"), ("USER", "user"), ("PASSWORD", password), ("FROM", "Our Company <billing@us.test>")];
     let mail = mycrm_server::mail::Mail::from_env(|name| match name {
         "CRM_SMTP_PORT" => Some(port.to_string()),
         _ => settings.iter().find(|(key, _)| name == format!("CRM_SMTP_{key}")).map(|(_, value)| value.to_string()),
     });
-    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail, flowman: Default::default(), seats: Default::default() })
+    AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail, flowman: Default::default(), seats: Default::default(), limits: Default::default() }
 }
 
 /// Выставленный счёт уходит клиенту письмом на его языке; отказ, обрыв и повторное нажатие видны отправителю.
@@ -25442,7 +25459,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_session_over_https_stays_there(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default() });
+    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
     let https = plain.clone().layer(axum::Extension(mycrm_server::web::Encrypted));
     for (app, secure) in [(plain, false), (https, true)] {
         let body = json!({ "username": "dana", "password": "correct horse" });
@@ -25462,7 +25479,7 @@ async fn an_administrator_is_told_when_the_backups_stop(db: PgPool) {
 
     let folder = std::env::temp_dir().join(format!("mycrm-backups-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
-    u.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: Some(folder.clone()), mail: Default::default(), flowman: Default::default(), seats: Default::default() });
+    u.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: Some(folder.clone()), mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default() });
     let state = async || u.ok("root", "GET", "backups", None).await;
     assert_eq!(state().await, json!({ "problem": "late", "last": null }), "no folder");
     std::fs::create_dir(&folder).unwrap();
@@ -26574,20 +26591,239 @@ async fn readers_do_not_wait_for_a_save(db: PgPool) {
     saving.rollback().await.unwrap();
 }
 
-/// А страницу квоты собирают восемь запросов: она ждёт, чтобы не смешать прежние строки с новым итогом.
+/// Запрос `root` сам по себе, пока тест занят базой.
+fn asked(u: &Users, method: &'static str, path: &str, body: Option<Value>) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let (app, cookie, uri) = (u.app.clone(), u.cookies["root"].clone(), format!("/api/{path}"));
+    tokio::spawn(async move {
+        let (status, _, answer) = call_with(&app, method, &uri, body, &[("cookie", &cookie)]).await;
+        (status, answer)
+    })
+}
+
+/// Ответ, которому некого ждать.
+async fn at_once(read: tokio::task::JoinHandle<(StatusCode, Value)>) -> (StatusCode, Value) {
+    tokio::time::timeout(Duration::from_secs(20), read).await.expect("the request waits too long").unwrap()
+}
+
+/// Страницу квоты собирают восемь запросов. Чужого сохранения она не ждёт, а начатую сохранение не портит: прежних строк с новым
+/// итогом в ней не бывает.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
-async fn the_page_of_a_quote_shows_one_save(db: PgPool) {
+async fn the_page_of_a_quote_shows_one_save_and_waits_for_none(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     let (s, _) = subscriber(&u).await;
     let quote = new_quote(&u, &s.deal, false).await;
-    let mut saving = lock_record(&db, &u, "root", "quote", &quote).await;
-    let (app, cookie, uri) = (u.app.clone(), u.cookies["root"].clone(), format!("/api/quotes/{quote}/lines"));
-    let read = tokio::spawn(async move { call_with(&app, "GET", &uri, None, &[("cookie", &cookie)]).await });
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "description": "Before" }))).await;
+    u.create("root", "quote_group", json!({ "quote_id": quote, "name": "Before" })).await;
+    let page = format!("quotes/{quote}/lines");
+    let shown = |answer: &Value| [answer["quote"]["description"].clone(), answer["groups"][0]["name"].clone()];
+
+    // Группы читаются после состава: страница остановлена между шапкой и ими.
+    let mut middle = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE crm.quote_configuration IN ACCESS EXCLUSIVE MODE").execute(&mut *middle).await.unwrap();
+    let read = asked(&u, "GET", &page, None);
     wait_for_lock(&db, &read).await;
-    sqlx::query("UPDATE crm.quote SET description = 'Saved' WHERE id = $1").bind(&quote).execute(&mut *saving).await.unwrap();
+    let mut saving = lock_record(&db, &u, "root", "quote", &quote).await;
+    sqlx::query("UPDATE crm.quote SET description = 'After' WHERE id = $1").bind(&quote).execute(&mut *saving).await.unwrap();
+    sqlx::query("UPDATE crm.quote_group SET name = 'After' WHERE quote_id = $1").bind(&quote).execute(&mut *saving).await.unwrap();
     saving.commit().await.unwrap();
-    let (status, _, answer) = read.await.unwrap();
-    assert_eq!((status, &answer["quote"]["description"]), (StatusCode::OK, &json!("Saved")), "{answer}");
+    middle.rollback().await.unwrap();
+    let (status, answer) = read.await.unwrap();
+    assert_eq!((status, shown(&answer)), (StatusCode::OK, [json!("Before"), json!("Before")]), "{answer}");
+
+    let mut saving = lock_record(&db, &u, "root", "quote", &quote).await;
+    sqlx::query("UPDATE crm.quote SET description = 'Later' WHERE id = $1").bind(&quote).execute(&mut *saving).await.unwrap();
+    let (status, answer) = at_once(asked(&u, "GET", &page, None)).await;
+    assert_eq!((status, shown(&answer)), (StatusCode::OK, [json!("After"), json!("After")]), "{answer}");
+    saving.rollback().await.unwrap();
+}
+
+/// Документы и черновики писем — тоже из одного снимка: ни сохранений они не ждут, ни половины нового не показывают.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn documents_show_one_save_and_wait_for_none(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let invoice = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR", "reference": "Before" })).await;
+    u.create("root", "invoice_line", json!({ "invoice_id": invoice, "description": "Work", "quantity": 1, "unit_price": 100.0 })).await;
+    issue(&u, &invoice).await;
+    let due = sql_text(&db, "SELECT (crm.local_date(now()) - 30)::text").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{invoice}"), Some(json!({ "due_date": due }))).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "description": "Before" }))).await;
+    let mut spill = Vec::new();
+    for document in ["quote", "invoice"] {
+        let template = json!({ "label": "Spill", "document": document, "seller": "", "terms": "", "body": SPILL });
+        spill.push(u.ok("root", "POST", "quote-templates", Some(template)).await["id"].as_str().unwrap().to_string());
+    }
+    let (of_quote, of_invoice) = (format!("quotes/{quote}/pdf?template={}", spill[0]), format!("invoices/{invoice}/pdf?template={}", spill[1]));
+    let (letter, reminder) = (format!("invoices/{invoice}/email"), format!("accounts/{account}/reminder"));
+    let preview = |record: &str, id: &str| Some(json!({ record: id, "body": SPILL }));
+    let requests = [
+        ("GET", of_quote.as_str(), None, "/quote/description"),
+        ("GET", &of_invoice, None, "/invoice/reference"),
+        ("POST", "quote-templates/preview", preview("quote_id", &quote), "/quote/description"),
+        ("POST", "quote-templates/preview", preview("invoice_id", &invoice), "/invoice/reference"),
+        ("GET", &letter, None, ""),
+        ("GET", &reminder, None, ""),
+    ];
+    let hold = async || {
+        let mut saving = db.begin().await.unwrap();
+        sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *saving).await.unwrap();
+        for object in ["account", "quote", "invoice"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM crm.{object} FOR NO KEY UPDATE"))).execute(&mut *saving).await.unwrap();
+        }
+        saving
+    };
+    let saving = hold().await;
+    for (method, path, body, field) in requests.clone() {
+        let (status, answer) = at_once(asked(&u, method, path, body)).await;
+        if field.is_empty() {
+            assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        } else {
+            assert_eq!(spilled(&answer).pointer(field), Some(&json!("Before")), "{path}");
+        }
+    }
+    saving.rollback().await.unwrap();
+
+    // Остановлены посреди чтения, пока другой сохраняет: одни — раньше самого документа, а письма — раньше контактов клиента.
+    for (n, (method, path, body, field)) in requests.into_iter().enumerate() {
+        let table = if path == reminder { "payment_reminder" } else { "language_settings" };
+        let mut middle = db.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("LOCK TABLE crm.{table} IN ACCESS EXCLUSIVE MODE"))).execute(&mut *middle).await.unwrap();
+        let read = asked(&u, method, path, body);
+        wait_for_lock(&db, &read).await;
+        let mut saving = hold().await;
+        for (sql, id) in [("UPDATE crm.quote SET description = 'After' WHERE id = $1", &quote), ("UPDATE crm.invoice SET reference = 'After' WHERE id = $1", &invoice)] {
+            sqlx::query(sql).bind(id).execute(&mut *saving).await.unwrap();
+        }
+        let contact = "INSERT INTO crm.contact (last_name, email, account_id) VALUES ($1, 'new@acme.test', $2)";
+        sqlx::query(contact).bind(format!("New {n}")).bind(&account).execute(&mut *saving).await.unwrap();
+        saving.commit().await.unwrap();
+        middle.rollback().await.unwrap();
+        let (_, answer) = read.await.unwrap();
+        if field.is_empty() {
+            let contacts = answer["contacts"].as_array().unwrap_or_else(|| panic!("{path}: {answer}"));
+            assert!(contacts.len() == n, "{path} shows a contact saved in the middle: {contacts:?}");
+        } else {
+            assert_eq!(spilled(&answer).pointer(field), Some(&json!("Before")), "{path}");
+        }
+        let mut back = hold().await;
+        sqlx::query("UPDATE crm.quote SET description = 'Before'").execute(&mut *back).await.unwrap();
+        sqlx::query("UPDATE crm.invoice SET reference = 'Before'").execute(&mut *back).await.unwrap();
+        back.commit().await.unwrap();
+    }
+}
+
+/// Правка числа знаков у поля переписывает таблицу, и снимок, сделанный до неё, увидел бы её пустой: квоту без строк.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_page_of_a_quote_survives_a_change_of_a_field(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let weight = json!({ "name": "weight", "type": "decimal", "label": "Weight", "precision": 8, "scale": 2 });
+    u.ok("root", "POST", "objects/quote_line/fields", Some(weight)).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [year(&s.seat, 9)] }))).await;
+    let mut change = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *change).await.unwrap();
+    sqlx::query("SELECT crm.alter_field('crm.quote_line', 'weight', p_precision => 10, p_scale => 3)").execute(&mut *change).await.unwrap();
+    let read = asked(&u, "GET", &format!("quotes/{quote}/lines"), None);
+    wait_for_lock(&db, &read).await;
+    change.commit().await.unwrap();
+    let (status, answer) = read.await.unwrap();
+    assert_eq!((status, answer["lines"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{answer}");
+}
+
+/// Сервер с одним соединением и этими сроками чтения: что осталось на соединении, увидит следующий запрос.
+async fn on_one_connection(db: &PgPool, limits: Limits) -> (PgPool, Router) {
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(limits.connect((*db.connect_options()).clone())).await.unwrap();
+    let app = app(AppState { db: pool.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits });
+    (pool, app)
+}
+
+/// Сроки соединения: у чтения они свои и на соединении не остаются.
+async fn limits_of(pool: &PgPool) -> (String, String, String) {
+    let shown = "SELECT current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout')";
+    sqlx::query_as(shown).fetch_one(pool).await.unwrap()
+}
+
+/// Медленное чтение обрывается, и соединение возвращается; выгрузку и того, кто пишет, срок чтения не касается.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_slow_read_gives_its_connection_back(db: PgPool) {
+    let mut u = Users::new(&db, &["root"]).await;
+    let (pool, app) = on_one_connection(&db, Limits { read: Duration::from_millis(400), ..Default::default() }).await;
+    u.app = app;
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION crm.exports_accounting(p_user text) RETURNS boolean LANGUAGE plpgsql STABLE AS
+         $$ BEGIN PERFORM pg_sleep(1); RETURN true; END $$",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let own = ("0".to_string(), "150s".to_string(), "1min".to_string());
+    let (status, answer) = u.call("root", "GET", "accounting-exports", None).await;
+    assert_eq!((status, error_code(&answer)), (StatusCode::SERVICE_UNAVAILABLE, "too_slow"), "{answer}");
+    assert_eq!(limits_of(&pool).await, own, "after a refusal");
+    u.ok("root", "GET", "records/account", None).await;
+    assert_eq!(limits_of(&pool).await, own, "after an answer");
+    u.ok("root", "GET", "quote-templates", None).await;
+
+    // Те же проверки у выгрузки и у того, кто пишет, идут столько же.
+    u.ok("root", "GET", "accounting-exports/preview?from=2027-01-01&to=2027-01-31", None).await;
+    u.refused("root", "POST", "accounting-exports", Some(json!({ "from": "2027-01-01", "to": "2027-01-31" })), "nothing_to_export").await;
+    pool.close().await;
+}
+
+/// Чтение ждёт замка недолго, а сохранение — сколько законно: ни срок чтения, ни его терпение к нему не относятся.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_read_waits_for_a_lock_less_than_a_save(db: PgPool) {
+    let mut u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let brief = Duration::from_millis(300);
+    let limits = Limits { read: Duration::from_secs(60), read_lock: brief, ..Default::default() };
+    let (pool, app) = on_one_connection(&db, limits).await;
+    u.app = app;
+    let mut change = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE crm.account, crm.quote_line IN ACCESS EXCLUSIVE MODE").execute(&mut *change).await.unwrap();
+    for path in ["records/account".to_string(), format!("quotes/{quote}/lines")] {
+        let (status, answer) = at_once(asked(&u, "GET", &path, None)).await;
+        assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "conflict"), "{path}: {answer}");
+        assert_eq!(limits_of(&pool).await.1, "150s", "{path}");
+    }
+    change.rollback().await.unwrap();
+    // Оборвалось и начало снимка: соединение чистое.
+    u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    pool.close().await;
+
+    let (pool, app) = on_one_connection(&db, Limits { read: brief, read_lock: brief, ..Default::default() }).await;
+    u.app = app;
+    let other = lock_record(&db, &u, "root", "account", &acme).await;
+    let save = asked(&u, "PATCH", &format!("records/account/{acme}"), Some(json!({ "phone": "1" })));
+    wait_for_lock(&db, &save).await;
+    tokio::time::sleep(3 * brief).await;
+    assert!(!save.is_finished(), "a save gives up as early as a read");
+    other.commit().await.unwrap();
+    let (status, answer) = save.await.unwrap();
+    assert_eq!((status, &answer["phone"]), (StatusCode::OK, &json!("1")), "{answer}");
+    pool.close().await;
+}
+
+/// Брошенную транзакцию база закрывает сама: сохранение, которое её ждало, проходит, а её продолжение — отказ «не сделано ничего».
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_abandoned_transaction_lets_the_others_go(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let (pool, _) = on_one_connection(&db, Limits { idle: Duration::from_millis(500), ..Default::default() }).await;
+    let mut abandoned = lock_record(&pool, &u, "root", "account", &acme).await;
+    sqlx::query("UPDATE crm.account SET phone = '1' WHERE id = $1").bind(&acme).execute(&mut *abandoned).await.unwrap();
+    let (status, saved) = at_once(asked(&u, "PATCH", &format!("records/account/{acme}"), Some(json!({ "website": "x" })))).await;
+    assert_eq!((status, &saved["website"], &saved["phone"]), (StatusCode::OK, &json!("x"), &Value::Null), "{saved}");
+    let error = sqlx::query("SELECT 1").execute(&mut *abandoned).await.unwrap_err();
+    assert_eq!(error.as_database_error().and_then(|e| e.code()).as_deref(), Some("25P03"));
+    assert_eq!(mycrm_server::error::ApiError::from(error).code, "unavailable");
+    drop(abandoned);
+    assert_eq!(limits_of(&pool).await.2, "500ms", "the pool opens another connection");
+    pool.close().await;
 }
 
 /// Сколько раз база прочла индекс: счёт она пополняет, когда соединение закрыто.
@@ -26705,7 +26941,7 @@ async fn a_busy_database_is_not_an_internal_error(db: PgPool) {
     // Срок вышел у чтения: это не «сохранение затянулось».
     let mut tx = db.begin().await.unwrap();
     sqlx::query("LOCK TABLE crm.account IN ACCESS EXCLUSIVE MODE").execute(&mut *tx).await.unwrap();
-    let (pool, app) = app_with(&db, Default::default(), &[("statement_timeout", "500ms")]).await;
+    let (pool, app) = on_one_connection(&db, Limits { read: Duration::from_millis(500), ..Default::default() }).await;
     let (status, code, message) = refusal(&app, "GET", "/api/records/account", None).await;
     assert_eq!((status, &*code), (503, "too_slow"), "{message}");
     tx.rollback().await.unwrap();
@@ -26871,6 +27107,45 @@ async fn a_letter_that_is_not_recorded_is_not_sent_again(db: PgPool) {
     }
 }
 
+/// Черновик не ждёт, а письмо, которое уйдёт клиенту, — ждёт: в нём то, что только что сохранили.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_letter_waits_for_the_save_of_what_it_tells(db: PgPool) {
+    let mut u = Users::new(&db, &["root"]).await;
+    let (_, account) = subscriber(&u).await;
+    let id = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+    u.create("root", "invoice_line", json!({ "invoice_id": id, "description": "Work", "quantity": 1, "unit_price": 100.0 })).await;
+    issue(&u, &id).await;
+    let due = sql_text(&db, "SELECT (crm.local_date(now()) - 30)::text").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{id}"), Some(json!({ "due_date": due }))).await;
+    let (port, taken) = fake_mail_server().await;
+    let (invoice, reminder) = (format!("invoices/{id}/email"), format!("accounts/{account}/reminder"));
+    let letter = json!({ "to": "pay@acme.test", "subject": "Hi", "body": "Text", "after": null });
+    let mut again = letter.clone();
+    again.as_object_mut().unwrap().extend([("step".to_string(), json!(1)), ("invoices".to_string(), json!([{ "id": id, "balance": "100" }]))]);
+    for (path, body, object, held) in
+        [(&invoice, &letter, "invoice", &id), (&reminder, &again, "invoice", &id), (&reminder, &again, "account", &account)]
+    {
+        sqlx::query("DELETE FROM crm.payment_reminder").execute(&db).await.unwrap();
+        let before = taken.lock().unwrap().len();
+        let other = lock_record(&db, &u, "root", object, held).await;
+        // Ждёт раньше, чем печатает документ: печатать здесь нечем, и иначе был бы отказ.
+        u.app = app(AppState { printer: "/nowhere".into(), ..mail_state(&db, port, "pass") });
+        let early = asked(&u, "POST", path, Some(body.clone()));
+        wait_for_lock(&db, &early).await;
+        other.rollback().await.unwrap();
+        let (status, answer) = at_once(early).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {answer}");
+        let other = lock_record(&db, &u, "root", object, held).await;
+        u.app = with_mail(&db, port, "pass");
+        let send = asked(&u, "POST", path, Some(body.clone()));
+        wait_for_lock(&db, &send).await;
+        assert_eq!(taken.lock().unwrap().len(), before, "{path} is sent while the {object} is being saved");
+        other.rollback().await.unwrap();
+        let (status, answer) = at_once(send).await;
+        assert_eq!((status, &answer["status"], taken.lock().unwrap().len()), (StatusCode::CREATED, &json!("sent"), before + 1), "{path}: {answer}");
+    }
+}
+
 /// Остановка (SIGTERM — её посылает выкатка) дожидается начатого сохранения.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_stopping_server_finishes_the_save(db: PgPool) {
@@ -26879,6 +27154,15 @@ async fn a_stopping_server_finishes_the_save(db: PgPool) {
     let id = u.create("root", "account", json!({ "name": "Acme" })).await;
     let cookie = u.cookies["root"].clone();
     let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await.unwrap();
+    // Заодно — какие сроки у соединений этого сервера.
+    sqlx::raw_sql(
+        "CREATE FUNCTION crm.say_limits() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN NEW.website := current_setting('lock_timeout') || ' ' || current_setting('idle_in_transaction_session_timeout'); RETURN NEW; END $$;
+         CREATE TRIGGER say_limits BEFORE UPDATE ON crm.account FOR EACH ROW EXECUTE FUNCTION crm.say_limits()",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     let mut tx = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM crm.account FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
     let mut server = server_process(&database, &[]).env("CRM_BIND", "127.0.0.1:0").env("RUST_LOG", "info").env("NO_COLOR", "1").spawn().unwrap();
@@ -26917,6 +27201,6 @@ async fn a_stopping_server_finishes_the_save(db: PgPool) {
     }
     tx.rollback().await.unwrap();
     let answer = save.await.unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("150s 1min"), "{answer}");
     assert!(tokio::task::spawn_blocking(move || server.wait().unwrap()).await.unwrap().success());
 }

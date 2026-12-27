@@ -19,8 +19,8 @@ use crate::language::{self, Cache, Records};
 use crate::meta::load_object;
 use crate::print;
 use crate::quotes::{self, LINE_OBJECT, QUOTE_OBJECT};
-use crate::records::require_record;
-use crate::{AppState, begin_as};
+use crate::records::require_visible;
+use crate::{AppState, begin_as, begin_snapshot};
 
 const MAX_TEMPLATES: i64 = 50;
 
@@ -338,7 +338,7 @@ pub async fn pdf(
     Path(id): Path<String>,
     Query(params): Query<PdfParams>,
 ) -> Result<Response, ApiError> {
-    let mut tx = begin_as(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id).await?;
     let mut template = template(&mut tx, Document::Quote, params.template.as_deref()).await?;
     let data = translated(&mut tx, &texts, &user, Document::Quote, &id, &mut template).await?;
     // Соединение с базой печать не держит.
@@ -347,6 +347,9 @@ pub async fn pdf(
 }
 
 /// Данные документа на его языке: у квоты — своём, у обоих — языке клиента, а без него — компании.
+///
+/// Собирают их несколько запросов, а суммы должны быть одного сохранения: `conn` — снимок ([`begin_snapshot`]), либо сами записи
+/// уже заперты.
 pub async fn translated(
     conn: &mut PgConnection,
     texts: &Cache,
@@ -411,7 +414,7 @@ pub async fn preview(
     ApiJson(body): ApiJson<PreviewBody>,
 ) -> Result<Response, ApiError> {
     user.require_admin()?;
-    let mut tx = begin_as(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id).await?;
     let (kind, record) = match (&body.quote_id, &body.invoice_id) {
         (Some(id), None) => (Document::Quote, id.clone()),
         (None, Some(id)) => (Document::Invoice, id.clone()),
@@ -457,8 +460,7 @@ async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Resu
     let access = Access::load(conn, user).await?;
     let quote = load_object(conn, QUOTE_OBJECT).await?;
     access.require(LINE_OBJECT, Action::Read)?;
-    // С блокировкой, хотя только читает: документ собирают несколько запросов, а суммы в нём должны быть одного сохранения.
-    require_record(conn, &access, &quote, id, Action::Read, false).await?;
+    require_visible(conn, &access, &quote, id, Action::Read).await?;
     let answer = quotes::read_quote(conn, &access, &quote, id).await?;
     let Value::Object(mut answer) = answer else { return Err(ApiError::not_found("record not found")) };
     let mut take = |name: &str| answer.remove(name).unwrap_or_default();

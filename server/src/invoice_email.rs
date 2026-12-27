@@ -11,13 +11,14 @@ use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
-use crate::billing::{INVOICE_LINE_OBJECT, require_invoice};
+use crate::billing::{INVOICE_LINE_OBJECT, INVOICE_OBJECT, require_invoice};
 use crate::error::{ApiError, ApiJson};
 use crate::language::{self, Cache};
 use crate::mail::{Failure, Letter, addresses, foreign};
 use crate::meta::load_object;
 use crate::quote_templates::{self, Document, Template};
-use crate::{AppState, begin_as, system_update};
+use crate::records::require_visible;
+use crate::{AppState, begin_as, begin_snapshot, system_update};
 
 const CONTACT_OBJECT: &str = "contact";
 pub(crate) const MAX_RECIPIENTS: usize = 20;
@@ -64,9 +65,10 @@ pub async fn draft(
     user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = begin_as(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
-    require_invoice(&mut tx, &access, &id, Action::Edit, false).await?;
+    let invoice = load_object(&mut tx, INVOICE_OBJECT).await?;
+    require_visible(&mut tx, &access, &invoice, &id, Action::Edit).await?;
     access.require(INVOICE_LINE_OBJECT, Action::Read)?;
     require_issued(&mut tx, &id).await?;
     let mut template = quote_templates::template(&mut tx, Document::Invoice, None).await?;
@@ -148,6 +150,7 @@ pub async fn send(
 
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
+    // Не снимок, как у черновика: письмо, которое уйдёт, дождётся чужой правки этого счёта.
     require_invoice(&mut tx, &access, &id, Action::Edit, false).await?;
     access.require(INVOICE_LINE_OBJECT, Action::Read)?;
     state.mail.require()?;

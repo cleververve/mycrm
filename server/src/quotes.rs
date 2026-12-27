@@ -29,12 +29,12 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::price_procedures::{self, Action as StepAction, PriceSource, Procedure};
 use crate::price_rules;
 use crate::pricing::{self, Amount, Applied, Base, Effect, LineFields, Rule, RuleValue};
-use crate::records::{raw_record, require_record};
+use crate::records::{raw_record, require_record, require_visible};
 use crate::rules::{self, ClientTimeZone, Saved};
 use crate::subscriptions::SUBSCRIPTION_OBJECT;
 use crate::triggers::Run;
 use crate::values::is_record_id;
-use crate::{AppState, attributes, begin_as, configurator};
+use crate::{AppState, attributes, begin_as, begin_snapshot, configurator};
 
 pub const QUOTE_OBJECT: &str = "quote";
 pub const LINE_OBJECT: &str = "quote_line";
@@ -2152,12 +2152,12 @@ pub async fn lines(
     user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = begin_as(&state.db, &user.id).await?;
+    // Ответ собирают восемь запросов, и двух сохранений он смешать не должен.
+    let mut tx = begin_snapshot(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let quote = load_object(&mut tx, QUOTE_OBJECT).await?;
     access.require(LINE_OBJECT, Action::Read)?;
-    // С блокировкой, хотя только читает: ответ собирают восемь запросов, и двух сохранений он смешать не должен.
-    require_record(&mut tx, &access, &quote, &id, Action::Read, false).await?;
+    require_visible(&mut tx, &access, &quote, &id, Action::Read).await?;
     Ok(Json(read_quote(&mut tx, &access, &quote, &id).await?))
 }
 

@@ -14,7 +14,7 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, SqlSafeStr, Transaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
@@ -22,7 +22,7 @@ use crate::error::{ApiError, Work, working};
 use crate::tokens::Program;
 
 /// Соединений с базой у сервера.
-pub const CONNECTIONS: u32 = 20;
+pub const CONNECTIONS: u32 = 24;
 pub const PEOPLE: usize = 8;
 pub const PROGRAMS: usize = 7;
 /// Из них одному токену.
@@ -31,8 +31,8 @@ pub const ONE_PROGRAM: usize = 4;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 const _: () = assert!(ONE_PROGRAM < PROGRAMS);
-// Прочие соединения — читателям и работе самого сервера.
-const _: () = assert!(PEOPLE + PROGRAMS + 5 <= CONNECTIONS as usize);
+// Прочие — читателям и самому серверу: три расчёта отчётов, слушатель и проход фоновой работы, а с четырьмя обходятся и остальные.
+const _: () = assert!(PEOPLE + PROGRAMS + 9 <= CONNECTIONS as usize);
 
 /// Не GET, но только читают.
 const READERS: [&str; 5] = [
@@ -50,7 +50,7 @@ const REHEARSALS: [&str; 5] =
 /// Пишут, но записей не запирают: очередь не для них.
 const UNQUEUED: [&str; 4] = ["/api/flow-runs/{call}", "/api/auth/login", "/api/auth/logout", "/api/auth/password"];
 
-fn path(request: &Request) -> &str {
+pub(crate) fn path(request: &Request) -> &str {
     request.extensions().get::<MatchedPath>().map_or("", MatchedPath::as_str)
 }
 
@@ -151,13 +151,13 @@ pub struct Tx {
 }
 
 /// Начинает транзакцию; запрос, который пишет, сначала дождётся места. Вне запроса мест нет: сервер сам себя не ждёт.
-pub(crate) async fn begin(db: &PgPool) -> Result<Tx, ApiError> {
+pub(crate) async fn begin(db: &PgPool, statement: impl SqlSafeStr) -> Result<Tx, ApiError> {
     let seat = match SAVING.try_with(Saving::clone) {
         Ok(saving) => Some(saving.seats.take(saving.token.as_deref()).await?),
         Err(_) => None,
     };
     // Связь оборвалась раньше первой записи: проверять, сохранилось ли, нечего.
-    let tx = working(Work::Rehearses, async { Ok::<_, ApiError>(db.begin().await?) }).await?;
+    let tx = working(Work::Rehearses, async { Ok::<_, ApiError>(db.begin_with(statement).await?) }).await?;
     Ok(Tx { tx: Some(tx), seat })
 }
 

@@ -46,6 +46,7 @@ pub mod invoice_email;
 pub mod language;
 pub mod layouts;
 pub mod leads;
+pub mod limits;
 pub mod mail;
 pub mod meta;
 pub mod orders;
@@ -108,6 +109,8 @@ pub struct AppState {
     pub flowman: flowman::Flowman,
     /// Сколько запросов пишут разом ([`seats`]).
     pub seats: seats::Seats,
+    /// Сроки запросов, которые только читают; прочие — у соединений пула ([`limits::Limits::connect`]).
+    pub limits: limits::Limits,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -310,6 +313,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
         .layer(axum::middleware::from_fn(rules::with_time_zone))
+        .layer(axum::middleware::from_fn_with_state(state.limits, limits::with_limits))
         // Внутри входа программ: места у них свои.
         .layer(axum::middleware::from_fn_with_state(state.seats.clone(), seats::with_seats))
         // Внутри языка запроса: отказы токену переводятся, как и прочие.
@@ -347,20 +351,43 @@ pub async fn system_update(conn: &mut sqlx::PgConnection) -> Result<(), ApiError
 /// формулы из `crm.time_zone` — пояс, в котором считать «сегодня», `crm.record_text` из
 /// `crm.language` — язык названий продуктов, `crm.entry_text` из `crm.entry_words` — слова названий записей прайс-листа.
 ///
-/// Запрос, который пишет, сначала ждёт места ([`seats`]); второй транзакции рядом с первой он не открывает.
+/// Запрос, который пишет, сначала ждёт места ([`seats`]); второй транзакции рядом с первой он не открывает. Кто только читает, получает
+/// свои сроки ([`limits`]).
 pub async fn begin_as(
     db: &PgPool,
     user_id: &str,
 ) -> Result<Tx, ApiError> {
-    let mut tx = seats::begin(db).await?;
+    prepared(seats::begin(db, "BEGIN").await?, user_id).await
+}
+
+/// Объекты, из записей которых собраны страница квоты и документы.
+const SHOWN: &str = "crm.account, crm.opportunity, crm.contact, crm.product, crm.pricebook_entry, crm.bundle_component, crm.quote, crm.quote_group,
+    crm.quote_line, crm.invoice, crm.invoice_line";
+
+/// То же для страницы квоты, документа и письма: их собирают много запросов, а показать они должны одно сохранение. Все читают один снимок
+/// базы: ни чужого сохранения он не ждёт, ни его не задерживает; писать и запирать записи в нём нельзя.
+///
+/// Таблицы — до снимка: правка числа знаков у поля переписывает таблицу, и снимок, сделанный раньше, увидел бы её пустой.
+pub(crate) async fn begin_snapshot(db: &PgPool, user_id: &str) -> Result<Tx, ApiError> {
+    let (_, lock) = limits::of_request();
+    let patience = if lock.is_empty() { String::new() } else { format!("SET LOCAL lock_timeout = {lock};") };
+    let begin = format!("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; {patience} LOCK TABLE {SHOWN} IN ACCESS SHARE MODE");
+    prepared(seats::begin(db, sqlx::AssertSqlSafe(begin)).await?, user_id).await
+}
+
+async fn prepared(mut tx: Tx, user_id: &str) -> Result<Tx, ApiError> {
     let zone = rules::request_zone();
     let zone = rules::known_zone(&mut tx, &zone).await?;
+    let (statement, lock) = limits::of_request();
     sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true),
-                 set_config('crm.entry_words', $4, true)")
+                 set_config('crm.entry_words', $4, true),
+                 CASE WHEN $5 <> '' THEN set_config('statement_timeout', $5, true) END, CASE WHEN $6 <> '' THEN set_config('lock_timeout', $6, true) END")
         .bind(user_id)
         .bind(zone)
         .bind(language::code().unwrap_or_default())
         .bind(language::entry_words())
+        .bind(statement)
+        .bind(lock)
         .execute(&mut *tx)
         .await?;
     Ok(tx)

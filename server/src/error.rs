@@ -258,8 +258,9 @@ impl From<sqlx::Error> for ApiError {
                 c if c.starts_with("22") => {
                     return ApiError::bad_request("invalid_value", message);
                 }
-                // База ещё не поднялась или не даёт соединений; остановилась посреди работы.
-                "57P03" | "53300" => return unavailable(&err),
+                // База ещё не поднялась или не даёт соединений; сама закрыла транзакцию, которая замолчала (idle_in_transaction_session_timeout).
+                "57P03" | "53300" | "25P03" => return unavailable(&err),
+                // Остановилась посреди работы.
                 "57P01" | "57P02" => return broken_off(&err),
                 _ => {}
             }
@@ -274,7 +275,7 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
-/// Соединения с базой не досталось: её нет или все заняты. Не сделано ничего.
+/// Соединения с базой не досталось: её нет или все заняты; или она отменила начатое. Не сделано ничего.
 fn unavailable(err: &sqlx::Error) -> ApiError {
     tracing::error!(error = %err, "the database is unavailable");
     let message = "the server is overloaded or cannot reach its database: try again in a minute";

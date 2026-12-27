@@ -20,8 +20,8 @@ use crate::language::Cache;
 use crate::mail::Letter;
 use crate::meta::load_object;
 use crate::quote_templates::{self, Document, Template};
-use crate::records::require_record;
-use crate::{AppState, begin_as, system_update};
+use crate::records::{require_record, require_visible};
+use crate::{AppState, begin_as, begin_snapshot, system_update};
 
 /// О скольких счетах сразу: у каждого — свой PDF в письме.
 const MAX_INVOICES: usize = 20;
@@ -148,7 +148,7 @@ async fn debtor(conn: &mut PgConnection, access: &Access, id: &str) -> Result<Va
     // Без строк документа не будет, а отказать надо на языке читателя, пока он не сменился языком документа.
     access.require(INVOICE_LINE_OBJECT, Action::Read)?;
     let account = load_object(conn, ACCOUNT_OBJECT).await?;
-    require_record(conn, access, &account, id, Action::Read, false).await?;
+    require_visible(conn, access, &account, id, Action::Read).await?;
     Ok(quote_templates::visible(conn, access, ACCOUNT_OBJECT, &[id.to_string()]).await?.remove(id).unwrap_or_default())
 }
 
@@ -169,7 +169,7 @@ pub async fn draft(
     Path(id): Path<String>,
     Query(params): Query<DraftParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = begin_as(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let account = debtor(&mut tx, &access, &id).await?;
     let late = late(&mut tx, &access, &id).await?;
@@ -275,11 +275,15 @@ pub async fn send(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     debtor(&mut tx, &access, &id).await?;
+    // Не снимок, как у черновика: письмо, которое уйдёт, дождётся чужих правок клиента и этих счетов.
+    let (account, invoice) = (load_object(&mut tx, ACCOUNT_OBJECT).await?, load_object(&mut tx, INVOICE_OBJECT).await?);
+    require_record(&mut tx, &access, &account, &id, Action::Read, false).await?;
     state.mail.require()?;
     require_same(&late(&mut tx, &access, &id).await?, &body.invoices)?;
     let blank = quote_templates::template(&mut tx, Document::Invoice, None).await?;
     let mut documents = Vec::with_capacity(ids.len());
     for one in &body.invoices {
+        require_record(&mut tx, &access, &invoice, &one.id, Action::Read, false).await?;
         let mut template = blank.clone();
         let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &one.id, &mut template).await?;
         if is_partial(&access, &data) {

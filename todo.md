@@ -880,6 +880,15 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Остановка сервера больше не оставляет доставку взятой: взятие, которое она застала, откатывается.
 - [ ] После конца запуска поля карточки не перечитываются: что записал флоу, видно, когда запись откроют снова.
 
+## MC-80 — Сроки запросов к базе
+
+Один медленный или застрявший запрос не останавливает CRM для остальных (остаток R20261224-15). Контракт — `docs/flows.md`, «Соединения».
+
+- [x] Чтение: 30 с на запрос к базе, 10 с на замок; выгрузок срок не касается. Сохранения ждут замка до 150 с.
+- [x] Брошенную транзакцию база закрывает через 60 с. Соединений 24, ждут их 10 с. Миграции и команды сервера — без сроков.
+- [x] Страница квоты, PDF и черновики писем — один снимок базы: не ждут сохранения и показывают одно.
+- [ ] Правка поля ждёт замка таблицы те же 150 с, и всё это время за ней стоят все, кто открывает записи этого объекта: они получают отказ через 10 с.
+
 ## MC-75 — Панель над списком записей
 
 Просьба пользователя (2026-12-27): кнопок над списком много, и **New** стоит далеко от поиска.
@@ -923,7 +932,7 @@ master-detail, сводные поля, стандартные объекты п
   записью: сохранение кончится `flow_unavailable` (`docs/flows.md`, «Соединения»).
 - [ ] Запрос оборвали во время `COMMIT` — место (`server/src/seats.rs`) освобождается раньше соединения. Заметно только у правки курсов валют: её
   отложенный триггер (0086) может ждать замков.
-- [ ] Читателям и работе самого сервера остаётся 5 соединений из 20, а отчёты и фоновые проходы могут занять почти все: поднять `CONNECTIONS` до 24.
+- [x] MC-80. Читателям и работе самого сервера оставалось 5 соединений из 20, а отчёты и фоновые проходы могли занять почти все: соединений 24.
 - [x] В `Cargo.toml` — коммит клиента Flowman с GitHub, в котором есть список флоу записи (`record_flows`).
 
 ## MC-73 — Напоминания о долге
@@ -1074,8 +1083,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Start with jobs that need nothing else: server tests on `postgres:16-alpine` from the repo tree (so `.cargo/config.toml` applies), CLI tests, `test_release.py`, and a check that no migration already on `main` is modified. Add the client job once the sibling packages are pinned.
 - Effort: M
 
-### [R20261224-15] Set default statement and lock timeouts, and answer 503 when the database is unavailable
-- Status: in part, MC-77: недоступная база и исчерпанный пул — 503 `unavailable`, обрыв посреди сохранения — 503 `connection_lost` (запись могла сохраниться), истёкший срок чтения — 503 `too_slow`, `lock_timeout` — 409 `conflict` со своим текстом; соединений 20, и сохранения ждут своих мест (MC-74); сроков запросов по умолчанию и короткого ожидания соединения нет
+### [R20261224-15] Set default statement and lock timeouts, and answer 503 when the database is unavailable [RESOLVED as of 2026-12-27]
+- Status: done, MC-77 и MC-80: недоступная база и исчерпанный пул — 503 `unavailable`, обрыв посреди сохранения — 503 `connection_lost` (запись могла сохраниться), истёкший срок чтения — 503 `too_slow`, `lock_timeout` — 409 `conflict` со своим текстом; соединений 24, и сохранения ждут своих мест (MC-74); чтение — до 30 с, замок — 10 с читающему и 150 с сохранению, брошенная транзакция — 60 с, соединение ждут 10 с (`docs/flows.md`, «Соединения»)
 - Severity: P3
 - Area: reliability
 - Location: server/src/main.rs:60; server/src/lib.rs:253-266; server/src/records.rs:699-742; server/src/error.rs:191, 215-216
@@ -1095,7 +1104,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-17] Stop read-only endpoints from locking the record they show [RESOLVED as of 2026-12-27]
-- Status: done, MC-77: `require_visible` у запросов, которые только показывают запись. Страница квоты, PDF, черновик письма и напоминания записи по-прежнему ждут: ответ из многих запросов должен быть об одном сохранении. Место среди сохранений и `lock_timeout` им не заданы: пока флоу до сохранения держит квоту, каждое открытие её страницы держит соединение; лучше — один снимок `REPEATABLE READ, READ ONLY`
+- Status: done, MC-77: `require_visible` у запросов, которые только показывают запись. MC-80: страница квоты, PDF, черновик письма и напоминания читают один снимок `REPEATABLE READ, READ ONLY` — тоже не ждут
 - Severity: P3
 - Area: performance
 - Location: server/src/records.rs:129-147; callers billing.rs:205, usage.rs:66, subscriptions.rs:275, quotes.rs:2130, orders.rs:47, bundles.rs:581, attributes.rs:298

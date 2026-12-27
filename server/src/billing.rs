@@ -21,7 +21,7 @@ use crate::quote_templates::{self, Document, PdfParams};
 use crate::triggers::Run;
 use crate::rules::ClientTimeZone;
 use crate::records::{require_record, require_visible, update_record};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, begin_snapshot};
 
 pub const INVOICE_OBJECT: &str = "invoice";
 pub const INVOICE_LINE_OBJECT: &str = "invoice_line";
@@ -297,7 +297,7 @@ pub async fn pdf(
     Path(id): Path<String>,
     Query(params): Query<PdfParams>,
 ) -> Result<Response, ApiError> {
-    let mut tx = begin_as(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id).await?;
     let mut template = quote_templates::template(&mut tx, Document::Invoice, params.template.as_deref()).await?;
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     tx.commit().await?;
@@ -354,8 +354,7 @@ pub async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> 
     let access = Access::load(conn, user).await?;
     let obj = load_object(conn, INVOICE_OBJECT).await?;
     access.require(INVOICE_LINE_OBJECT, Action::Read)?;
-    // С блокировкой, хотя только читает: документ собирают несколько запросов, а суммы в нём должны быть одного сохранения.
-    require_record(conn, &access, &obj, id, Action::Read, false).await?;
+    require_visible(conn, &access, &obj, id, Action::Read).await?;
     let ids = [id.to_string()];
     let mut invoice = quote_templates::visible(conn, &access, INVOICE_OBJECT, &ids).await?.remove(id).unwrap_or_default();
     for (field, name) in [("account_id", ACCOUNT_OBJECT), ("credited_invoice_id", INVOICE_OBJECT)] {

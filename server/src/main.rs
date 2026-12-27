@@ -6,13 +6,14 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use mycrm_server::flowman::Flowman;
+use mycrm_server::limits::{self, Limits};
 use mycrm_server::mail::Mail;
-use mycrm_server::seats::{CONNECTIONS, Seats};
+use mycrm_server::seats::Seats;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::{Client, Https, with_client};
 use mycrm_server::{AppState, MIGRATOR, app, auth, backups, flow_worker, print};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -86,7 +87,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let database_url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
-    let db = PgPoolOptions::new().max_connections(CONNECTIONS).connect_with(without_jit(database_url.parse()?)).await?;
+    let options = without_jit(database_url.parse()?);
+    // Миграции и команды — без сроков: заполнить большую таблицу или построить индекс может быть долго.
+    let db = PgPool::connect_with(options.clone()).await?;
     migrate(&db).await?;
 
     match args[..] {
@@ -97,7 +100,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ["set-password", username] => reset_password(&db, username).await,
         ["grant-admin", username] => set_admin(&db, username, true).await,
         ["revoke-admin", username] => set_admin(&db, username, false).await,
-        _ => serve(db).await,
+        _ => {
+            db.close().await;
+            serve(limits::pool().connect_with(Limits::default().connect(options)).await?).await
+        }
     }
 }
 
@@ -135,7 +141,7 @@ async fn migrate(db: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
 /// порога, и компиляция занимала сотни миллисекунд ради единиц (MC-28). Свой `jit` в
 /// `options` строки подключения остаётся в силе.
 fn without_jit(options: PgConnectOptions) -> PgConnectOptions {
-    if options.get_options().is_some_and(|o| o.contains("jit=")) { options } else { options.options([("jit", "off")]) }
+    limits::unless_set(options, "jit", "off")
 }
 
 async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -194,7 +200,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let flows = tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()));
-    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman, seats: Seats::default() });
+    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman, seats: Seats::default(), limits: Limits::default() });
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,

@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use mycrm_server::flow_worker::{LEASE, keep_going, roots};
+use mycrm_server::limits::{self, Limits};
 use mycrm_server::seats::{CONNECTIONS, ONE_PROGRAM, PEOPLE, PROGRAMS, Seats};
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::Https;
@@ -81,9 +82,9 @@ impl Crm {
         Self::hurried(db, TIME_LIMIT).await
     }
 
-    /// Как работающий сервер: столько же соединений, и места ждут столько. Сам тест смотрит на базу мимо них.
+    /// Как работающий сервер: столько же соединений с теми же сроками, и места ждут столько. Сам тест смотрит на базу мимо них.
     async fn served(db: &PgPool, seats: Seats) -> Self {
-        let own = PgPoolOptions::new().max_connections(CONNECTIONS).connect_with((*db.connect_options()).clone()).await.unwrap();
+        let own = limits::pool().connect_with(Limits::default().connect((*db.connect_options()).clone())).await.unwrap();
         Crm { db: db.clone(), ..Self::with(&own, TIME_LIMIT, seats).await }
     }
 
@@ -93,7 +94,7 @@ impl Crm {
     }
 
     async fn with(db: &PgPool, trigger_time: Duration, seats: Seats) -> Self {
-        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats });
+        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats, limits: Default::default() });
         let (mut cookies, mut ids) = (HashMap::new(), HashMap::new());
         for name in ["root", "dana"] {
             let mut tx = db.begin().await.unwrap();
