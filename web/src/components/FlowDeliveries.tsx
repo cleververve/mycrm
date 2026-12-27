@@ -103,6 +103,11 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
           {t('Retry all failed')}
         </button>
       </div>
+      {data && data.rows.length > 0 && (
+        <p className="hint" id="flow-calls">
+          {t('Records that were changed together go to the flow in one call. Retry sends the whole call again, with all its records.')}
+        </p>
+      )}
       <p className="hint" role="status">
         {done}
       </p>
@@ -121,6 +126,7 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
               <th>{t('Run', {}, 'noun')}</th>
               <th>{t('Created')}</th>
               <th>{t('Finished')}</th>
+              <th>{t('Call', {}, 'flow')}</th>
               <th />
             </tr>
           </thead>
@@ -143,9 +149,10 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
                 </td>
                 <td>{formatDateTime(row.created_date)}</td>
                 <td>{row.finished_date === null ? '–' : formatDateTime(row.finished_date)}</td>
+                <td>{row.call_id === null ? '–' : <code title={row.call_id}>{row.call_id.slice(0, 8)}</code>}</td>
                 <td>
                   {row.status === 'failed' && (
-                    <button type="button" aria-label={t('Retry {event} of {record}', { event: eventLabel(row.event), record: row.record_name || row.record_id })} aria-disabled={busy} onClick={() => void retry(row)}>
+                    <button type="button" aria-label={t('Retry {event} of {record}', { event: eventLabel(row.event), record: row.record_name || row.record_id })} aria-describedby="flow-calls" aria-disabled={busy} onClick={() => void retry(row)}>
                       {t('Retry')}
                     </button>
                   )}

@@ -1,26 +1,39 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
-import { api, type FieldMeta, type Flow, type ObjectDescribe } from '../api';
+import { useObjects } from '../App';
+import { api, type FieldMeta, type Flow, type FlowmanConnection, type NameMap, type ObjectDescribe } from '../api';
+import { ConditionsEditor } from '../components/ConditionsEditor';
 import { Copyable } from '../components/Copyable';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FlowDeliveries } from '../components/FlowDeliveries';
+import { FlowPicker } from '../components/FlowPicker';
 import { LeaveGuard } from '../components/LeaveGuard';
 import { LoadError } from '../components/LoadError';
 import { LookupInput } from '../components/LookupInput';
+import { RadioOptions } from '../components/RadioOptions';
 import { useAsync } from '../hooks';
 import { ROLE_OBJECT } from '../lib/access';
+import { filterRecordIds } from '../lib/filters';
 import {
+  ANSWER_YAML,
   END_YAML,
-  FLOW_EVENTS,
+  FLOWMAN_PATH,
   FLOW_KINDS,
+  FLOW_SOURCES,
   MAX_SENT_FIELDS,
   NEW_FLOW,
+  ON_FAILURE,
   credentialName,
+  draftKey,
+  eventsOf,
   flowDraft,
   flowInput,
   flowProblems,
+  flowSource,
   generateSecret,
+  hasAddress,
+  recordsYaml,
   refusedField,
   sendableFields,
   watchableFields,
@@ -32,42 +45,86 @@ import {
 } from '../lib/flows';
 import { rich, t } from '../lib/i18n';
 import { showFailure } from '../lib/formFocus';
+import { relatedObjects } from '../lib/relatedFields';
+import { ruleFields, ruleOperators } from '../lib/rules';
 
-/** Подписка объекта: какие события записей или кнопка для кого, что отправить и какому флоу во Flowman (docs/flows.md). */
+/** Подписка объекта: когда флоу запускается, каким записям он нужен, какой это флоу и что ему отправить (docs/flows.md). */
 export function FlowPage() {
   const { object = '', id = NEW_FLOW } = useParams();
+  const { objects } = useObjects();
   const key = `${object} ${id}`;
-  const { data, error, loading, reload } = useAsync(
+  const { data, error, loading, reload, setData } = useAsync(
     async (signal) => {
-      const [describe, flows] = await Promise.all([api.describe(object, signal), api.listFlows(object, signal)]);
-      return { key, describe, flow: flows.find((f) => f.id === id) ?? null };
+      const [describe, flows, connection] = await Promise.all([api.describe(object, signal), api.listFlows(object, signal), api.flowman(signal)]);
+      const related = await Promise.all(relatedObjects(describe, objects).map((name) => api.describe(name, signal)));
+      const fields = ruleFields(describe, objects, related);
+      const flow = flows.find((f) => f.id === id) ?? null;
+      const names = flow?.condition ? await api.names(filterRecordIds(flow.condition, fields), signal) : {};
+      return { key, describe, fields, flow, names, connection };
     },
-    [object, id],
+    [object, objects, id],
   );
   if (error) return <LoadError error={error} loading={loading} onRetry={reload} />;
   if (!data || data.key !== key) return <p className="empty">{t('Loading…')}</p>;
-  if (!data.flow && id !== NEW_FLOW) return <p className="empty">{t('Flow not found.')}</p>;
+  const { flow, connection } = data;
+  if (!flow && id !== NEW_FLOW) return <p className="empty">{t('Flow not found.')}</p>;
   return (
     <div className="page" key={key}>
-      <FlowForm loaded={data.flow} describe={data.describe} />
-      {data.flow && <FlowDeliveries object={object} flow={data.flow.id} />}
+      <FlowForm loaded={flow} describe={data.describe} fields={data.fields} names={data.names} connection={connection} onSaved={(next) => setData({ ...data, flow: next })} />
+      {flow?.kind === 'before' && <RunsInFlowman connection={connection} />}
+      {flow && flow.kind !== 'before' && <FlowDeliveries object={object} flow={flow.id} />}
     </div>
   );
 }
 
-function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectDescribe }) {
+/** Флоу до сохранения сервер не доставляет, а спрашивает: журнала у него нет. */
+function RunsInFlowman({ connection }: { connection: FlowmanConnection | null }) {
+  return (
+    <section className="card" aria-label={t('Runs', {}, 'noun')}>
+      <h2>{t('Runs', {}, 'noun')}</h2>
+      <p className="hint">
+        {t('A save waits for the answer of this flow, so there is no list of deliveries. If the flow fails, the person sees why when saving. Look for its runs in Flowman, under Executions.')}
+      </p>
+      {connection && (
+        <a href={new URL('/executions', connection.url).href} target="_blank" rel="noreferrer">
+          {t('Open Executions in Flowman')}
+        </a>
+      )}
+    </section>
+  );
+}
+
+interface FormProps {
+  loaded: Flow | null;
+  describe: ObjectDescribe;
+  /** Поля для условий: сама запись, её поля и поля связанных записей. */
+  fields: FieldMeta[];
+  /** Названия записей из сохранённого условия. */
+  names: NameMap;
+  /** `null` — Flowman не подключён. */
+  connection: FlowmanConnection | null;
+  onSaved: (flow: Flow) => void;
+}
+
+function FlowForm({ loaded, describe, fields, names: loadedNames, connection, onSaved }: FormProps) {
   const navigate = useNavigate();
   const object = describe.name;
+  const isConnected = connection !== null;
   const [flow, setFlow] = useState(loaded);
-  const [draft, setDraft] = useState(() => flowDraft(loaded));
+  const [draft, setDraft] = useState(() => flowDraft(loaded, isConnected));
+  const [names, setNames] = useState(loadedNames);
+  /** Сколько раз сохранили: редактор условий ведёт свои строки сам и после сохранения начинает заново. */
+  const [saves, setSaves] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [problems, setProblems] = useState<FlowProblems>({});
   const [status, setStatus] = useState('');
   /** Секрет, который составила страница: показывается, пока его не сменили и не сохранили. */
   const [generated, setGenerated] = useState<string | null>(null);
-  const changed = JSON.stringify(draft) !== JSON.stringify(flowDraft(flow));
+  const changed = draftKey(draft) !== draftKey(flowDraft(flow, isConnected));
   const isButton = draft.kind === 'button';
+  const isListed = flowSource(draft) === 'list';
+  const events = eventsOf(draft.kind);
 
   const form = useRef<HTMLFormElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
@@ -100,7 +157,7 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
     if (busy || !changed) return;
     setError(null);
     setStatus('');
-    const missing = flowProblems(draft, flow === null);
+    const missing = flowProblems(draft, hasAddress(flow));
     setProblems(missing);
     if (Object.keys(missing).length > 0) {
       finished.current = 'failed';
@@ -117,7 +174,9 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
       }
       const next = await api.replaceFlow(object, flow.id, flowInput(draft));
       setFlow(next);
-      setDraft(flowDraft(next));
+      setDraft(flowDraft(next, isConnected));
+      setSaves((n) => n + 1);
+      if (shown.current) onSaved(next);
       setGenerated(null);
       setStatus(t('Saved.'));
       finished.current = 'saved';
@@ -164,51 +223,17 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
         {status}
       </p>
       <fieldset className="plain-fieldset" disabled={busy} aria-label={t('Flow')}>
-        <section className="card fields">
-          <div className="field">
-            <label htmlFor="flow-label">{t('Name')}</label>
-            <input id="flow-label" type="text" maxLength={80} value={draft.label} {...a11y('label')} onChange={(e) => patch('label', { label: e.target.value })} />
-            {problem('label')}
-          </div>
-          <div className="field">
-            <label>
-              <input type="checkbox" checked={draft.is_active} onChange={(e) => patch('is_active', { is_active: e.target.checked })} /> {t('Active')}
-            </label>
-            <div className="hint">
-              {isButton ? t('An inactive button is not shown; what is already requested is still delivered.') : t('An inactive flow collects no new events; those already collected are still delivered.')}
-            </div>
-            {problem('is_active')}
-          </div>
-          {!isButton && (
-            <div className="field">
-              <label htmlFor="flow-ignored">{t('Ignore changes made by')}</label>
-              <LookupInput
-                id="flow-ignored"
-                object="app_user"
-                value={draft.ignored_user?.id ?? ''}
-                displayName={draft.ignored_user?.name}
-                invalid={problems.ignored_user_id !== undefined}
-                describedBy={problems.ignored_user_id === undefined ? undefined : 'flow-ignored_user_id-error'}
-                onChange={(id, name) => patch('ignored_user_id', { ignored_user: id === '' ? null : { id, name } })}
-              />
-              <div className="hint">{t('The user the flow itself works as, so that its changes do not start it again.')}</div>
-              {problem('ignored_user_id')}
-            </div>
-          )}
-        </section>
-
         <section className="card">
           <h2>{t('When')}</h2>
           <div className="record-form">
             <div className="field">
-              <div className="multi" role="radiogroup" aria-label={t('What starts the flow')}>
-                {FLOW_KINDS.map((kind) => (
-                  <label key={kind.value}>
-                    <input type="radio" name="flow-kind" checked={draft.kind === kind.value} onChange={() => patch('kind', { kind: kind.value })} />
-                    {kind.label}
-                  </label>
-                ))}
-              </div>
+              <RadioOptions
+                label={t('What starts the flow')}
+                options={FLOW_KINDS}
+                value={draft.kind}
+                describedBy={a11y('kind')['aria-describedby']}
+                onChange={(kind) => patch('kind', { kind })}
+              />
               {problem('kind')}
             </div>
             {isButton && <Roles chosen={draft.roles} a11y={a11y('roles')} problem={problem('roles')} onChange={(roles) => patch('roles', { roles })} />}
@@ -216,10 +241,11 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
               <div className="field">
                 <Checkboxes
                   label={t('Events')}
-                  options={FLOW_EVENTS}
-                  chosen={draft.events}
+                  options={events}
+                  chosen={draft.events.filter((event) => events.some((e) => e.value === event))}
                   a11y={a11y('events')}
-                  onChange={(events) => patch('events', { events })}
+                  // Событие, которого у этого вида нет, ждёт возврата к прежнему.
+                  onChange={(chosen) => patch('events', { events: [...chosen, ...draft.events.filter((event) => !events.some((e) => e.value === event))] })}
                 />
                 {problem('events')}
               </div>
@@ -235,6 +261,167 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
                 />
                 <div className="hint">{draft.watched_fields.length === 0 ? t('None chosen: any change starts the flow.') : t('Other changes do not start the flow.')}</div>
                 {problem('watched_fields')}
+              </div>
+            )}
+            {draft.kind === 'before' && (
+              <div className="field">
+                <div className="label">{t('If the flow does not answer')}</div>
+                <RadioOptions
+                  label={t('If the flow does not answer')}
+                  options={ON_FAILURE}
+                  value={draft.on_failure}
+                  describedBy={a11y('on_failure')['aria-describedby']}
+                  onChange={(on_failure) => patch('on_failure', { on_failure })}
+                />
+                <div className="hint">{t('This is also for a flow that failed or answered something else. A refusal by the flow always counts.')}</div>
+                {problem('on_failure')}
+              </div>
+            )}
+            {!isButton && (
+              <div className="field">
+                <label htmlFor="flow-ignored">{t('Ignore changes made by')}</label>
+                <LookupInput
+                  id="flow-ignored"
+                  object="app_user"
+                  value={draft.ignored_user?.id ?? ''}
+                  displayName={draft.ignored_user?.name}
+                  invalid={problems.ignored_user_id !== undefined}
+                  describedBy={problems.ignored_user_id === undefined ? 'flow-ignored-hint' : 'flow-ignored-hint flow-ignored_user_id-error'}
+                  onChange={(id, name) => patch('ignored_user_id', { ignored_user: id === '' ? null : { id, name } })}
+                />
+                <div id="flow-ignored-hint">
+                  <div className="hint">{t('The user the flow itself works as, so that its changes do not start it again.')}</div>
+                  {draft.kind === 'events' && isListed && draft.ignored_user === null && watchesFields(draft) && (
+                    <div className="hint">{t('If the flow changes the same record, it starts itself again and again until you choose here the user it writes as.')}</div>
+                  )}
+                </div>
+                {problem('ignored_user_id')}
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section className="card fields">
+          <div className="field">
+            <label htmlFor="flow-label">{t('Name')}</label>
+            <input id="flow-label" type="text" maxLength={80} value={draft.label} {...a11y('label')} onChange={(e) => patch('label', { label: e.target.value })} />
+            {problem('label')}
+          </div>
+          <div className="field">
+            <label>
+              <input type="checkbox" checked={draft.is_active} onChange={(e) => patch('is_active', { is_active: e.target.checked })} /> {t('Active')}
+            </label>
+            <div className="hint">
+              {INACTIVE[draft.kind]}
+            </div>
+            {problem('is_active')}
+          </div>
+        </section>
+
+        {/* Скрыто, а не убрано: набранные условия ждут возврата к прежнему виду. */}
+        <section className="card" hidden={isButton}>
+          <h2>{t('Which records')}</h2>
+          <div className="field">
+            <RadioOptions
+              label={t('Which records')}
+              options={WHICH_RECORDS}
+              value={draft.is_filtered ? 'some' : 'all'}
+              describedBy={a11y('condition')['aria-describedby']}
+              onChange={(which) => patch('condition', { is_filtered: which === 'some' })}
+            />
+            {problem('condition')}
+          </div>
+          <div hidden={!draft.is_filtered}>
+            <ConditionsEditor
+              key={saves}
+              id="flow-condition"
+              fields={fields}
+              value={draft.condition}
+              names={names}
+              onNames={(more) => setNames((current) => ({ ...current, ...more }))}
+              onChange={(condition, unfinished) => patch('condition', { condition, unfinished })}
+              operators={ruleOperators}
+              emptyHint={t('Add at least one condition.')}
+              unfinishedHint={t('A condition with a field needs a value.')}
+            />
+          </div>
+        </section>
+
+        <section className="card">
+          <h2>{t('Flow')}</h2>
+          <div className="record-form">
+            {draft.kind === 'before' ? (
+              <p className="hint">
+                {t('The flow must not write the same record with a step: the record is locked until the flow answers. Let it answer with “set”. Messages and calls to other systems belong to a flow after the save: this save may still fail.')}
+              </p>
+            ) : (
+              <RadioOptions label={t('Where the flow is')} options={FLOW_SOURCES} value={draft.source} onChange={(source) => patch('flow_id', { source })} />
+            )}
+            {isListed && (
+              <div className="field">
+                {isConnected ? (
+                  <FlowPicker chosen={draft.chosen} describedBy={a11y('flow_id')['aria-describedby']} onChoose={(chosen) => patch('flow_id', { chosen })} />
+                ) : (
+                  <p>
+                    {t('Flowman is not connected yet.')} <Link to={FLOWMAN_PATH}>{t('Connect Flowman')}</Link>
+                  </p>
+                )}
+                {problem('flow_id')}
+              </div>
+            )}
+            {!isListed && (
+              <div>
+                <div className="fields">
+                  <div className="field">
+                    <label htmlFor="flow-url">{t('Webhook URL')}</label>
+                    <input
+                      id="flow-url"
+                      type="text"
+                      inputMode="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="https://flows.example.com/webhook/…" // not-translated: пример адреса
+                      value={draft.url}
+                      {...a11y('url')}
+                      onChange={(e) => patch('url', { url: e.target.value })}
+                    />
+                    <div className="hint">{flow && hasAddress(flow) ? t('An address on {host} is saved; leave blank to keep.', { host: flow.host }) : t('The address of the webhook of the flow in Flowman.')}</div>
+                    {problem('url')}
+                  </div>
+                  <div className="field">
+                    <label htmlFor="flow-secret">{t('Signing secret')}</label>
+                    <input
+                      id="flow-secret"
+                      type="password"
+                      autoComplete="off"
+                      value={draft.secret}
+                      {...a11y('secret')}
+                      onChange={(e) => {
+                        setGenerated(null);
+                        patch('secret', { secret: e.target.value });
+                      }}
+                    />
+                    <div className="hint">{hasAddress(flow) ? t('Saved; leave blank to keep.') : t('16 to 200 characters; Flowman checks the signature with the same secret.')}</div>
+                    {problem('secret')}
+                    <div className="form-actions">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const secret = generateSecret();
+                          setGenerated(secret);
+                          patch('secret', { secret });
+                        }}
+                      >
+                        {t('Generate')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {generated !== null && (
+                  <Copyable label={t('Generated secret')} text={generated} button={t('Copy secret')}>
+                    {t('Copy it into Flowman now: it is not shown again after you save.')}
+                  </Copyable>
+                )}
               </div>
             )}
           </div>
@@ -259,80 +446,64 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
             {problem('sent_fields')}
           </div>
         </section>
-
-        <section className="card">
-          <h2>{t('Where to send')}</h2>
-          <div className="fields">
-            <div className="field">
-              <label htmlFor="flow-url">{t('Webhook URL')}</label>
-              <input
-                id="flow-url"
-                type="text"
-                inputMode="url"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="https://flows.example.com/webhook/…" // not-translated: пример адреса
-                value={draft.url}
-                {...a11y('url')}
-                onChange={(e) => patch('url', { url: e.target.value })}
-              />
-              <div className="hint">{flow ? t('An address on {host} is saved; leave blank to keep.', { host: flow.host }) : t('The address of the webhook of the flow in Flowman.')}</div>
-              {problem('url')}
-            </div>
-            <div className="field">
-              <label htmlFor="flow-secret">{t('Signing secret')}</label>
-              <input
-                id="flow-secret"
-                type="password"
-                autoComplete="off"
-                value={draft.secret}
-                {...a11y('secret')}
-                onChange={(e) => {
-                  setGenerated(null);
-                  patch('secret', { secret: e.target.value });
-                }}
-              />
-              <div className="hint">{flow ? t('Saved; leave blank to keep.') : t('16 to 200 characters; Flowman checks the signature with the same secret.')}</div>
-              {problem('secret')}
-              <div className="form-actions">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const secret = generateSecret();
-                    setGenerated(secret);
-                    patch('secret', { secret });
-                  }}
-                >
-                  {t('Generate')}
-                </button>
-              </div>
-            </div>
-          </div>
-          {generated !== null && (
-            <Copyable label={t('Generated secret')} text={generated} button={t('Copy secret')}>
-              {t('Copy it into Flowman now: it is not shown again after you save.')}
-            </Copyable>
-          )}
-        </section>
       </fieldset>
 
-      <section className="card">
-        <h2>{t('Set up the flow in Flowman')}</h2>
-        <p className="hint">
-          {rich('In Flowman, keep the signing secret as the API key of a credential named <code>{name}</code>, and paste this into the definition of the flow. If you name the credential differently, change the name here too.', {
-            name: credentialName(object),
-            code: (inside) => <code>{inside}</code>,
-          })}
-        </p>
-        <Copyable label={t('Flow trigger')} text={webhookYaml(object)} button={t('Copy YAML')} />
-        <p className="hint">
-          {rich('To see here and on the record how each run ended, add this too. <code>mycrm</code> is a credential of the type “mycrm”: the address of this CRM and an API token. Without it a run stays “Started”.', {
-            code: (inside) => <code>{inside}</code>,
-          })}
-        </p>
-        <Copyable label={t('Report of the end')} text={END_YAML} button={t('Copy the report YAML')} />
-      </section>
+      <FlowmanSetup object={object} isListed={isListed} kind={draft.kind} />
     </form>
+  );
+}
+
+const INACTIVE: Record<FlowDraft['kind'], string> = {
+  before: t('Records are saved without an inactive flow.'),
+  events: t('An inactive flow collects no new events; those already collected are still delivered.'),
+  button: t('An inactive button is not shown; what is already requested is still delivered.'),
+};
+
+const WHICH_RECORDS = [
+  { value: 'all' as const, label: t('All records') },
+  { value: 'some' as const, label: t('Only records that meet conditions') },
+];
+
+/** Что вписать в описание флоу во Flowman. */
+function FlowmanSetup({ object, isListed, kind }: { object: string; isListed: boolean; kind: FlowDraft['kind'] }) {
+  const code = (inside: ReactNode) => <code>{inside}</code>;
+  return (
+    <section className="card">
+      <h2>{t('Set up the flow in Flowman')}</h2>
+      {isListed ? (
+        <>
+          <p className="hint">{t('The list has the active flows that records may start. Paste this into the definition of the flow.')}</p>
+          <Copyable label={t('Flow trigger')} text={recordsYaml(kind)} button={t('Copy YAML')} />
+          {kind !== 'before' && (
+            <p className="hint">
+              {rich('<code>mycrm</code> is a credential of the type “mycrm”: the address of this CRM and an API token. With it you see here and on the record how each run ended; without it a run stays “Started”.', { code })}
+            </p>
+          )}
+          {kind === 'before' && (
+            <>
+              <p className="hint">
+                {rich('The output of the flow is its answer: <code>set</code> writes the fields of a record, <code>reject</code> refuses it, and a record that is not named is saved as it is. Any other output is a mistake.', { code })}
+              </p>
+              <Copyable label={t('Example of an answer')} text={ANSWER_YAML} button={t('Copy the example')} />
+            </>
+          )}
+        </>
+      ) : (
+        <>
+          <p className="hint">
+            {rich('In Flowman, keep the signing secret as the API key of a credential named <code>{name}</code>, and paste this into the definition of the flow. If you name the credential differently, change the name here too.', {
+              name: credentialName(object),
+              code,
+            })}
+          </p>
+          <Copyable label={t('Flow trigger')} text={webhookYaml(object)} button={t('Copy YAML')} />
+          <p className="hint">
+            {rich('To see here and on the record how each run ended, add this too. <code>mycrm</code> is a credential of the type “mycrm”: the address of this CRM and an API token. Without it a run stays “Started”.', { code })}
+          </p>
+          <Copyable label={t('Report of the end')} text={END_YAML} button={t('Copy the report YAML')} />
+        </>
+      )}
+    </section>
   );
 }
 

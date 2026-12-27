@@ -1,9 +1,26 @@
-// Подписки «событие записи или кнопка → флоу во Flowman» (docs/flows.md). Без React и без сети.
+// Подписки «сохранение записи или кнопка → флоу во Flowman» (docs/flows.md). Без React и без сети.
 
-import { ApiError, type DeliveryStatus, type FieldMeta, type Flow, type FlowDelivery, type FlowEvent, type FlowInput, type FlowKind, type FlowRun, type FlowRunStatus, type ObjectDescribe } from '../api';
+import {
+  ApiError,
+  type DeliveryStatus,
+  type FieldMeta,
+  type Flow,
+  type FlowDelivery,
+  type FlowEvent,
+  type FlowInput,
+  type FlowKind,
+  type FlowOnFailure,
+  type FlowRun,
+  type FlowRunStatus,
+  type ListFilter,
+  type ObjectDescribe,
+} from '../api';
 import { availableListFields, detailFields } from './fields';
+import { NO_FILTER, conditionsKey } from './filters';
 import { t } from './i18n';
 
+/** Страница подключения Flowman. */
+export const FLOWMAN_PATH = '/flowman';
 /** Id в адресе страницы новой подписки. */
 export const NEW_FLOW = 'new';
 export const MAX_FLOWS = 20;
@@ -19,9 +36,33 @@ export const FLOW_EVENTS: { value: FlowEvent; label: string }[] = [
 ];
 export const eventLabel = (event: FlowDelivery['event']) => (event === 'requested' ? t('Button pressed') : (FLOW_EVENTS.find((e) => e.value === event)?.label ?? event));
 
-export const FLOW_KINDS: { value: FlowKind; label: string }[] = [
-  { value: 'events', label: t('When a record changes') },
-  { value: 'button', label: t('With a button on the record') },
+export const FLOW_KINDS: { value: FlowKind; label: string; hint: string }[] = [
+  {
+    value: 'before',
+    label: t('Before the record is saved'),
+    hint: t('The flow can change the fields of the record or refuse the save. The person waits for it, so it has to answer within a few seconds.'),
+  },
+  {
+    value: 'events',
+    label: t('After the record is saved'),
+    hint: t('For everything else: messages, other systems, other records. Nobody waits, and CRM tries again until Flowman accepts the event.'),
+  },
+  { value: 'button', label: t('When a button is pressed'), hint: t('A button on the page of the record, for the roles you choose.') },
+];
+
+/** Какие события бывают у вида: у возврата из корзины нет этапа «до сохранения». */
+export const eventsOf = (kind: FlowKind) => (kind === 'before' ? FLOW_EVENTS.filter((e) => e.value !== 'restored') : FLOW_EVENTS);
+
+export const ON_FAILURE: { value: FlowOnFailure; label: string }[] = [
+  { value: 'refuse', label: t('Do not save the record') },
+  { value: 'skip', label: t('Save without it') },
+];
+
+/** Откуда флоу: из списка подключённого Flowman или по адресу webhook. */
+export type FlowSource = 'list' | 'address';
+export const FLOW_SOURCES: { value: FlowSource; label: string }[] = [
+  { value: 'list', label: t('Choose from the list of Flowman') },
+  { value: 'address', label: t('Webhook address') },
 ];
 
 export const DELIVERY_STATUSES: { value: DeliveryStatus; label: string }[] = [
@@ -61,7 +102,10 @@ export const isStuck = (run: FlowRun) => !run.is_recent && isOnItsWay(run);
  */
 export const nextLook = (asked: number): number | null => (asked >= 20 ? null : Math.min(60_000, 2000 * 1.5 ** asked));
 
-/** Черновик страницы. Адрес и секрет сохранённой подписки сервер не показывает: пустые — прежние. */
+/**
+ * Черновик страницы: и то, чего у выбранного сейчас вида нет, — переключили туда и обратно, а набранное на месте. Адрес и
+ * секрет сохранённой подписки сервер не показывает: пустые — прежние.
+ */
 export interface FlowDraft {
   kind: FlowKind;
   roles: Flow['roles'];
@@ -69,13 +113,22 @@ export interface FlowDraft {
   is_active: boolean;
   events: FlowEvent[];
   watched_fields: string[];
+  /** Флоу нужен не всем записям, а тем, которым подходит `condition`. */
+  is_filtered: boolean;
+  condition: ListFilter | null;
+  /** Номер недописанного условия: без него флоу получал бы больше записей, чем хотели. */
+  unfinished: number | null;
+  on_failure: FlowOnFailure;
   sent_fields: string[];
   ignored_user: Flow['ignored_user'];
+  source: FlowSource;
+  chosen: { id: number; name: string } | null;
   url: string;
   secret: string;
 }
 
-export function flowDraft(flow: Flow | null): FlowDraft {
+export function flowDraft(flow: Flow | null, isConnected: boolean): FlowDraft {
+  const isListed = flow === null ? isConnected : flow.flow_id !== null;
   return {
     kind: flow?.kind ?? 'events',
     roles: flow?.roles ?? [],
@@ -83,66 +136,112 @@ export function flowDraft(flow: Flow | null): FlowDraft {
     is_active: flow?.is_active ?? true,
     events: flow?.events ?? [],
     watched_fields: flow?.watched_fields ?? [],
+    is_filtered: flow !== null && flow.condition !== null,
+    condition: flow?.condition ?? null,
+    unfinished: null,
+    on_failure: flow?.on_failure ?? 'refuse',
     sent_fields: flow?.sent_fields ?? [],
     ignored_user: flow?.ignored_user ?? null,
+    source: isListed ? 'list' : 'address',
+    chosen: flow === null || flow.flow_id === null ? null : { id: flow.flow_id, name: flow.flow_name ?? '' },
     url: '',
     secret: '',
   };
 }
 
-/** Тело запроса: пустые адрес и секрет не шлются, а то, чего у этого вида нет или за чем следить не для чего, — пустое. */
+/** Для сравнения черновиков: порядок ключей условия у базы и у страницы разный. */
+export const draftKey = (draft: FlowDraft) => JSON.stringify({ ...draft, condition: conditionsKey(draft.condition ?? NO_FILTER) });
+
+/** Флоу до сохранения бывает только из списка: webhook решения не ждёт. */
+export const flowSource = (draft: FlowDraft): FlowSource => (draft.kind === 'before' ? 'list' : draft.source);
+
+/** События, которые у выбранного вида бывают. */
+export const draftEvents = (draft: FlowDraft): FlowEvent[] =>
+  draft.kind === 'button' ? [] : draft.events.filter((event) => eventsOf(draft.kind).some((e) => e.value === event));
+
+/** Показаны ли на странице поля, за которыми следить. */
+export const watchesFields = (draft: FlowDraft) => draftEvents(draft).includes('changed');
+
+/** Есть ли у подписки сохранённый адрес: пустые поля тогда значат «прежний». */
+export const hasAddress = (flow: Flow | null) => flow !== null && flow.flow_id === null;
+
+/** Тело запроса: только то, что бывает у выбранного вида и источника; пустые адрес и секрет не шлются. */
 export function flowInput(draft: FlowDraft): FlowInput {
-  const { kind, roles, ignored_user, url, secret, ...rest } = draft;
+  const { kind, chosen, url, secret } = draft;
   const isButton = kind === 'button';
   return {
-    ...rest,
-    ...(isButton && { kind, roles: roles.map((role) => role.id) }),
+    ...(kind !== 'events' && { kind }),
     label: draft.label.trim(),
-    events: isButton ? [] : draft.events,
+    is_active: draft.is_active,
+    ...(isButton && { roles: draft.roles.map((role) => role.id) }),
+    events: draftEvents(draft),
     watched_fields: watchesFields(draft) ? draft.watched_fields : [],
-    ignored_user_id: isButton ? null : (ignored_user?.id ?? null),
-    ...(url.trim() !== '' && { url: url.trim() }),
-    ...(secret !== '' && { secret }),
+    sent_fields: draft.sent_fields,
+    ignored_user_id: isButton ? null : (draft.ignored_user?.id ?? null),
+    ...(!isButton && draft.is_filtered && draft.condition !== null && { condition: draft.condition }),
+    ...(kind === 'before' && { on_failure: draft.on_failure }),
+    ...(flowSource(draft) === 'list'
+      ? chosen !== null && { flow_id: chosen.id, flow_name: chosen.name }
+      : { ...(url.trim() !== '' && { url: url.trim() }), ...(secret !== '' && { secret }) }),
   };
 }
 
-/** Показаны ли на странице поля, за которыми следить. */
-export const watchesFields = (draft: FlowDraft) => draft.kind === 'events' && draft.events.includes('changed');
-
 /** Поля формы, у которых страница показывает ошибку. */
-export type FlowField = keyof FlowInput;
+export type FlowField = Exclude<keyof FlowInput, 'flow_name'>;
 export type FlowProblems = Partial<Record<FlowField, string>>;
 
-/** Чего не хватает, чтобы сохранить. */
-export function flowProblems(draft: FlowDraft, isNew: boolean): FlowProblems {
+/** Чего не хватает, чтобы сохранить; `keepsAddress` — прежний адрес уже есть. */
+export function flowProblems(draft: FlowDraft, keepsAddress: boolean): FlowProblems {
   const problems: FlowProblems = {};
+  const isButton = draft.kind === 'button';
   if (draft.label.trim() === '') problems.label = t('Give it a name.');
-  if (draft.kind === 'button' && draft.roles.length === 0) problems.roles = t('Choose at least one role.');
-  if (draft.kind === 'events' && draft.events.length === 0) problems.events = t('Choose at least one event.');
-  if (isNew && draft.url.trim() === '') problems.url = t('Enter the webhook address of the flow.');
+  if (isButton && draft.roles.length === 0) problems.roles = t('Choose at least one role.');
+  if (!isButton && draftEvents(draft).length === 0) problems.events = t('Choose at least one event.');
+  if (!isButton && draft.is_filtered) {
+    if (draft.unfinished !== null) problems.condition = t('Condition {number} has no usable value: finish it or remove it.', { number: draft.unfinished });
+    else if (draft.condition === null) problems.condition = t('Add at least one condition.');
+  }
+  if (flowSource(draft) === 'list') {
+    if (draft.chosen === null) problems.flow_id = t('Choose a flow.');
+    return problems;
+  }
+  if (!keepsAddress && draft.url.trim() === '') problems.url = t('Enter the webhook address of the flow.');
   if (draft.secret === '') {
-    if (isNew) problems.secret = t('Enter or generate the signing secret.');
+    if (!keepsAddress) problems.secret = t('Enter or generate the signing secret.');
   } else if (draft.secret.length < SECRET_LENGTH.min || draft.secret.length > SECRET_LENGTH.max) {
     problems.secret = t('The secret must be {min} to {max} characters long.', SECRET_LENGTH);
   }
   return problems;
 }
 
-const FLOW_FIELDS: readonly string[] = ['label', 'is_active', 'kind', 'sent_fields', 'url', 'secret'] satisfies FlowField[];
-/** Чего нет у другого вида подписки. */
-const OWN_FIELDS: Record<FlowKind, readonly string[]> = {
-  events: ['events', 'watched_fields', 'ignored_user_id'] satisfies FlowField[],
-  button: ['roles'] satisfies FlowField[],
-};
+/** Поля, которые сейчас на странице. */
+function shownFields(draft: FlowDraft): FlowField[] {
+  const own: Record<FlowKind, FlowField[]> = {
+    events: ['events', 'ignored_user_id'],
+    before: ['events', 'ignored_user_id', 'on_failure'],
+    button: ['roles'],
+  };
+  return [
+    'label',
+    'is_active',
+    'kind',
+    'sent_fields',
+    ...own[draft.kind],
+    ...(watchesFields(draft) ? (['watched_fields'] as const) : []),
+    ...(draft.kind !== 'button' && draft.is_filtered ? (['condition'] as const) : []),
+    ...(flowSource(draft) === 'list' ? (['flow_id'] as const) : (['url', 'secret'] as const)),
+  ];
+}
 
 /** Отказ сервера — у поля, если оно сейчас на странице; иначе `null`, и сообщение встаёт над формой. */
 export function refusedField(error: unknown, draft: FlowDraft): FlowProblems | null {
-  if (!(error instanceof ApiError) || error.field === null) return null;
+  if (!(error instanceof ApiError)) return null;
+  // Отказ об условии называет поле записи, а не подписки.
+  const isAboutCondition = error.code === 'invalid_filter' || error.code === 'unknown_field';
   // Элемент набора — `sent_fields.3`.
-  const name = error.field.split('.')[0]!;
-  if (!FLOW_FIELDS.includes(name) && !OWN_FIELDS[draft.kind].includes(name)) return null;
-  if (name === 'watched_fields' && !watchesFields(draft)) return null;
-  return { [name]: error.message };
+  const named = isAboutCondition ? 'condition' : error.field?.split('.')[0];
+  const field = shownFields(draft).find((shown) => shown === (named === 'flow_name' ? 'flow_id' : named));
+  return field === undefined ? null : { [field]: error.message };
 }
 
 /** У формулы нет хранимого значения: на миг события его нет. */
@@ -181,6 +280,21 @@ export function webhookYaml(object: string): string {
 export const END_YAML = `onEnd:
   endpoint: "cred://api/flow-runs/\${ .payload.id }"
   credentials: mycrm
+`;
+
+/** Запуск флоу из списка, тоже для описания. `credentials` — чтобы Flowman сообщал, чем кончился запуск; решения и так ждут. */
+export const recordsYaml = (kind: FlowKind) => `schedule:
+  mycrm: ${kind === 'before' ? '{}' : '{credentials: mycrm}'}
+`;
+
+/** Пример ответа флоу до сохранения: вместо полей и порога подставят свои. */
+export const ANSWER_YAML = `do:
+  - decide:
+      set: |-
+        \${ {changes: [.payload.records[]
+          | if .record.discount > 30 then {index, reject: "Discount is over 30%"}
+            elif .record.stage == "Won" then {index, set: {probability: 100}}
+            else empty end]} }
 `;
 
 /** Почему доставку не вернули в очередь. */

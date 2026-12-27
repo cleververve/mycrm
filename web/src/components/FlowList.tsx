@@ -11,11 +11,21 @@ import { ErrorBanner } from './ErrorBanner';
 
 /** Чем запускается флоу. */
 function startedBy(flow: Flow): string {
-  if (flow.kind === 'events') return flow.events.map(eventLabel).join(', ');
+  const events = flow.events.map(eventLabel).join(', ');
+  if (flow.kind === 'before') return t('Before saving: {events}', { events });
+  if (flow.kind === 'events') return t('After saving: {events}', { events });
   return flow.roles.length === 0 ? t('Button for administrators only') : t('Button for {roles}', { roles: flow.roles.map((role) => role.name).join(', ') });
 }
 
-/** Подписки объекта: какие события записей и кнопки карточки запускают флоу во Flowman (docs/flows.md). */
+/** Чего не станет вместе с подпиской. */
+function leftBehind(flow: Flow): string {
+  if (flow.kind === 'before') return t('Records will be saved without it.');
+  return flow.counts.pending > 0
+    ? t('{count, plural, one {# waiting delivery will not be sent.} other {# waiting deliveries will not be sent.}}', { count: flow.counts.pending })
+    : t('Deliveries still waiting will not be sent.');
+}
+
+/** Подписки объекта: какие сохранения записей и кнопки карточки запускают флоу во Flowman (docs/flows.md). */
 export function FlowList({ object }: { object: string }) {
   const { data: flows, error, loading, reload, setData } = useAsync((signal) => api.listFlows(object, signal), [object]);
   /** Подписка, об удалении которой спрашивают. */
@@ -61,14 +71,14 @@ export function FlowList({ object }: { object: string }) {
       <p className="visually-hidden" role="status">
         {status}
       </p>
-      <p className="hint">{t('Run a flow in Flowman when a record is created, changed, deleted or restored, or with a button on the record.')}</p>
+      <p className="hint">{t('Run a flow in Flowman before or after a record is saved, or with a button on the record.')}</p>
       {flows && flows.length > 0 && (
         <table className="plain" aria-label={t('Flows')}>
           <thead>
             <tr>
               <th>{t('Name')}</th>
               <th>{t('Started by')}</th>
-              <th>{t('Server')}</th>
+              <th>{t('Flow')}</th>
               <th>{t('Active')}</th>
               <th>{t('Waiting')}</th>
               <th>{t('Failed')}</th>
@@ -82,20 +92,20 @@ export function FlowList({ object }: { object: string }) {
                 <td>
                   <Link to={`/setup/${object}/flows/${flow.id}`}>{flow.label}</Link>
                 </td>
-                <td>{startedBy(flow)}</td>
-                <td>{flow.host}</td>
+                <td>
+                  {startedBy(flow)}
+                  {flow.condition !== null && <div className="hint">{t('Only records that meet conditions')}</div>}
+                </td>
+                <td>{flow.flow_name ?? flow.host}</td>
                 <td>{flow.is_active ? t('Yes') : t('No')}</td>
-                <td>{flow.counts.pending}</td>
-                <td>{flow.counts.failed}</td>
+                {/* У флоу до сохранения доставок нет: ноль ничего бы не значил. */}
+                <td>{flow.kind === 'before' ? '–' : flow.counts.pending}</td>
+                <td>{flow.kind === 'before' ? '–' : flow.counts.failed}</td>
                 <td>{flow.last_done_at === null ? '–' : formatDateTime(flow.last_done_at)}</td>
                 <td>
                   {asking === flow.id ? (
                     <div role="group" aria-label={t('Delete {name}', { name: flow.label })}>
-                      <span className="hint">
-                        {flow.counts.pending > 0
-                          ? t('{count, plural, one {# waiting delivery will not be sent.} other {# waiting deliveries will not be sent.}}', { count: flow.counts.pending })
-                          : t('Deliveries still waiting will not be sent.')}
-                      </span>{' '}
+                      <span className="hint">{leftBehind(flow)}</span>{' '}
                       <button type="button" className="danger" disabled={busy} onClick={() => void remove(flow)}>
                         {t('Delete {name}', { name: flow.label })}
                       </button>{' '}

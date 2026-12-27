@@ -3,6 +3,7 @@
 import type { AppInfo, AppTab, CurrentUser, ObjectInfo } from '../api';
 import { menuObjects } from './access';
 import { CURRENCIES_PATH } from './currencies';
+import { FLOWMAN_PATH } from './flows';
 import { FORECAST_PATH, SALES_PLANS_PATH } from './forecast';
 import { t } from './i18n';
 import { INVOICE_OBJECT, OVERDUE_PATH } from './invoices';
@@ -46,6 +47,7 @@ export const APP_PAGES: AppPage[] = [
   { name: 'currencies', label: t('Currencies'), path: CURRENCIES_PATH, open: admin },
   { name: 'languages', label: t('Languages'), path: LANGUAGES_PATH, open: admin },
   { name: 'custom_labels', label: t('Custom labels'), path: LABELS_PATH, open: admin },
+  { name: 'flowman', label: t('Flowman'), path: FLOWMAN_PATH, open: admin },
   { name: 'sales_plans', label: t('Sales Plans'), path: SALES_PLANS_PATH, open: admin },
   { name: 'object_manager', label: t('Object Manager'), path: '/setup', open: admin },
   { name: 'apps', label: t('Apps'), path: APPS_PATH, open: admin },

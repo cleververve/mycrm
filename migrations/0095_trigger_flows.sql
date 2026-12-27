@@ -291,3 +291,10 @@ $$;
 
 CREATE TRIGGER names_attributes BEFORE INSERT OR UPDATE OF condition ON crm.flow_subscription
     FOR EACH ROW WHEN (NEW.condition IS NOT NULL) EXECUTE FUNCTION crm.tg_names_attributes();
+
+-- ---------------------------------------------------------------------------
+-- Страница «Flowman» — в приложении Setup, если его не переделали под себя.
+-- ---------------------------------------------------------------------------
+
+UPDATE crm.app SET tabs = tabs || '[{"type": "page", "name": "flowman"}]'
+ WHERE label = 'Setup' AND audience = 'admins' AND jsonb_array_length(tabs) < 40 AND tabs @> '[{"type": "page", "name": "billing_settings"}]';

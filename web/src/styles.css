@@ -820,6 +820,41 @@ p.hint {
   gap: 6px;
 }
 
+/* Один из немногих, под каждым — пояснение. */
+.radio-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.radio-options label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.radio-options input {
+  flex: none;
+  width: 16px;
+  margin: 0;
+}
+
+/* Под подписью, а не под кружком. */
+.radio-options .hint {
+  margin-inline-start: 22px;
+  overflow-wrap: anywhere;
+}
+
+/* Флоу во Flowman бывают сотни: прокручивается сам список. */
+.flow-choices {
+  max-height: 320px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
 .error-banner {
   padding: 10px 14px;
   border: 1px solid var(--danger);

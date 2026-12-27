@@ -2246,8 +2246,10 @@ export interface RecordPlans {
 // --- События записей и кнопки карточки запускают флоу (docs/flows.md) -----------
 
 export type FlowEvent = 'created' | 'changed' | 'deleted' | 'restored';
-/** События записей объекта или кнопка на карточке. */
-export type FlowKind = 'events' | 'button';
+/** После сохранения записи, до него или по кнопке на карточке. */
+export type FlowKind = 'events' | 'before' | 'button';
+/** Флоу до сохранения не ответил: не сохранять запись или сохранить без него. */
+export type FlowOnFailure = 'refuse' | 'skip';
 
 export interface FlowInput {
   /** Нет — события. */
@@ -2261,6 +2263,13 @@ export interface FlowInput {
   watched_fields: string[];
   sent_fields: string[];
   ignored_user_id: string | null;
+  /** Каким записям нужен флоу; нет ключа — всем. У кнопки не бывает. */
+  condition?: ListFilter;
+  /** Только у `before`, и там он нужен. */
+  on_failure?: FlowOnFailure;
+  /** Флоу из списка подключённого Flowman; тогда адреса и секрета нет. */
+  flow_id?: number;
+  flow_name?: string;
   /** Адрес и секрет сервер не показывает; при правке нет ключа — останутся прежние. */
   url?: string;
   secret?: string;
@@ -2276,7 +2285,13 @@ export interface Flow {
   watched_fields: string[];
   sent_fields: string[];
   ignored_user: { id: string; name: string } | null;
-  /** Узел сохранённого адреса. */
+  condition: ListFilter | null;
+  on_failure: FlowOnFailure | null;
+  /** `null` — вписан адрес webhook. */
+  flow_id: number | null;
+  /** Как флоу назывался, когда его выбрали. */
+  flow_name: string | null;
+  /** Узел сохранённого адреса или подключённого Flowman. */
   host: string;
   counts: { pending: number; failed: number };
   last_done_at: string | null;
@@ -2288,6 +2303,8 @@ export type FlowRunStatus = 'started' | 'completed' | 'failed' | 'cancelled';
 
 export interface FlowDelivery {
   id: string;
+  /** Записи одного вызова флоу; `null` — ещё не отправляли. */
+  call_id: string | null;
   /** `requested` — нажали кнопку. */
   event: FlowEvent | 'requested';
   record_id: string;
@@ -2311,6 +2328,20 @@ export interface FlowDelivery {
 export interface FlowDeliveries {
   total: number;
   rows: FlowDelivery[];
+}
+
+/** Подключение Flowman: одно на CRM. Сам токен сервер не показывает. */
+export interface FlowmanConnection {
+  url: string;
+  /** Последние четыре знака токена. */
+  token_tail: string;
+}
+
+/** Флоу из списка подключённого Flowman. */
+export interface FlowmanFlow {
+  id: number;
+  name: string;
+  description: string | null;
 }
 
 /** Кнопка флоу на карточке; `busy` — прежнее нажатие на этой записи ещё не доставлено. */
@@ -2764,6 +2795,16 @@ export const api = {
 
   previewPlanTemplate: (object: string, template: PlanTemplateInput) =>
     request<{ steps: PlanDates }>('POST', `/objects/${enc(object)}/action-plan-templates/preview`, { template }).then((r) => r.steps),
+
+  /** `null` — не подключён. */
+  flowman: (signal?: AbortSignal) => request<FlowmanConnection | null>('GET', '/flowman', undefined, signal),
+
+  /** Без `token` остаётся прежний, если сервер тот же. */
+  connectFlowman: (body: { url: string; token?: string }) => request<FlowmanConnection>('PUT', '/flowman', body),
+
+  disconnectFlowman: () => request<void>('DELETE', '/flowman'),
+
+  flowmanFlows: (signal?: AbortSignal) => request<{ flows: FlowmanFlow[] }>('GET', '/flowman/flows', undefined, signal).then((r) => r.flows),
 
   listFlows: (object: string, signal?: AbortSignal) =>
     request<{ flows: Flow[] }>('GET', `/objects/${enc(object)}/flows`, undefined, signal).then((r) => r.flows),

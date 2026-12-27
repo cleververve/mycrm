@@ -4,11 +4,14 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { createMemoryRouter, Link, Outlet, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Flow, FlowDelivery } from '../api';
+import type { Flow, FlowDelivery, FlowInput, ObjectInfo } from '../api';
 import { FlowList } from '../components/FlowList';
 import { testField, testInvoice } from '../test/describe';
 import { closingWarns } from '../test/dom';
 import { FlowPage } from './FlowPage';
+
+const app = vi.hoisted(() => ({ objects: [] as unknown[] }));
+vi.mock('../App', () => ({ useObjects: () => app }));
 
 const SECRET = 'not-a-real-secret-0123';
 const flow = (extra: Partial<Flow> = {}): Flow => ({
@@ -21,6 +24,10 @@ const flow = (extra: Partial<Flow> = {}): Flow => ({
   watched_fields: ['amount'],
   sent_fields: ['name', 'amount'],
   ignored_user: { id: 'U7', name: 'Robot' },
+  condition: null,
+  on_failure: null,
+  flow_id: null,
+  flow_name: null,
   host: 'flows.example.com',
   counts: { pending: 3, failed: 1 },
   last_done_at: null,
@@ -28,6 +35,7 @@ const flow = (extra: Partial<Flow> = {}): Flow => ({
 });
 const delivery = (extra: Partial<FlowDelivery> = {}): FlowDelivery => ({
   id: 'D1',
+  call_id: null,
   event: 'changed',
   record_id: 'a01000001',
   record_name: 'INV-7',
@@ -53,8 +61,41 @@ const FLOWS = '/api/objects/invoice/flows';
 const refused = (status: number, code: string, message: string, field: string | null = null): [number, unknown] => [status, { error: { code, message, field } }];
 const requests = (method: string, path: string) => sent.filter((r) => r.method === method && r.path.split('?')[0] === path);
 
+/** Flowman подключён, и в его списке эти флоу. */
+const CONNECTED = { url: 'https://flows.example.com/', token_tail: 'wxyz' };
+const LISTED = [
+  { id: 7, name: 'Check the discount', description: 'Refuses more than 30%' },
+  { id: 8, name: 'Send to billing', description: null },
+];
+function connect(flows: unknown[] = LISTED) {
+  routes['GET /api/flowman'] = () => [200, CONNECTED];
+  routes['GET /api/flowman/flows'] = () => [200, { flows }];
+}
+/** Флоу до сохранения со всем, что у него бывает. */
+const before = (extra: Partial<Flow> = {}) =>
+  flow({
+    kind: 'before',
+    label: 'Discounts',
+    condition: { logic: 'or', conditions: [{ field: 'amount', op: 'gt', value: 100 }, { field: '$record', op: 'new' }] },
+    on_failure: 'skip',
+    flow_id: 7,
+    flow_name: 'Check the discount',
+    counts: { pending: 0, failed: 0 },
+    ...extra,
+  });
+/** Что ушло на сохранение подписки F1. */
+const saved = () => requests('PUT', `${FLOWS}/F1`).map((r) => r.body as FlowInput);
+/** Открывает подписку, которую сервер сохраняет такой, какой её прислали. */
+async function openSaved(one: Flow) {
+  routes[`GET ${FLOWS}`] = () => [200, { flows: [one] }];
+  routes[`PUT ${FLOWS}/F1`] = () => [200, one];
+  open('F1');
+  await screen.findByLabelText('Name');
+}
+
 beforeEach(() => {
   sent = [];
+  app.objects = [];
   routes = {
     'GET /api/objects/invoice': () => [
       200,
@@ -68,6 +109,7 @@ beforeEach(() => {
       ]),
     ],
     [`GET ${FLOWS}`]: () => [200, { flows: [flow()] }],
+    'GET /api/flowman': () => [200, null],
     [`GET ${FLOWS}/F1/deliveries`]: () => [200, { total: 0, rows: [] }],
   };
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
@@ -119,7 +161,7 @@ describe('the flows of an object', () => {
     open();
     expect((await screen.findByRole('link', { name: 'Send to billing' })).getAttribute('href')).toBe('/setup/invoice/flows/F1');
     const [, first, second] = screen.getAllByRole('row').map((row) => [...row.querySelectorAll('td')].slice(0, 7).map((cell) => cell.textContent));
-    expect(first).toEqual(['Send to billing', 'Created, Changed', 'flows.example.com', 'Yes', '3', '1', '–']);
+    expect(first).toEqual(['Send to billing', 'After saving: Created, Changed', 'flows.example.com', 'Yes', '3', '1', '–']);
     expect(second!.slice(3, 6)).toEqual(['No', '3', '1']);
     expect(second![6]).toContain('2026');
     expect(screen.getByRole('link', { name: 'New flow' }).getAttribute('href')).toBe('/setup/invoice/flows/new');
@@ -131,6 +173,22 @@ describe('the flows of an object', () => {
     open();
     await screen.findByRole('link', { name: 'B1' });
     expect(screen.getAllByRole('row').slice(1).map((row) => row.querySelectorAll('td')[1]!.textContent)).toEqual(['Button for Sales, Support', 'Button for administrators only']);
+  });
+
+  it('say when they run, which flow it is and whether it is for every record', async () => {
+    const after = flow({ id: 'F2', flow_id: 8, flow_name: 'Send to billing', label: 'Billing', events: ['deleted'], counts: { pending: 2, failed: 0 } });
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [before(), after] }];
+    open();
+    await screen.findByRole('link', { name: 'Discounts' });
+    const rows = screen.getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('td')].slice(1, 6).map((cell) => cell.textContent));
+    // Доставок у флоу до сохранения не бывает.
+    expect(rows).toEqual([
+      ['Before saving: Created, ChangedOnly records that meet conditions', 'Check the discount', 'Yes', '–', '–'],
+      ['After saving: Deleted', 'Send to billing', 'Yes', '2', '0'],
+    ]);
+    click('Delete Discounts…');
+    screen.getByText('Records will be saved without it.');
+    expect(screen.queryByText(/will not be sent/)).toBeNull();
   });
 
   it('may be none', async () => {
@@ -351,7 +409,7 @@ describe('a flow', () => {
     // Выбранное для событий в кнопку не уходит.
     fireEvent.click(input('Changed'));
     fireEvent.click(group('Changed fields to watch').getByLabelText('Stage'));
-    fireEvent.click(input('With a button on the record'));
+    fireEvent.click(input('When a button is pressed'));
     expect(screen.queryByRole('group', { name: 'Events' })).toBeNull();
     expect(screen.queryByRole('group', { name: 'Changed fields to watch' })).toBeNull();
     expect(screen.queryByLabelText('Ignore changes made by')).toBeNull();
@@ -384,14 +442,14 @@ describe('a flow', () => {
     routes[`PUT ${FLOWS}/F1`] = () => refused(400, 'validation_failed', 'role "R1" not found', 'roles');
     open('F1');
     await screen.findByLabelText('Name');
-    expect([input('With a button on the record').checked, input('When a record changes').checked]).toEqual([true, false]);
+    expect([input('When a button is pressed').checked, input('After the record is saved').checked]).toEqual([true, false]);
     expect(screen.getByLabelText('Report of the end').textContent).toBe('onEnd:\n  endpoint: "cred://api/flow-runs/${ .payload.id }"\n  credentials: mycrm\n');
     type('Name', 'Renamed');
     click('Save');
     await screen.findByText('role "R1" not found');
     expect(input('Roles that see the button').getAttribute('aria-invalid')).toBe('true');
     // Отказ о том, чего у этого вида нет, — над формой.
-    fireEvent.click(input('When a record changes'));
+    fireEvent.click(input('After the record is saved'));
     fireEvent.click(input('Created'));
     click('Save');
     expect((await screen.findByRole('alert')).textContent).toBe('role "R1" not found');
@@ -400,6 +458,286 @@ describe('a flow', () => {
   it('may not exist', async () => {
     open('F404');
     await screen.findByText('Flow not found.');
+  });
+});
+
+describe('the moment, the flow and the records', () => {
+  const renamed = async () => {
+    type('Name', 'Renamed');
+    click('Save');
+    await screen.findByText('Saved.');
+  };
+
+  it.each([
+    ['before a save', before(), { kind: 'before', on_failure: 'skip', flow_id: 7, flow_name: 'Check the discount', condition: before().condition }],
+    ['after a save', before({ kind: 'events', on_failure: null, events: ['changed', 'restored'] }), { flow_id: 7, flow_name: 'Check the discount', condition: before().condition, events: ['changed', 'restored'] }],
+    ['after a save, by address', flow({ condition: before().condition }), { condition: before().condition }],
+    ['with an expression', before({ condition: { conditions: [...before().condition!.conditions], expression: 'NOT 1 OR 2' } }), { kind: 'before', on_failure: 'skip', flow_id: 7, flow_name: 'Check the discount', condition: { conditions: before().condition!.conditions, expression: 'NOT 1 OR 2' } }],
+  ])('are sent back as they were: %s', async (_name, one, own) => {
+    connect();
+    await openSaved(one);
+    await renamed();
+    expect(saved()).toEqual([
+      { label: 'Renamed', is_active: true, events: ['created', 'changed'], watched_fields: ['amount'], sent_fields: ['name', 'amount'], ignored_user_id: 'U7', ...own },
+    ]);
+  });
+
+  it('are sent back as they were: a button with a chosen flow', async () => {
+    connect();
+    await openSaved(flow({ kind: 'button', events: [], watched_fields: [], ignored_user: null, roles: [{ id: 'R1', name: 'Sales' }], flow_id: 8, flow_name: 'Send to billing' }));
+    await renamed();
+    expect(saved()).toEqual([
+      { kind: 'button', roles: ['R1'], label: 'Renamed', is_active: true, events: [], watched_fields: [], sent_fields: ['name', 'amount'], ignored_user_id: null, flow_id: 8, flow_name: 'Send to billing' },
+    ]);
+  });
+
+  it('start a new flow with the list of the connected Flowman', async () => {
+    connect();
+    routes[`POST ${FLOWS}`] = () => [201, flow({ id: 'F9' })];
+    routes[`GET ${FLOWS}/F9/deliveries`] = () => [200, { total: 0, rows: [] }];
+    const router = open('new');
+    // Описание — у самого выбора.
+    await screen.findByRole('radio', { name: 'Check the discount', description: 'Refuses more than 30%' });
+    expect(screen.queryByLabelText('Webhook URL')).toBeNull();
+    type('Name', 'Discounts');
+    fireEvent.click(input('Created'));
+    click('Save');
+    const problem = screen.getByText('Choose a flow.');
+    expect(screen.getByRole('radiogroup', { name: 'Flows of Flowman' }).getAttribute('aria-describedby')).toBe(problem.id);
+    expect(document.activeElement).toBe(screen.getByRole('searchbox', { name: 'Find a flow by name' }));
+
+    const search = (value: string) => fireEvent.change(screen.getByRole('searchbox'), { target: { value } });
+    search('nothing');
+    screen.getByText('No flow has this name.');
+    search(' BILL ');
+    screen.getByText('1 flow found');
+    expect(screen.queryByRole('radio', { name: 'Check the discount' })).toBeNull();
+    // Enter в поиске форму не отправляет.
+    expect(fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' })).toBe(false);
+    search('');
+    fireEvent.click(await screen.findByRole('radio', { name: 'Check the discount' }));
+    expect(screen.queryByText('Choose a flow.')).toBeNull();
+    screen.getByText('Chosen flow: Check the discount');
+    click('Save');
+    await waitFor(() => expect(router.state.location.pathname).toBe('/setup/invoice/flows/F9'));
+    expect(requests('POST', FLOWS).map((r) => r.body)).toEqual([
+      { label: 'Discounts', is_active: true, events: ['created'], watched_fields: [], sent_fields: [], ignored_user_id: null, flow_id: 7, flow_name: 'Check the discount' },
+    ]);
+  });
+
+  it('keep what was typed for another moment and source, and send only what the chosen one has', async () => {
+    connect();
+    routes['GET /api/records/role'] = () => [200, { records: [{ id: 'R1', name: 'Sales' }], total: 1, limit: 8, offset: 0 }];
+    await openSaved(before({ kind: 'events', on_failure: null, events: ['changed', 'restored'] }));
+    await screen.findByRole('radio', { name: 'Send to billing' });
+    fireEvent.click(input('Webhook address'));
+    type('Webhook URL', 'https://flows.example.com/webhook/abc');
+    type('Signing secret', SECRET);
+
+    // До сохранения адреса и возврата из корзины не бывает.
+    fireEvent.click(input('Before the record is saved'));
+    expect([screen.queryByLabelText('Webhook URL'), screen.queryByLabelText('Restored'), screen.queryByLabelText('Webhook address')]).toEqual([null, null, null]);
+    expect(input('Do not save the record').checked).toBe(true);
+    fireEvent.click(input('Save without it'));
+    fireEvent.click(input('Created'));
+    click('Save');
+    await waitFor(() => expect(saved()).toHaveLength(1));
+    expect(saved()[0]).toEqual({
+      kind: 'before', on_failure: 'skip', label: 'Discounts', is_active: true, events: ['created', 'changed'], watched_fields: ['amount'], sent_fields: ['name', 'amount'], ignored_user_id: 'U7',
+      condition: before().condition, flow_id: 7, flow_name: 'Check the discount',
+    });
+  });
+
+  it('come back when the moment is switched there and back', async () => {
+    connect();
+    await openSaved(before({ kind: 'events', on_failure: null, events: ['changed', 'restored'] }));
+    fireEvent.click(input('Webhook address'));
+    type('Webhook URL', 'https://flows.example.com/webhook/abc');
+    type('Signing secret', SECRET);
+    fireEvent.click(input('Before the record is saved'));
+    fireEvent.click(input('Deleted'));
+    fireEvent.click(input('When a button is pressed'));
+    expect(screen.queryByRole('radiogroup', { name: 'Which records' })).toBeNull();
+    fireEvent.click(input('After the record is saved'));
+    expect([input('Restored').checked, input('Deleted').checked]).toEqual([true, true]);
+    expect([input('Webhook URL').value, input('Signing secret').value]).toEqual(['https://flows.example.com/webhook/abc', SECRET]);
+    // Условие — и то, что в редакторе, и то, что уйдёт.
+    fireEvent.click(input('All records'));
+    expect(screen.queryByRole('group', { name: 'Condition 1' })).toBeNull();
+    fireEvent.click(input('Only records that meet conditions'));
+    expect(within(screen.getByRole('group', { name: 'Condition 1' })).getByRole<HTMLInputElement>('textbox', { name: 'Value' }).value).toBe('100');
+    click('Save');
+    await waitFor(() => expect(saved()).toHaveLength(1));
+    expect(saved()[0]).toEqual({
+      label: 'Discounts', is_active: true, events: ['changed', 'deleted', 'restored'], watched_fields: ['amount'], sent_fields: ['name', 'amount'], ignored_user_id: 'U7',
+      condition: before().condition, url: 'https://flows.example.com/webhook/abc', secret: SECRET,
+    });
+  });
+
+  it('leave the conditions and the events behind when a button starts the flow', async () => {
+    connect();
+    routes['GET /api/records/role'] = () => [200, { records: [{ id: 'R1', name: 'Sales' }], total: 1, limit: 8, offset: 0 }];
+    await openSaved(before({ roles: [{ id: 'R1', name: 'Sales' }] }));
+    fireEvent.click(input('When a button is pressed'));
+    click('Save');
+    await waitFor(() => expect(saved()).toHaveLength(1));
+    expect(saved()[0]).toEqual({
+      kind: 'button', roles: ['R1'], label: 'Discounts', is_active: true, events: [], watched_fields: [], sent_fields: ['name', 'amount'], ignored_user_id: null,
+      flow_id: 7, flow_name: 'Check the discount',
+    });
+  });
+
+  it('need an address of their own when the list is left', async () => {
+    connect();
+    await openSaved(before({ kind: 'events', on_failure: null }));
+    fireEvent.click(input('Webhook address'));
+    expect(screen.queryByText(/is saved; leave blank to keep/)).toBeNull();
+    click('Save');
+    screen.getByText('Enter the webhook address of the flow.');
+    screen.getByText('Enter or generate the signing secret.');
+    expect(saved()).toEqual([]);
+  });
+
+  it('drop the conditions only when every record is chosen', async () => {
+    connect();
+    await openSaved(before());
+    fireEvent.click(input('All records'));
+    click('Save');
+    await screen.findByText('Saved.');
+    expect(saved()[0]).not.toHaveProperty('condition');
+  });
+
+  it('are not saved with conditions left unfinished', async () => {
+    connect();
+    await openSaved(before({ condition: null }));
+    fireEvent.click(input('Only records that meet conditions'));
+    click('Save');
+    screen.getByText('Add at least one condition.', { selector: '.field-error' });
+    const row = within(screen.getByRole('group', { name: 'Condition 1' }));
+    fireEvent.change(row.getByRole('combobox', { name: 'Field' }), { target: { value: 'amount' } });
+    click('Save');
+    screen.getByText('Condition 1 has no usable value: finish it or remove it.');
+    expect(saved()).toEqual([]);
+    fireEvent.change(row.getByRole('combobox', { name: 'Operator' }), { target: { value: 'changed' } });
+    click('Save');
+    await screen.findByText('Saved.');
+    expect(saved()[0]!.condition).toEqual({ conditions: [{ field: 'amount', op: 'changed' }] });
+  });
+
+  it('ask about the fields of related records too, but not what only validation rules know', async () => {
+    connect();
+    app.objects = [{ name: 'account', label: 'Account' } as ObjectInfo];
+    routes['GET /api/objects/invoice'] = () => [
+      200,
+      { ...testInvoice([testField('name', 'text', { system: true, label: 'Number' }), testField('account_id', 'lookup', { label: 'Account', references: 'account' })]), name: 'sales_order', approvals: true },
+    ];
+    routes['GET /api/objects/account'] = () => [200, { ...testInvoice([testField('parent_id', 'lookup', { label: 'Parent', references: 'account' })]), name: 'account', label: 'Account' }];
+    routes['POST /api/names'] = (body) => [200, { names: Object.fromEntries((body as { ids: string[] }).ids.map((id) => [id, { name: `Name of ${id}`, object: 'account' }])) }];
+    await openSaved(before({ condition: { conditions: [{ field: 'account_id.parent_id', op: 'eq', value: 'A1' }] } }));
+    const row = within(screen.getByRole('group', { name: 'Condition 1' }));
+    row.getByText('Name of A1');
+    fireEvent.change(row.getByRole('combobox', { name: 'Field' }), { target: { value: '$record' } });
+    expect(within(row.getByRole('combobox', { name: 'Operator' })).getAllByRole('option').map((o) => o.textContent)).toEqual(['is being created', 'is being edited', 'is being deleted', 'is being restored']);
+  });
+
+  it('show a refusal of the conditions, of the flow and of the choice where they are', async () => {
+    connect();
+    await openSaved(before());
+    const refuse = async (answer: Answer, label: string) => {
+      routes[`PUT ${FLOWS}/F1`] = () => answer;
+      type('Name', label);
+      click('Save');
+    };
+    await refuse(refused(400, 'invalid_filter', 'filter by "amount": not a number', 'amount'), 'One');
+    const about = await screen.findByText('filter by "amount": not a number');
+    expect(screen.getByRole('radiogroup', { name: 'Which records' }).getAttribute('aria-describedby')).toBe(about.id);
+    expect(screen.queryByRole('alert')).toBeNull();
+    await refuse(refused(400, 'validation_failed', 'the name of the flow is too long', 'flow_name'), 'Two');
+    const name = await screen.findByText('the name of the flow is too long');
+    expect(screen.getByRole('radiogroup', { name: 'Flows of Flowman' }).getAttribute('aria-describedby')).toBe(name.id);
+    await refuse(refused(400, 'validation_failed', 'no such choice', 'on_failure'), 'Three');
+    const choice = await screen.findByText('no such choice');
+    expect(screen.getByRole('radiogroup', { name: 'If the flow does not answer' }).getAttribute('aria-describedby')).toBe(choice.id);
+    // О том, чего на странице нет, — над формой.
+    fireEvent.click(input('All records'));
+    await refuse(refused(400, 'invalid_filter', 'filter by "amount": not a number', 'amount'), 'Four');
+    expect((await screen.findByRole('alert')).textContent).toBe('filter by "amount": not a number');
+  });
+
+  it('can be saved while Flowman does not answer', async () => {
+    connect();
+    routes['GET /api/flowman/flows'] = () => refused(502, 'flowman_unavailable', 'Flowman did not answer');
+    await openSaved(before());
+    expect((await screen.findByRole('alert')).textContent).toBe('Flowman did not answer');
+    screen.getByText('Chosen flow: Check the discount');
+    expect(screen.getByRole('link', { name: 'Flowman connection' }).getAttribute('href')).toBe('/flowman');
+    await renamed();
+    expect(saved()[0]).toMatchObject({ flow_id: 7, flow_name: 'Check the discount' });
+    routes['GET /api/flowman/flows'] = () => [200, { flows: LISTED }];
+    click('Try again');
+    expect((await screen.findByRole<HTMLInputElement>('radio', { name: 'Check the discount' })).checked).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('warn that the chosen flow is no longer in the list, and keep it', async () => {
+    connect([LISTED[1]]);
+    await openSaved(before());
+    await screen.findByText(/^This flow is no longer in the list of Flowman/);
+    await renamed();
+    expect(saved()[0]).toMatchObject({ flow_id: 7, flow_name: 'Check the discount' });
+  });
+
+  it('do not take another flow with the same number for the chosen one', async () => {
+    connect([{ id: 7, name: 'Delete old deals', description: null }]);
+    await openSaved(before());
+    await screen.findByText(/is now called “Delete old deals”/);
+    const other = screen.getByRole<HTMLInputElement>('radio', { name: 'Delete old deals' });
+    expect(other.checked).toBe(false);
+    fireEvent.click(other);
+    expect(other.checked).toBe(true);
+    expect(screen.queryByText(/is now called/)).toBeNull();
+    click('Save');
+    await screen.findByText('Saved.');
+    expect(saved()[0]).toMatchObject({ flow_id: 7, flow_name: 'Delete old deals' });
+  });
+
+  it('lead to the connection when there is none', async () => {
+    open('new');
+    await screen.findByLabelText('Webhook URL');
+    fireEvent.click(input('Before the record is saved'));
+    expect(screen.getByRole('link', { name: 'Connect Flowman' }).getAttribute('href')).toBe('/flowman');
+    expect(requests('GET', '/api/flowman/flows')).toEqual([]);
+  });
+
+  it('remind of the user the flow writes as, and what a flow before a save may do', async () => {
+    connect();
+    const LOOP = /starts itself again and again/;
+    const LOCKED = /must not write the same record with a step/;
+    await openSaved(before({ kind: 'events', on_failure: null, ignored_user: null }));
+    const hint = screen.getByText(LOOP);
+    expect(document.getElementById(input('Ignore changes made by').getAttribute('aria-describedby')!)!.contains(hint)).toBe(true);
+    expect(screen.queryByText(LOCKED)).toBeNull();
+    fireEvent.click(input('Changed'));
+    expect(screen.queryByText(LOOP)).toBeNull();
+    fireEvent.click(input('Changed'));
+    fireEvent.click(input('Before the record is saved'));
+    expect(screen.queryByText(LOOP)).toBeNull();
+    screen.getByText(LOCKED);
+    expect(screen.getByLabelText('Flow trigger').textContent).toBe('schedule:\n  mycrm: {}\n');
+    expect(screen.getByLabelText('Example of an answer').textContent).toContain('${ {changes: [');
+  });
+
+  it('look for the runs of a flow before a save in Flowman, not among deliveries', async () => {
+    connect();
+    await openSaved(before());
+    expect(screen.getByRole('link', { name: 'Open Executions in Flowman' }).getAttribute('href')).toBe('https://flows.example.com/executions');
+    expect(screen.queryByRole('region', { name: 'Deliveries' })).toBeNull();
+    // Стал флоу после сохранения — появились и доставки.
+    routes[`PUT ${FLOWS}/F1`] = () => [200, before({ kind: 'events', on_failure: null })];
+    fireEvent.click(input('After the record is saved'));
+    click('Save');
+    await screen.findByRole('region', { name: 'Deliveries' });
+    expect(screen.queryByRole('link', { name: 'Open Executions in Flowman' })).toBeNull();
   });
 });
 
@@ -428,6 +766,16 @@ describe('deliveries of a flow', () => {
     expect(done!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', '', '481']);
     expect(warned!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', 'the flow answers with its output: set respond: accepted', '–']);
     expect(screen.getAllByRole('button', { name: /^Retry (?!all)/ })).toHaveLength(1);
+  });
+
+  it('say which records went in one call, and that Retry sends them all', async () => {
+    const [ONE, TWO] = ['0b6c1111-0000-4000-8000-000000000001', '9f3a2222-0000-4000-8000-000000000002'];
+    const rows = [delivery({ call_id: ONE }), delivery({ id: 'D2', record_name: 'INV-8', call_id: ONE }), delivery({ id: 'D3', record_name: 'INV-9', call_id: TWO }), delivery({ id: 'D4', record_name: 'INV-10', status: 'pending' })];
+    routes[`GET ${DELIVERIES}`] = () => [200, { total: 4, rows }];
+    open('F1');
+    const retry = await screen.findByRole('button', { name: 'Retry Changed of INV-8' });
+    expect(cells().map((row) => row[9])).toEqual(['0b6c1111', '0b6c1111', '9f3a2222', '–']);
+    expect(document.getElementById(retry.getAttribute('aria-describedby')!)!.textContent).toMatch(/Retry sends the whole call again/);
   });
 
   it('say how the run ended', async () => {

@@ -18,6 +18,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { Dashboards } from './pages/Dashboards';
 import { FieldPage } from './pages/FieldPage';
 import { FlowPage } from './pages/FlowPage';
+import { FlowmanPage } from './pages/FlowmanPage';
 import { ForecastPage } from './pages/ForecastPage';
 import { HomePage } from './pages/HomePage';
 import { HomeSetup } from './pages/HomeSetup';
@@ -100,6 +101,7 @@ const router = createBrowserRouter(
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="billing-settings" element={<BillingSettingsPage />} />
         <Route path="currencies" element={<CurrenciesPage />} />
+        <Route path="flowman" element={<FlowmanPage />} />
         <Route path="languages" element={<LanguagesPage />} />
         <Route path="languages/:code" element={<TranslationsPage />} />
         <Route path="custom-labels" element={<CustomLabelsPage />} />
