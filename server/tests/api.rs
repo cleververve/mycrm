@@ -22440,6 +22440,7 @@ async fn quote_templates_are_kept_by_administrators(db: PgPool) {
         ("#image(\"/logo\")", "access denied"),
         ("#import \"@preview/cetz:0.3.0\"", "access denied"),
         ("#import \"/crm.typ\": *\n\n#day(\"abc\")", "line 3: "),
+        ("#range(200000000).len()", "needs too much time or memory"),
     ] {
         let (status, answer) = preview(json!({ "body": body })).await;
         let message = answer["error"]["message"].as_str().unwrap_or_default();
@@ -26511,4 +26512,115 @@ async fn a_put_that_loses_twice_changes_the_record(db: PgPool) {
     insert.commit().await.unwrap();
     let (status, _, saved) = put.await.unwrap();
     assert_eq!((status, &saved["id"], &saved["name"]), (StatusCode::OK, &json!(other), &json!("Put")), "{saved}");
+}
+
+// --- Скорость и надёжность (MC-77) ---
+
+/// Сервер на той же базе со своими настройками соединений.
+async fn app_with(db: &PgPool, pool: sqlx::postgres::PgPoolOptions, settings: &[(&str, &str)]) -> (PgPool, Router) {
+    let options = (*db.connect_options()).clone().options(settings.iter().copied());
+    let pool = pool.connect_with(options).await.unwrap();
+    let app = anonymous_app(&pool);
+    (pool, app)
+}
+
+/// База недоступна или занята — это 503, а истёкший срок и чужая блокировка называют себя сами.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_busy_database_is_not_an_internal_error(db: PgPool) {
+    use sqlx::postgres::PgPoolOptions;
+    let u = Users::new(&db, &["root"]).await;
+    let mut ids = Vec::new();
+    for name in ["A", "B"] {
+        ids.push(u.create("root", "account", json!({ "name": name })).await);
+    }
+    let cookie = [("cookie", u.cookies["root"].as_str())];
+    let refusal = async |app: &Router, method: &str, path: &str, body: Option<Value>| {
+        let (status, _, answer) = call_with(app, method, path, body, &cookie).await;
+        (status.as_u16(), error_code(&answer).to_string(), answer["error"]["message"].as_str().unwrap().to_string())
+    };
+
+    // Все соединения заняты; базы нет; пул закрыт.
+    let (pool, app) = app_with(&db, PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_millis(200)), &[]).await;
+    let taken = pool.acquire().await.unwrap();
+    let (status, code, message) = refusal(&app, "GET", "/api/records/account", None).await;
+    assert_eq!((status, &*code), (503, "unavailable"), "{message}");
+    drop(taken);
+    pool.close().await;
+    assert_eq!(refusal(&app, "GET", "/api/me", None).await.0, 503);
+    let nowhere = (*db.connect_options()).clone().host("127.0.0.1").port(1);
+    let nowhere = PgPoolOptions::new().acquire_timeout(Duration::from_millis(200)).connect_lazy_with(nowhere);
+    assert_eq!(refusal(&anonymous_app(&nowhere), "POST", "/api/auth/login", Some(json!({ "username": "root", "password": "x" }))).await.0, 503);
+
+    // Срок вышел у чтения: это не «сохранение затянулось».
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE crm.account IN ACCESS EXCLUSIVE MODE").execute(&mut *tx).await.unwrap();
+    let (pool, app) = app_with(&db, Default::default(), &[("statement_timeout", "500ms")]).await;
+    let (status, code, message) = refusal(&app, "GET", "/api/records/account", None).await;
+    assert_eq!((status, &*code), (503, "too_slow"), "{message}");
+    tx.rollback().await.unwrap();
+    pool.close().await;
+
+    // Чужая блокировка: одна запись и пачка, которую не делят на записи, чтобы ждать на каждой.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.account FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
+    let (pool, app) = app_with(&db, Default::default(), &[("lock_timeout", "200ms")]).await;
+    let one = format!("/api/records/account/{}", ids[0]);
+    let records: Vec<Value> = ids.iter().map(|id| json!({ "id": id, "phone": "2" })).collect();
+    for (method, path, body) in [("PATCH", &*one, json!({ "phone": "2" })), ("POST", "/api/records/account/batch", json!({ "records": records }))] {
+        let (status, code, message) = refusal(&app, method, path, Some(body)).await;
+        assert_eq!((status, &*code), (409, "conflict"), "{message}");
+        assert!(message.contains("changing the same data"), "{message}");
+    }
+    tx.rollback().await.unwrap();
+    pool.close().await;
+}
+
+/// Остановка (SIGTERM — её посылает выкатка) дожидается начатого сохранения.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_stopping_server_finishes_the_save(db: PgPool) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let u = Users::new(&db, &["root"]).await;
+    let id = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let cookie = u.cookies["root"].clone();
+    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.account FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
+    let mut server = server_process(&database, &[]).env("CRM_BIND", "127.0.0.1:0").env("RUST_LOG", "info").env("NO_COLOR", "1").spawn().unwrap();
+    let mut log = BufReader::new(server.stdout.take().unwrap()).lines();
+    let started = tokio::task::spawn_blocking(move || {
+        let address = log.find_map(|line| line.unwrap().split_once("listening on http://").map(|(_, a)| a.trim().to_string()));
+        std::thread::spawn(move || log.for_each(drop));
+        address.expect("the server did not start")
+    });
+    let address = started.await.unwrap();
+    let save = tokio::task::spawn_blocking({
+        let address = address.clone();
+        move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            let body = r#"{"phone":"2"}"#;
+            write!(
+                stream,
+                "PATCH /api/records/account/{id} HTTP/1.1\r\nHost: crm\r\nConnection: close\r\nCookie: {cookie}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            answer
+        }
+    });
+    wait_for_lock(&db, &save).await;
+    rustix::process::kill_process(rustix::process::Pid::from_child(&server), rustix::process::Signal::TERM).unwrap();
+    // Порт закрыт — сигнал сервер уже получил, а сохранение ещё идёт.
+    let mut polls = 0;
+    while std::net::TcpStream::connect(&address).is_ok() {
+        polls += 1;
+        assert!(polls < 400, "the server goes on listening");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tx.rollback().await.unwrap();
+    let answer = save.await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(tokio::task::spawn_blocking(move || server.wait().unwrap()).await.unwrap().success());
 }

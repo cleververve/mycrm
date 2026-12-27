@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use rustix::process::{Resource, Rlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use typst::diag::{FileError, FileResult};
@@ -40,6 +40,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(20);
 /// Сколько ждать, пока допечатают другие.
 const QUEUE_LIMIT: Duration = Duration::from_secs(30);
 const MEMORY_LIMIT: u64 = 2 << 30;
+/// Столько байтов предсмертных слов печати попадает в журнал.
+const LOGGED: u64 = 4 << 10;
 /// Код выхода печати, когда не удался сам шаблон: на stdout — [`Fault`].
 const TEMPLATE_FAILED: u8 = 3;
 
@@ -64,21 +66,29 @@ pub async fn print(server: &Path, text: &str, data: &Value, logo: Option<&[u8]>)
     job.push(b'\n');
     job.extend_from_slice(logo.unwrap_or_default());
     let mut command = Command::new(server);
-    command.arg(COMMAND).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    command.arg(COMMAND).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(fonts) = std::env::var_os(FONTS) {
         command.env(FONTS, fonts);
     }
     let mut child = command.spawn().map_err(internal)?;
     let mut input = child.stdin.take().expect("stdin is piped");
+    let said = child.stderr.take().expect("stderr is piped");
     let work = async {
         // Печать, которая упала, не дочитает задание: ответ скажет код выхода.
         let send = async {
             let _ = input.write_all(&job).await;
             drop(input);
         };
-        tokio::join!(send, child.wait_with_output()).1
+        // Лишнее печать пишет в закрытый канал: журналу хватит начала.
+        let hear = async {
+            let mut start = Vec::new();
+            let _ = said.take(LOGGED).read_to_end(&mut start).await;
+            String::from_utf8_lossy(&start).trim().to_string()
+        };
+        let ((), said, done) = tokio::join!(send, hear, child.wait_with_output());
+        (said, done)
     };
-    let Ok(done) = tokio::time::timeout(TIME_LIMIT, work).await else {
+    let Ok((said, done)) = tokio::time::timeout(TIME_LIMIT, work).await else {
         return Err(broken(format!("the document was not ready in {} seconds: make the template simpler", TIME_LIMIT.as_secs())));
     };
     let done = done.map_err(internal)?;
@@ -91,12 +101,23 @@ pub async fn print(server: &Path, text: &str, data: &Value, logo: Option<&[u8]>)
                 None => fault.message,
             }))
         }
-        _ => Err(broken("the document needs too much time or memory: make the template simpler".to_string())),
+        // Сигнал — исчерпаны время или память; своим кодом печать выходит, только если сломалась сама.
+        code => {
+            tracing::error!("printing ended with {}: {said}", done.status);
+            Err(match code {
+                None => broken("the document needs too much time or memory: make the template simpler".to_string()),
+                Some(_) => failed(),
+            })
+        }
     }
 }
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
     tracing::error!("printing failed: {error}");
+    failed()
+}
+
+fn failed() -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
 }
 
@@ -205,5 +226,17 @@ impl World for Desk {
     /// День документа — в данных: у сервера и у пользователя он может быть разный.
     fn today(&self, _: Option<typst::foundations::Duration>) -> Option<Datetime> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Печать, которая сломалась сама, — ошибка сервера, а не шаблона.
+    #[tokio::test]
+    async fn a_broken_printer_is_not_the_fault_of_the_template() {
+        let error = print("/bin/false".as_ref(), "= Hi", &Value::Null, None).await.unwrap_err();
+        assert_eq!((error.status, error.code.as_ref()), (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     }
 }

@@ -58,7 +58,8 @@
 - `PUT /api/quote-templates/{id}/logo` — картинка телом запроса; пустое тело убирает её.
 - `POST /api/quote-templates/preview` — `quote_id` или `invoice_id`, `seller`, `terms`, `body` и `id` шаблона, чей логотип взять.
 
-Ошибка шаблона — 400 `template_failed`: `line 12: unknown variable: foo`.
+Ошибка шаблона — 400 `template_failed`: `line 12: unknown variable: foo`. Им же отвечает документ, которому не хватило времени или
+памяти. Печать сломалась сама — 500, а чем она кончилась и что сказала, — в журнале сервера.
 
 ## Как печатает сервер
 

@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use axum::Json;
 use axum::extract::{FromRequest, Request};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -225,8 +226,18 @@ impl From<sqlx::Error> for ApiError {
                 "40P01" | "40001" => {
                     return ApiError::conflict("conflict", "the save collided with another one; try again");
                 }
-                // query_canceled: сработал statement_timeout (срок триггеров на пачку).
+                // query_canceled: сработал statement_timeout; у сохранения это срок триггеров на пачку.
+                "57014" if is_reading() => {
+                    let message = "the answer takes too long: narrow it down with conditions, or try again later";
+                    return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "too_slow", message);
+                }
                 "57014" => return ApiError::bad_request("trigger_limit", "the save took too long"),
+                // lock_not_available: сработал lock_timeout. Код — как у столкновения: ничего не сохранено, и пачка с импортом
+                // повторят один раз, а не станут ждать на каждой записи.
+                "55P03" => {
+                    let message = "someone else is still changing the same data: try again in a minute";
+                    return ApiError::conflict("conflict", message);
+                }
                 // duplicate_table, duplicate_column
                 "42P07" | "42701" => return ApiError::conflict("already_exists", message),
                 // undefined_table: ссылка на несуществующий объект
@@ -247,12 +258,39 @@ impl From<sqlx::Error> for ApiError {
                 c if c.starts_with("22") => {
                     return ApiError::bad_request("invalid_value", message);
                 }
+                // База останавливается, ещё не поднялась или не даёт соединений.
+                "57P01" | "57P02" | "57P03" | "53300" => return unavailable(&err),
                 _ => {}
             }
+        }
+        if matches!(err, sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_)) {
+            return unavailable(&err);
         }
         tracing::error!(error = %err, "database error");
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
     }
+}
+
+/// С базой сейчас не поговорить: её нет или все соединения заняты.
+fn unavailable(err: &sqlx::Error) -> ApiError {
+    tracing::error!(error = %err, "the database is unavailable");
+    let message = "the server is overloaded or cannot reach its database: try again in a minute";
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message)
+}
+
+tokio::task_local! {
+    /// Запрос только читает: см. [`with_method`].
+    static READING: bool;
+}
+
+/// Помнит до конца запроса, читает он или пишет: истёкший срок у них называют по-разному.
+pub(crate) async fn with_method(request: Request, next: Next) -> Response {
+    let reading = matches!(*request.method(), Method::GET | Method::HEAD);
+    READING.scope(reading, next.run(request)).await
+}
+
+fn is_reading() -> bool {
+    READING.try_with(|reading| *reading).unwrap_or(false)
 }
 
 /// Код ошибки в HINT: строчные латинские буквы и подчёркивания, без пробелов.
