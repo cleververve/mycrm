@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, type Board, type BoardCounts, type ListFilter, type NameMap } from '../api';
 import { useObjects } from '../App';
@@ -6,6 +6,7 @@ import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FilterChips, ListHeader, ListNotices } from '../components/ListParts';
 import { ListSettings } from '../components/ListSettings';
+import { onDemand } from '../components/onDemand';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
 import { CLOSED_DAYS, MAX_CARD_FIELDS, cardFields, columnFields, hiddenText, laneFields } from '../lib/board';
@@ -17,7 +18,7 @@ import { listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
 import { useCsvExport, useFilterModel, useListParams, type ListPageProps } from './listState';
 
 // Доска нужна не каждому: она грузится, когда её открыли.
-const RecordBoard = lazy(() => import('../components/RecordBoard'));
+const RecordBoard = onDemand(() => import('../components/RecordBoard'), 'default');
 
 const NO_COUNTS: BoardCounts = { columns: [] };
 
@@ -224,19 +225,17 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         </p>
       )}
       <ErrorBanner error={error ?? exported?.error ?? null} />
-      <Suspense fallback={<p className="empty">{t('Loading…')}</p>}>
-        <RecordBoard
-          key={`${board.column}/${board.lane}`}
-          describe={describe}
-          board={board}
-          query={query}
-          version={version}
-          sortFields={sortFields}
-          onSort={(next) => setSortRef.current(next ?? view.sort)}
-          onCounts={setCounts}
-          onError={setError}
-        />
-      </Suspense>
+      <RecordBoard
+        key={`${board.column}/${board.lane}`}
+        describe={describe}
+        board={board}
+        query={query}
+        version={version}
+        sortFields={sortFields}
+        onSort={(next) => setSortRef.current(next ?? view.sort)}
+        onCounts={setCounts}
+        onError={setError}
+      />
     </div>
   );
 }

@@ -1100,7 +1100,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-19] Split the client bundle by route and compress API responses
-- Status: partly done, MC-56: файлы страницы сжаты заранее; ответы API и деление по страницам — нет
+- Status: partly, MC-78: the client is split by route (MC-56 had compressed its files); API responses are still not compressed
 - Severity: P3
 - Area: performance
 - Location: web/src/main.tsx:10-61; server/Cargo.toml; server/src/lib.rs:239-241

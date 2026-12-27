@@ -2835,5 +2835,7 @@
  "Export and import": "Eksport og import",
  "Records with limited visibility stay closed.": "Poster med begrenset synlighet forblir lukket.",
  "After saving, managers will have the owner's access to {object} records of their subordinates.": "Etter lagring får ledere eierens tilgang til sine underordnedes poster av typen {object}.",
- "Add this contact first, or choose none.": "Legg til denne kontakten først, eller fjern valget."
+ "Add this contact first, or choose none.": "Legg til denne kontakten først, eller fjern valget.",
+ "This part of the CRM did not load: a new version was released, or the connection was lost.": "Denne delen av CRM ble ikke lastet inn: En ny versjon er utgitt, eller tilkoblingen ble brutt.",
+ "Reload the page": "Last siden på nytt"
 }

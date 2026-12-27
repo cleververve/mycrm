@@ -2835,5 +2835,7 @@
  "Export and import": "Dışa ve içe aktarma",
  "Records with limited visibility stay closed.": "Görünürlüğü sınırlı kayıtlar kapalı kalacak.",
  "After saving, managers will have the owner's access to {object} records of their subordinates.": "Kaydettikten sonra yöneticiler, astlarının {object} kayıtlarında sahibin erişimine sahip olacak.",
- "Add this contact first, or choose none.": "Önce bu kişiyi ekleyin veya seçimi kaldırın."
+ "Add this contact first, or choose none.": "Önce bu kişiyi ekleyin veya seçimi kaldırın.",
+ "This part of the CRM did not load: a new version was released, or the connection was lost.": "CRM’nin bu bölümü yüklenmedi: yeni bir sürüm yayımlandı veya bağlantı kesildi.",
+ "Reload the page": "Sayfayı yeniden yükle"
 }

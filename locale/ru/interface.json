@@ -2835,5 +2835,7 @@
  "Export and import": "Экспорт и импорт",
  "Records with limited visibility stay closed.": "Записи с ограниченной видимостью останутся закрытыми.",
  "After saving, managers will have the owner's access to {object} records of their subordinates.": "После сохранения руководители получат права владельца на записи объекта «{object}» своих подчинённых.",
- "Add this contact first, or choose none.": "Сначала добавьте этот контакт или снимите выбор."
+ "Add this contact first, or choose none.": "Сначала добавьте этот контакт или снимите выбор.",
+ "This part of the CRM did not load: a new version was released, or the connection was lost.": "Эта часть CRM не загрузилась: вышла новая версия или пропала связь.",
+ "Reload the page": "Перезагрузить страницу"
 }
