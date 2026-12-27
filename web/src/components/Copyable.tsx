@@ -1,19 +1,19 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
 import { t } from '../lib/i18n';
 
 /** Готовый текст и его копирование; без буфера обмена (страница открыта по http) текст выделяют сами. */
 export function Copyable({ label, text, button, children }: { label: string; text: string; button: string; children?: ReactNode }) {
-  const [result, setResult] = useState('');
+  /** Чем кончилось копирование этого текста: к другому тексту прежний итог не относится. */
+  const [result, setResult] = useState<{ text: string; said: string } | null>(null);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
-      setResult(t('Copied.'));
+      setResult({ text, said: t('Copied.') });
     } catch {
-      setResult(t('Could not copy: select the text and copy it yourself.'));
+      setResult({ text, said: t('Could not copy: select the text and copy it yourself.') });
     }
   };
-  useEffect(() => setResult(''), [text]);
   return (
     <>
       <pre className="log" aria-label={label}>
@@ -25,7 +25,7 @@ export function Copyable({ label, text, button, children }: { label: string; tex
           {button}
         </button>
         <span className="hint" role="status">
-          {result}
+          {result?.text === text && result.said}
         </span>
       </div>
     </>
