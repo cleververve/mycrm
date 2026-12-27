@@ -12,7 +12,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::{AssertSqlSafe, PgConnection, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action};
 use crate::approval_processes::{Approver, LevelBody};
@@ -23,6 +23,7 @@ use crate::filter::Filter;
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 use crate::records::require_record;
 use crate::rules::{ClientTimeZone, known_zone};
+use crate::seats::Tx;
 use crate::source::{FIELDS_PER_CALL, Source};
 use crate::triggers::Run;
 use crate::{AppState, begin_as, quotes};
@@ -602,7 +603,7 @@ pub struct CommentBody {
 /// Завершает действие. Принимает ли оно квоту, видно только сейчас: с `ask` такое действие отменяется, а ответ вместо
 /// нового состояния называет эти квоты — человек подтвердит и повторит запрос без `ask`.
 async fn answer(
-    mut tx: Transaction<'_, Postgres>,
+    mut tx: Tx,
     access: &Access,
     ask: bool,
     record: &str,

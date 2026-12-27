@@ -25,6 +25,7 @@ use crate::pricing::{Base, Effect, FORMULA_PLACES, MAX_KEYS, Measure, Rule, Rule
 use crate::quotes::{self, LINE_OBJECT, QUOTE_OBJECT};
 use crate::records::require_record;
 use crate::rules::ClientTimeZone;
+use crate::seats::Tx;
 use crate::source::Source;
 use crate::triggers::Run;
 use crate::values::is_record_id;
@@ -1280,7 +1281,7 @@ pub async fn try_out(
 /// Примерка: цены квот до правки и после неё. Правка между [`Trial::start`] и [`Trial::finish`] записывается и пропадает
 /// вместе с транзакцией; сохранять квоты примерка не мешает, поэтому блокировки правил не берёт.
 pub(crate) struct Trial<'a> {
-    pub tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub tx: Tx,
     pub access: Access,
     user: &'a CurrentUser,
     zone: &'a str,

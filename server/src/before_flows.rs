@@ -11,7 +11,7 @@ use flowman_client::{Called, Error, Note};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
-use sqlx::{Acquire, PgConnection};
+use sqlx::{Acquire, PgConnection, PgPool};
 use tokio::time::timeout;
 
 use crate::batch::same_value;
@@ -21,6 +21,8 @@ use crate::flow_condition;
 use crate::flowman::Link;
 use crate::meta::ObjectMeta;
 use crate::records::check_references;
+use crate::rules::known_zone;
+use crate::seats;
 use crate::triggers::{Event, Run, Subject, rejected};
 
 /// Записей в одном вызове.
@@ -30,6 +32,8 @@ const MAX_BYTES: usize = 4 << 20;
 /// Сколько ждут одного ответа; и не больше половины срока пачки: сохранению без флоу тоже нужно время.
 const LONGEST_CALL: Duration = Duration::from_secs(5);
 const LONGEST_REASON: usize = 1000;
+/// Код отказа записи, которой флоу сейчас не ответил.
+pub(crate) const UNAVAILABLE: &str = "flow_unavailable";
 /// Уход в корзину и возврат — свои события, а метки времени меняются всегда.
 const NOT_A_CHANGE: [&str; 4] = ["is_deleted", "last_modified_by_id", "last_modified_date", "system_modstamp"];
 
@@ -98,6 +102,15 @@ async fn load(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta) -> Resul
     Ok(flows)
 }
 
+/// Ждут ли сохранения этого пользователя флоу хоть при одном событии объекта — ещё до транзакции ([`seats`]).
+pub(crate) async fn listen_to(db: &PgPool, object: &str, user_id: &str) -> Result<bool, ApiError> {
+    let found = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM crm.flow_subscription WHERE object_rel = to_regclass('crm.' || quote_ident($1)) AND kind = 'before' AND is_active
+                           AND ignored_user_id IS DISTINCT FROM $2)",
+    );
+    Ok(found.bind(object).bind(user_id).fetch_one(db).await?)
+}
+
 /// Есть ли у объекта флоу до этого события. При проверке черновика триггера флоу не вызывают.
 pub(crate) async fn any(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta, event: Event) -> Result<bool, ApiError> {
     if run.is_draft() {
@@ -135,8 +148,9 @@ impl Flow {
         let (records, old) = (list(|subject| &subject.record), list(|subject| subject.old.as_ref().unwrap_or(&Value::Null)));
         let moment = if event == Event::Delete { Moment::Delete } else { Moment::Save };
         let system = run.system_access(conn).await?;
+        let zone = known_zone(conn, &run.time_zone).await?;
         let mut savepoint = conn.begin().await?;
-        let found = flow_condition::matching(&mut savepoint, &system, obj, condition, moment, &run.time_zone, records, old).await;
+        let found = flow_condition::matching(&mut savepoint, &system, obj, condition, moment, zone, records, old).await;
         match &found {
             Ok(_) => savepoint.commit().await?,
             Err(_) => savepoint.rollback().await?,
@@ -190,7 +204,7 @@ pub(crate) async fn fire(
         let matching = watched.into_iter().zip(matching).filter(|(_, matches)| *matches);
         let records = matching.map(|((i, changed), _)| (i, flow.payload(event, &subjects[i], &changed))).collect();
         for part in parts(records) {
-            if place.is_none() {
+            if place.is_none() && !seats::has_place() {
                 // Место — на всю очередь флоу: начатую не бросают на полпути.
                 place = Some(run.flowman.place().await?);
             }
@@ -339,7 +353,12 @@ impl Problem {
             Self::WrongField => format!("flow \"{label}\" set a field that does not exist or cannot be changed"),
             Self::Deleted => format!("flow \"{label}\" tried to change a record that is being deleted"),
         };
-        ApiError::bad_request("trigger_failed", text)
+        ApiError::bad_request(if self.is_passing() { UNAVAILABLE } else { "trigger_failed" }, text)
+    }
+
+    /// Пройдёт ли само: то же сохранение потом может и удаться.
+    fn is_passing(&self) -> bool {
+        matches!(self, Self::Silent | Self::Unavailable)
     }
 }
 

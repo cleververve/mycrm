@@ -12,6 +12,7 @@ use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::meta::load_object;
 use crate::records::require_record;
+use crate::seats::Tx;
 use crate::{AppState, begin_as};
 
 const TYPE_OBJECT: &str = "usage_type";
@@ -59,7 +60,7 @@ pub async fn of_quote(conn: &mut PgConnection, access: &Access, quote: &str) -> 
 }
 
 /// Права на использование: записи о нём и сами подписки.
-async fn open(state: &AppState, user: &CurrentUser, object: &str, id: &str) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Access), ApiError> {
+async fn open(state: &AppState, user: &CurrentUser, object: &str, id: &str) -> Result<(Tx, Access), ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, user).await?;
     let meta = load_object(&mut tx, object).await?;

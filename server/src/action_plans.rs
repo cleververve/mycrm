@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::postgres::PgListener;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 
 use crate::access::{Access, Action};
 use crate::action_plan_templates::{Assignee, DaysFrom, TaskBody, TemplateBody};
@@ -25,7 +25,7 @@ use crate::meta::{ObjectMeta, load_object};
 use crate::records::{record_not_found, require_record};
 use crate::rules::ClientTimeZone;
 use crate::triggers::Run;
-use crate::{AppState, begin_as};
+use crate::{AppState, before_flows, begin_as};
 
 pub const TASK: &str = "task";
 const ORDER_LINE: &str = crate::orders::LINE_OBJECT;
@@ -158,6 +158,11 @@ struct Ready {
     due_date: String,
 }
 
+/// Отказ, который пройдёт сам: столкновение, предел триггеров, молчащий флоу до сохранения.
+fn is_passing(error: &ApiError) -> bool {
+    matches!(error.code.as_ref(), "conflict" | "trigger_limit" | before_flows::UNAVAILABLE)
+}
+
 /// Двигает план. Его же задачу мог изменить триггер задачи, которую план как раз создаёт: такую правку увидит уже идущий
 /// обход, а второй создал бы ту же задачу ещё раз.
 async fn advance(conn: &mut PgConnection, run: &mut Run, id: &str, failure: Failure) -> Result<(), ApiError> {
@@ -224,20 +229,14 @@ async fn create_ready(conn: &mut PgConnection, run: &mut Run, id: &str, failure:
                 let text = "the task is closed as soon as it is created, so it would repeat without end";
                 Err(ApiError::bad_request("validation_failed", text).authored())
             } else {
-                run.collided = false;
+                run.passing = None;
                 create_task(conn, run, &obj, &plan, record_owner.as_deref(), task, &step.due_date).await
             };
             let (record, error, detail) = match created {
                 Ok(record) => (Some(record), None, None),
-                // Столкнулись с чужим сохранением: причина пройдёт, а запомненный отказ — остался бы.
-                Err(_) if run.collided => return Err(ApiError::conflict("conflict", "the save collided with another one; try again")),
-                Err(error)
-                    if failure == Failure::Refuse
-                        || error.status.is_server_error()
-                        || matches!(error.code.as_ref(), "conflict" | "trigger_limit") =>
-                {
-                    return Err(error);
-                }
+                // Причина пройдёт, а запомненный отказ — остался бы.
+                Err(error) if run.passing.is_some() => return Err(run.passing.take().unwrap_or(error)),
+                Err(error) if failure == Failure::Refuse || error.status.is_server_error() || is_passing(&error) => return Err(error),
                 Err(error) => {
                     let public = error.public_text(NOT_CREATED);
                     let detail = Some(error.message).filter(|text| *text != public);
@@ -360,6 +359,8 @@ async fn create_task(
 
 /// Задачи сохранили, удалили или вернули из корзины: двигает планы, в которых они стоят. Планы — по порядку Id, чтобы
 /// встречные запросы не ждали друг друга.
+///
+/// Следующую задачу не дал создать молчащий флоу — эта всё равно сохраняется, а план остаётся, каким был: его двинет [`tick`].
 pub async fn tasks_changed(conn: &mut PgConnection, run: &mut Run, ids: &[&str]) -> Result<(), ApiError> {
     let plans: Vec<String> = sqlx::query_scalar(
         "SELECT p.id::text FROM crm.action_plan p
@@ -370,7 +371,16 @@ pub async fn tasks_changed(conn: &mut PgConnection, run: &mut Run, ids: &[&str])
     .fetch_all(&mut *conn)
     .await?;
     for plan in plans {
-        advance(conn, run, &plan, Failure::Remember).await?;
+        let mut savepoint = conn.begin().await?;
+        match advance(&mut savepoint, run, &plan, Failure::Remember).await {
+            Ok(()) => savepoint.commit().await?,
+            Err(error) if error.code == before_flows::UNAVAILABLE => {
+                tracing::warn!("action plan {plan}: {} ({}), it will go on later", error.message, error.code);
+                savepoint.rollback().await?;
+                run.rearm_timeout(conn).await?;
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -668,8 +678,8 @@ pub async fn start(
     let mut run = Run::new(&user).in_time_zone(&zone);
     advance(&mut tx, &mut run, &plan, Failure::Refuse).await.map_err(|mut e| {
         // Задачу создаёт система, и отказ мог бы назвать значение, которого пользователь не видит. Поле ошибки — задачи,
-        // а не формы, где выбирают шаблон. Столкновение и предел триггеров значений не называют, а совет у них свой.
-        let open = user.is_admin || matches!(&*e.code, "conflict" | "trigger_limit") || (!e.errors.is_empty() && e.errors.iter().all(|e| e.authored));
+        // а не формы, где выбирают шаблон. Преходящий отказ значений не называет, а совет у него свой.
+        let open = user.is_admin || is_passing(&e) || (!e.errors.is_empty() && e.errors.iter().all(|e| e.authored));
         let text = if open { e.said() } else { crate::language::message(&e.public_text(NOT_CREATED)) };
         // Ошибки по отдельности ответ не несёт, поэтому на язык пользователя текст переводится уже здесь.
         e.message = crate::language::around(|text| format!("the plan \"{}\" was not started: {text}", template.label()), &text);

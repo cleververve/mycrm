@@ -22,6 +22,7 @@ use crate::error::{ApiError, ApiJson};
 use crate::language;
 use crate::meta::{ObjectMeta, load_object, quote_ident, view_name};
 use crate::records::{access_json, page_bounds_within, record_not_found};
+use crate::seats::Tx;
 use crate::{AppState, begin_as};
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -326,7 +327,7 @@ async fn load(
     state: &AppState,
     user: &CurrentUser,
     object: &str,
-) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, ObjectMeta, Access), ApiError> {
+) -> Result<(Tx, ObjectMeta, Access), ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, object).await?;
     let access = Access::load(&mut tx, user).await?;

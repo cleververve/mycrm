@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use mycrm_server::flow_worker::{LEASE, keep_going, roots};
+use mycrm_server::seats::CONNECTIONS;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::Https;
 use mycrm_server::{AppState, app, auth};
@@ -2482,7 +2483,9 @@ async fn a_failed_flow_refuses_or_is_skipped(db: PgPool) {
                 assert_eq!(status, StatusCode::CREATED, "{reply:?}: {answer}");
             } else {
                 let expected = format!("flow \"Check it\" {text}");
-                assert_eq!((status, problem(&answer)), (StatusCode::BAD_REQUEST, ("trigger_failed", None, expected.as_str())), "{reply:?}");
+                // Что пройдёт само, отличают по коду.
+                let code = if ["in time", "not available"].iter().any(|end| text.ends_with(end)) { "flow_unavailable" } else { "trigger_failed" };
+                assert_eq!((status, problem(&answer)), (StatusCode::BAD_REQUEST, (code, None, expected.as_str())), "{reply:?}");
             }
             assert_eq!(crm.count(&format!("name = '{name}'")).await, i64::from(on_failure == "skip"), "{reply:?}");
         }
@@ -2544,7 +2547,7 @@ async fn a_silent_flow_is_not_awaited_for_long(db: PgPool) {
     let (_, answer) = saving.await.unwrap();
     for n in 0..2 {
         let (code, _, text) = problem(&answer["results"][n]);
-        assert!(code == "trigger_failed" && text.ends_with("did not answer in time"), "{answer}");
+        assert!(code == "flow_unavailable" && text.ends_with("did not answer in time"), "{answer}");
     }
     assert_eq!(crm.count("name LIKE 'B%'").await, 0);
 }
@@ -2564,6 +2567,18 @@ async fn a_fifth_batch_does_not_wait_for_flows(db: PgPool) {
     }
     let (status, answer) = crm.call("dana", "POST", "records/account", Some(json!({ "name": "Fifth" }))).await;
     assert_eq!((status, problem(&answer).0), (StatusCode::SERVICE_UNAVAILABLE, "flows_busy"));
+    // И когда клиента сохраняет скрипт: тот же отказ всему запросу, даже если скрипт его перехватил.
+    let path = "objects/contact/triggers";
+    let insert = "db.insert('account', { name: 'From ' + record.last_name });";
+    let nested = |source: String| json!({ "label": "Nested", "timing": "after", "events": ["insert"], "source": source });
+    let script = crm.ok("root", "POST", path, Some(nested(insert.to_string()))).await["id"].as_str().unwrap().to_string();
+    for source in [insert.to_string(), format!("try {{ {insert} }} catch (e) {{}}")] {
+        crm.ok("root", "PUT", &format!("{path}/{script}"), Some(nested(source))).await;
+        let (status, answer) = crm.call("dana", "POST", "records/contact", Some(json!({ "last_name": "Ann" }))).await;
+        assert_eq!((status, problem(&answer).0), (StatusCode::SERVICE_UNAVAILABLE, "flows_busy"), "{answer}");
+    }
+    let contacts: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.contact").fetch_one(&db).await.unwrap();
+    assert_eq!(contacts, 0);
     assert!(flowman.is_quiet());
     // Место освободилось, пока ждали, — сохранение идёт дальше.
     let fifth = crm.start("POST", "records/account", Some(json!({ "name": "Fifth" })));
@@ -2771,6 +2786,17 @@ async fn a_condition_picks_the_records_before_a_save(db: PgPool) {
     let saving = patch(&crm, json!({ "website": "y" }));
     flowman.next().await.decide(json!([{ "index": 0, "reject": "Not today" }]));
     assert_eq!(problem(&saving.await.unwrap().1).2, "Not today");
+    // Пояс, которого база не знает, — UTC: и в заголовке, и в теле импорта.
+    crm.transaction("dana", &format!("UPDATE crm.account SET due = (now() AT TIME ZONE 'UTC')::date WHERE id = '{a1}'")).await;
+    crm.zone = "Nowhere/City";
+    let saving = patch(&crm, json!({ "website": "y" }));
+    flowman.next().await.decide(json!([{ "index": 0, "reject": "Not in UTC" }]));
+    assert_eq!(problem(&saving.await.unwrap().1).2, "Not in UTC");
+    let rows = json!({ "mode": "upsert", "time_zone": "Nowhere/City", "rows": [{ "id": a1, "website": "w" }] });
+    let saving = crm.start("POST", "records/account/import", Some(rows));
+    flowman.next().await.decide(json!([{ "index": 0, "reject": "Not in UTC" }]));
+    let (_, answer) = saving.await.unwrap();
+    assert_eq!(problem(&answer["results"][0]).2, "Not in UTC", "{answer}");
 
     // Условие, которого не проверить, — сбой, как и у самого флоу.
     let broken = r#"UPDATE crm.flow_subscription SET condition = '{"conditions": [{"field": "no_such", "op": "eq", "value": "x"}]}' WHERE label = 'b'"#;
@@ -2975,4 +3001,221 @@ async fn a_lease_starts_when_the_call_is_taken(db: PgPool) {
         .await
         .unwrap();
     assert!(full, "the lease is shorter than it should be");
+}
+
+/// Столько соединений, сколько у сервера.
+async fn as_server(db: &PgPool) -> PgPool {
+    PgPoolOptions::new().max_connections(CONNECTIONS).connect_with((*db.connect_options()).clone()).await.unwrap()
+}
+
+/// Соединения с базой: сохранения стоят в очереди к записи, которую держит флоу.
+impl Crm {
+    /// Сохранения одной записи: больше, чем у сервера соединений.
+    fn crowd(&self, entry: (&str, &str), path: &str, body: impl Fn(usize) -> Value) -> Vec<tokio::task::JoinHandle<(StatusCode, Value)>> {
+        (0..CONNECTIONS as usize + 5).map(|n| tokio::spawn(self.request(entry, "PATCH", path, Some(body(n))))).collect()
+    }
+
+    /// Стоящих в очереди к замку — столько.
+    async fn waiting(&self, count: usize) {
+        self.until(&format!("SELECT count(*) >= {count} FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).await;
+    }
+
+    /// Флоу читает и пишет CRM своим шагом, а люди открывают страницы.
+    async fn works(&self, token: &str, contact: &str) {
+        let contact = format!("records/contact/{contact}");
+        let started = Instant::now();
+        for n in 0..10 {
+            let (status, answer) = self.send(("authorization", token), "GET", "records/account?limit=5", None).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let (status, answer) = self.send(("authorization", token), "PATCH", &contact, Some(json!({ "phone": n.to_string() }))).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            self.ok("dana", "GET", "records/account?limit=5", None).await;
+            self.ok("dana", "POST", "names", Some(json!({ "ids": [] }))).await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(4), "the flow would not have answered in time: {:?}", started.elapsed());
+    }
+
+    async fn contact(&self) -> String {
+        self.ok("dana", "POST", "records/contact", Some(json!({ "last_name": "Ann" }))).await["id"].as_str().unwrap().to_string()
+    }
+}
+
+/// Одну запись сохраняют толпой, а флоу до сохранения ходит в CRM: ни он, ни читатели не стоят, и сохраняются все по очереди.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saves_of_one_record_leave_connections_to_others(db: PgPool) {
+    let crm = Crm::new(&as_server(&db).await).await;
+    let mut flowman = Flowman::new().await;
+    let (token, contact, acme) = (crm.token("dana").await, crm.contact().await, crm.account("Acme").await);
+    crm.connect(&flowman.url).await;
+    crm.before(&flowman, json!({ "events": ["changed"] })).await;
+    let saving = crm.crowd(("cookie", &crm.cookies["dana"]), &format!("records/account/{acme}"), |n| json!({ "phone": format!("+{n}") }));
+    let count = saving.len();
+    let first = flowman.next().await;
+    crm.waiting(5).await;
+    crm.works(&token, &contact).await;
+    first.decide(json!([]));
+    for _ in 1..count {
+        flowman.next().await.decide(json!([]));
+    }
+    for saving in saving {
+        let (status, answer) = saving.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    assert!(flowman.is_quiet());
+}
+
+/// Сделку держит её флоу, а у квот своего флоу нет: в очереди к сделке стоят их сохранения.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saves_of_a_locked_deal_leave_connections_to_others(db: PgPool) {
+    let crm = Crm::new(&as_server(&db).await).await;
+    let mut flowman = Flowman::new().await;
+    let (token, contact, acme) = (crm.token("dana").await, crm.contact().await, crm.account("Acme").await);
+    let made = async |object: &str, body: Value| crm.ok("root", "POST", &format!("records/{object}"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let deal = made("opportunity", json!({ "name": "Deal", "account_id": acme, "stage": "Prospecting", "close_date": "2027-02-01" })).await;
+    let prices = made("pricebook", json!({ "name": "Main", "currency": "USD", "is_active": true })).await;
+    let quote = made("quote", json!({ "opportunity_id": deal, "pricebook_id": prices })).await;
+    crm.connect(&flowman.url).await;
+    crm.flow("opportunity", flowman.chosen(json!({ "kind": "before", "events": ["changed"], "sent_fields": ["name"] }))).await;
+    let root = ("cookie", crm.cookies["root"].as_str());
+    let held = tokio::spawn(crm.request(root, "PATCH", &format!("records/opportunity/{deal}"), Some(json!({ "name": "Won" }))));
+    let call = flowman.next().await;
+    let saving = crm.crowd(root, &format!("records/quote/{quote}"), |n| json!({ "description": format!("Quote {n}") }));
+    crm.waiting(5).await;
+    crm.works(&token, &contact).await;
+    call.decide(json!([]));
+    for saving in saving.into_iter().chain([held]) {
+        let (status, answer) = saving.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    assert!(flowman.is_quiet());
+}
+
+/// Записи толпой сохраняет программа — тоже токеном, как и сам флоу: место, чтобы писать, ему остаётся, а лишним отказывают сразу.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saves_of_programs_leave_a_place_to_the_flow(db: PgPool) {
+    let crm = Crm::new(&as_server(&db).await).await;
+    let mut flowman = Flowman::new().await;
+    let (token, contact, acme) = (crm.token("dana").await, crm.contact().await, crm.account("Acme").await);
+    crm.connect(&flowman.url).await;
+    crm.before(&flowman, json!({ "events": ["changed"] })).await;
+    let saving = crm.crowd(("authorization", &token), &format!("records/account/{acme}"), |n| json!({ "phone": format!("+{n}") }));
+    let first = flowman.next().await;
+    crm.waiting(3).await;
+    crm.works(&token, &contact).await;
+    first.decide(json!([]));
+    let count = saving.len();
+    let answers = async {
+        let mut saved = 0;
+        for saving in saving {
+            let (status, answer) = saving.await.unwrap();
+            if status == StatusCode::OK {
+                saved += 1;
+            } else {
+                assert_eq!((status, problem(&answer).0), (StatusCode::SERVICE_UNAVAILABLE, "flows_busy"), "{answer}");
+            }
+        }
+        saved
+    };
+    let saved = tokio::select! {
+        saved = answers => saved,
+        () = async { loop { flowman.next().await.decide(json!([])) } } => unreachable!(),
+    };
+    assert!((4..count).contains(&saved), "{saved} of {count}");
+}
+
+/// Флоу до сохранения сам создаёт записи с таким же флоу: цепочка кончается отказом, а не ждёт саму себя.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_chain_of_flows_before_saves_ends(db: PgPool) {
+    let crm = Crm::new(&as_server(&db).await).await;
+    let mut flowman = Flowman::new().await;
+    let token = crm.token("dana").await;
+    crm.connect(&flowman.url).await;
+    crm.before(&flowman, json!({})).await;
+    let started = Instant::now();
+    let mut chain = vec![crm.start("POST", "records/account", Some(json!({ "name": "A0" })))];
+    let mut calls = Vec::new();
+    for n in 1..=4 {
+        calls.push(flowman.next().await);
+        chain.push(tokio::spawn(crm.request(("authorization", &token), "POST", "records/account", Some(json!({ "name": format!("A{n}") })))));
+    }
+    let (status, answer) = chain.pop().unwrap().await.unwrap();
+    assert_eq!((status, problem(&answer).0), (StatusCode::SERVICE_UNAVAILABLE, "flows_busy"));
+    // Каждый флоу дождался отказа следующего и ответил своему сохранению.
+    while let (Some(call), Some(saving)) = (calls.pop(), chain.pop()) {
+        call.decide(json!([]));
+        assert_eq!(saving.await.unwrap().0, StatusCode::CREATED);
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(flowman.is_quiet());
+}
+
+/// Флоу не ответил сохранению из скрипта: причина названа та же, без имени скрипта, а скрипту виден её код.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_script_sees_that_a_flow_did_not_answer(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.connect(&flowman.url).await;
+    crm.before(&flowman, json!({})).await;
+    let path = "objects/contact/triggers";
+    let nested = |source: &str| json!({ "label": "Nested", "timing": "after", "events": ["insert"], "source": source });
+    let script = crm.ok("root", "POST", path, Some(nested("db.insert('account', { name: 'A' });"))).await["id"].as_str().unwrap().to_string();
+    let save = || crm.start("POST", "records/contact", Some(json!({ "last_name": "Ann" })));
+    let saving = save();
+    flowman.next().await.reply(503, "no room");
+    let (status, answer) = saving.await.unwrap();
+    let expected = "flow \"Check\" did not finish: Flowman is busy or not available";
+    assert_eq!((status, problem(&answer)), (StatusCode::BAD_REQUEST, ("trigger_failed", None, expected)));
+
+    crm.ok("root", "PUT", &format!("{path}/{script}"), Some(nested("try { db.insert('account', { name: 'A' }); } catch (e) { fail(e.code); }"))).await;
+    let saving = save();
+    flowman.next().await.reply(503, "no room");
+    assert_eq!(problem(&saving.await.unwrap().1), ("trigger_rejected", None, "flow_unavailable"));
+}
+
+/// Задачу плана не дал создать молчащий флоу: это не отказ, и план создаст её сам, когда флоу ответит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_plan_waits_for_a_flow_that_does_not_answer(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let acme = crm.account("Acme").await;
+    let task = |id: &str, after: Value| json!({ "id": id, "subject": id, "assignee": { "kind": "record_owner" }, "after": after });
+    let template = json!({ "label": "Plan", "active": true, "tasks": [task("one", json!([])), task("two", json!(["one"]))] });
+    let template = crm.ok("root", "POST", "objects/account/action-plan-templates", Some(template)).await["id"].clone();
+    let plans = format!("records/account/{acme}/action-plans");
+    let started = crm.ok("dana", "POST", &plans, Some(json!({ "template_id": template }))).await;
+    let first = started["steps"][0]["record_id"].as_str().unwrap().to_string();
+    let states = async || {
+        let steps = crm.ok("dana", "GET", &plans, None).await["plans"][0]["steps"].clone();
+        steps.as_array().unwrap().iter().map(|step| step["state"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    crm.connect(&flowman.url).await;
+    crm.flow("task", flowman.chosen(json!({ "kind": "before", "events": ["created"], "sent_fields": ["name"] }))).await;
+
+    // Предыдущая задача сохранена и без следующей.
+    let closing = crm.start("PATCH", &format!("records/task/{first}"), Some(json!({ "status": "Completed" })));
+    flowman.next().await.reply(503, "no room");
+    let (status, answer) = closing.await.unwrap();
+    assert_eq!((status, &answer["status"]), (StatusCode::OK, &json!("Completed")), "{answer}");
+    assert!(!states().await.contains(&"failed".to_string()));
+    // Фоновый проход: снова молчит, потом отвечает. Повтор — через час.
+    let tick = || {
+        let db = db.clone();
+        tokio::spawn(async move { mycrm_server::action_plans::tick(&db).await.unwrap() })
+    };
+    let ticking = tick();
+    flowman.next().await.reply(503, "no room");
+    assert_eq!(ticking.await.unwrap(), 0);
+    assert!(!states().await.contains(&"failed".to_string()));
+    crm.sql("UPDATE crm.action_plan SET retry_after = now()").await;
+    let ticking = tick();
+    flowman.next().await.decide(json!([]));
+    assert_eq!(ticking.await.unwrap(), 1);
+    assert_eq!(states().await, ["done", "open"]);
+
+    // Начинает человек — отказ с причиной.
+    let starting = crm.start("POST", &plans, Some(json!({ "template_id": template })));
+    flowman.next().await.reply(503, "no room");
+    let (_, answer) = starting.await.unwrap();
+    let (code, _, text) = problem(&answer);
+    assert!(code == "flow_unavailable" && text.ends_with("did not finish: Flowman is busy or not available"), "{answer}");
 }
