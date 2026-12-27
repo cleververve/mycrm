@@ -885,12 +885,12 @@ dependencies = [
 [[package]]
 name = "flowman-alloc"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 
 [[package]]
 name = "flowman-client"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "hmac",
  "http-body-util",
@@ -908,7 +908,7 @@ dependencies = [
 [[package]]
 name = "flowman-connectors"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -936,7 +936,7 @@ dependencies = [
 [[package]]
 name = "flowman-engine"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "flowman-jq",
  "flowman-model",
@@ -951,7 +951,7 @@ dependencies = [
 [[package]]
 name = "flowman-jq"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "memchr",
  "num-bigint 0.4.8",
@@ -963,7 +963,7 @@ dependencies = [
 [[package]]
 name = "flowman-model"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "jiff",
  "serde",
@@ -973,7 +973,7 @@ dependencies = [
 [[package]]
 name = "flowman-schema"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "flowman-jq",
  "num-bigint 0.4.8",
@@ -987,7 +987,7 @@ dependencies = [
 [[package]]
 name = "flowman-server"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "argon2",
  "axum",
@@ -1016,7 +1016,7 @@ dependencies = [
 [[package]]
 name = "flowman-store"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+source = "git+https://github.com/cleververve/flowman.git?rev=945a398ebbcffbfee68da08db53370a962da8e47#945a398ebbcffbfee68da08db53370a962da8e47"
 dependencies = [
  "ring",
  "serde",

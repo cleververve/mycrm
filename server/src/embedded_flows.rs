@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use axum::Router;
@@ -13,15 +14,17 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use flowman_server::{Config, Embedded, Host, People, Person, Proof, Stranger};
+use flowman_server::{Config, Embedded, Host, People, Person, Proof, Records, Stranger};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use sqlx::PgPool;
+use tower::ServiceExt;
 
 use crate::attempts::sender;
 use crate::auth::{self, CurrentUser};
-use crate::error::ApiError;
-use crate::{compress, request_log, tokens};
+use crate::error::{self, ApiError, Work};
+use crate::tokens::{self, Program};
+use crate::{compress, request_log};
 
 pub const PATH: &str = "/flowman";
 /// Пустую её заводит миграция 0098, таблицы в ней — сам Flowman.
@@ -63,8 +66,8 @@ pub struct Start {
 }
 
 impl Flows {
-    /// `var` — переменные окружения. Зовётся внутри tokio.
-    pub async fn start(db: &PgPool, start: Start, var: impl Fn(&str) -> Option<String>) -> Self {
+    /// `crm` — приложение CRM: к нему идут шаги `mycrm`. `var` — переменные окружения. Зовётся внутри tokio.
+    pub async fn start(db: &PgPool, crm: Router, start: Start, var: impl Fn(&str) -> Option<String>) -> Self {
         match var(KEY) {
             Some(key) if !key.is_empty() => {}
             // Пустой ключ — выключены нарочно, а пропавший при живых флоу — беда.
@@ -79,6 +82,7 @@ impl Flows {
         }
         let host = Host {
             people: Arc::new(Administrators(db.clone())),
+            records: Some(Arc::new(OwnRecords { db: db.clone(), crm })),
             schema: SCHEMA.to_owned(),
             may_migrate: start.may_migrate,
             threads: half_of_cores(),
@@ -162,6 +166,38 @@ impl People for Administrators {
             let name = sqlx::query_scalar("SELECT coalesce(username, id) FROM crm.app_user WHERE id = $1").bind(&id).fetch_one(&self.0);
             let name = name.await.map_err(|error| stranger(error.into()))?;
             Ok(Person { id, name })
+        }
+        .boxed()
+    }
+}
+
+/// Записи CRM для шага `mycrm`: те же обработчики, места и сроки, что у программы с токеном, но без сети, а права — полные, как у
+/// триггеров.
+struct OwnRecords {
+    db: PgPool,
+    crm: Router,
+}
+
+/// Вместо Id токена: места у всех флоу общие, и всех мест программ они не займут.
+const SEATS: &str = "flows";
+
+impl Records for OwnRecords {
+    fn answer<'a>(&'a self, author: Option<&'a str>, mut request: Request) -> BoxFuture<'a, Response> {
+        async move {
+            // Нет никого или его уже отключили — правит служебный пользователь.
+            let id = sqlx::query_scalar(
+                "SELECT coalesce((SELECT id FROM crm.app_user WHERE id = $1 AND is_active AND NOT is_deleted), crm.system_user_id())::text",
+            );
+            let id = match error::working(Work::Reads, id.bind(author).fetch_one(&self.db)).await {
+                Ok(id) => id,
+                Err(error) => return ApiError::from(error).into_response(),
+            };
+            request.extensions_mut().insert(Program { user: CurrentUser { id, is_admin: true }, token: SEATS.to_owned() });
+            // Паника обработчика по сети была бы обрывом связи; здесь она оборвала бы весь запуск, мимо его `try`.
+            match AssertUnwindSafe(self.crm.clone().oneshot(request)).catch_unwind().await {
+                Ok(Ok(response)) => response,
+                Err(_) => error::internal("a request of a flow", "the handler panicked").into_response(),
+            }
         }
         .boxed()
     }

@@ -216,9 +216,13 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     };
     let is_rehearsal = flag("CRM_REHEARSAL")?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    let own_flows = Flows::start(&db, Start { may_migrate: flag(MIGRATE)?, is_rehearsal }, |name| env::var(name).ok()).await;
     let flowman = Flowman::new(flowman_roots.clone());
+    let mut state = AppState { db: db.clone(), secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman: flowman.clone(), seats: Seats::default(), limits: Limits::default(), health: Health::default() };
+    // Шаги флоу идут к приложению с теми же местами; о том, работают ли флоу, оно ещё не знает, но его об этом и не спросят.
+    let start = Start { may_migrate: flag(MIGRATE)?, is_rehearsal };
+    let own_flows = Flows::start(&db, app(state.clone()), start, |name| env::var(name).ok()).await;
     let health = Health::with_flows(own_flows.work());
+    state.health = health.clone();
     let (stopping, stopped) = watch::channel(false);
     let mut terminated = signal(SignalKind::terminate())?;
     tokio::spawn(async move {
@@ -235,10 +239,10 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let deliveries = (!is_rehearsal).then(|| {
-        tokio::spawn(flowman.clone().during(mycrm_server::action_plans::keep_going(db.clone(), health.clone())));
-        tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()))
+        tokio::spawn(flowman.during(mycrm_server::action_plans::keep_going(db.clone(), health)));
+        tokio::spawn(flow_worker::keep_going(db, flowman_roots, flow_worker::LEASE, stop()))
     });
-    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman, seats: Seats::default(), limits: Limits::default(), health });
+    let app = app(state);
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,

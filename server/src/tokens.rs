@@ -50,7 +50,8 @@ const FOR_PROGRAMS: &[(&str, &[Method])] = &[
     ("/api/flow-runs/{call}", &[Method::POST]),
 ];
 
-/// Пользователь, от имени которого пришла программа; кладёт в запрос только [`admit`].
+/// Пользователь, от имени которого пришла программа; кладут в запрос только [`admit`] и шаг встроенного флоу
+/// ([`crate::embedded_flows`]).
 #[derive(Clone)]
 pub struct Program {
     pub user: CurrentUser,
@@ -96,10 +97,13 @@ fn is_for_programs(request: &Request) -> bool {
 /// Пропускает запрос с токеном на маршруты для программ и отклоняет на остальных. Стоит перед всеми маршрутами, поэтому
 /// закрывает и те, которые пользователя не спрашивают (вход, выход). Запрос без токена не меняет.
 pub async fn admit(State(db): State<PgPool>, mut request: Request, next: Next) -> Response {
-    let Some(token) = bearer(request.headers()) else { return next.run(request).await };
-    let program = match owner(&db, token).await {
-        Ok(program) => program,
-        Err(error) => return error.into_response(),
+    let program = match (request.extensions().get::<Program>(), bearer(request.headers())) {
+        (Some(program), _) => program.clone(),
+        (None, None) => return next.run(request).await,
+        (None, Some(token)) => match owner(&db, token).await {
+            Ok(program) => program,
+            Err(error) => return error.into_response(),
+        },
     };
     request_log::by_user(&program.user.id);
     if !is_for_programs(&request) {
