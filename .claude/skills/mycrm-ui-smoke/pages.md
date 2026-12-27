@@ -30,7 +30,7 @@
   записи (`POST /api/records/role`, `/records/app_user` с `role_id`), пароль — `PUT /api/users/<id>/password`.
 - Токены программ (MC-69): карточка пользователя, `.api-tokens` — форма `.inline-form`, новый токен `.new-token pre` (виден один раз), вопрос при
   отзыве — в той же строке таблицы. Запрос от имени программы — `curl -H "Authorization: Bearer $(cat <файл>)"`.
-- Флоу (MC-64, MC-71): `/setup/<объект>/flows/new` — вид `input[name=flow-kind]` (первый — события, второй — кнопка), роль кнопки `#flow-role`; на карточке —
+- Флоу (MC-64, MC-71): `/setup/<объект>/flows/new` — вид: радио в `[role=radiogroup][aria-label="What starts the flow"]` (до, после, кнопка), флоу из списка — `.flow-choices input`, подключение — `/flowman` (`#flowman-url`, `#flowman-token`), роль кнопки `#flow-role`; на карточке —
   `.record-flows`: кнопки `.form-actions button`, занятая — `aria-disabled=true`, итог для скринридера `[role=status]`. Вместо Flowman —
   свой HTTP-сервер: webhook отвечает 202 `{"status": "accepted", "executionId": 41}`, о конце сообщает `POST /api/flow-runs/<id из тела>` с токеном.
 - Панели ролей (MC-16, только администратору, в режиме просмотра): на карточке пользователя — `.user-roles`
