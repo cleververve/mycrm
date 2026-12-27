@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CATALOG = ROOT / "locale/messages.json"
 
 # Модули, чьи тексты людям не показывают; роли списком назначают только через CLI, а он говорит по-английски.
-INTERNAL = set("backups health main migrate role_assignments script_host web".split())
+INTERNAL = set("backups embedded_flows health main migrate role_assignments script_host web".split())
 # Куски фраз, которые база вставляет в сообщения: в исходниках они не похожи на фразу.
 PIECES = [
     "{count} record", "{count} records", "{count} character", "{count} characters", "{count} digit", "{count} digits",

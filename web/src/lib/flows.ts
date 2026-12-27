@@ -19,8 +19,10 @@ import { availableListFields, detailFields } from './fields';
 import { NO_FILTER, conditionsKey } from './filters';
 import { t } from './i18n';
 
-/** Страница подключения Flowman. */
-export const FLOWMAN_PATH = '/flowman';
+/** Страница подключения отдельного Flowman. */
+export const FLOWMAN_PATH = '/flowman-connection';
+/** Редактор встроенных флоу — другая страница того же сервера, а не часть этой (docs/embedded-flows.md). */
+export const FLOWS_PATH = '/flowman/';
 /** Id в адресе страницы новой подписки. */
 export const NEW_FLOW = 'new';
 export const MAX_FLOWS = 20;

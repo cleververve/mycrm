@@ -201,19 +201,24 @@ async fn health_is_about_the_database_and_the_worker(db: PgPool) {
     let _taken = busy.acquire().await.unwrap();
     let app = app(AppState { health: health.clone(), ..state(&busy) });
     let answer = ask(&app, "GET", "/api/health", &[], None).await;
-    assert_eq!((answer.status, answer.json()), (StatusCode::SERVICE_UNAVAILABLE, json!({ "ok": false, "database": true, "worker": false })));
+    assert_eq!((answer.status, answer.json()), (StatusCode::SERVICE_UNAVAILABLE, json!({ "ok": false, "database": true, "worker": false, "flows": null })));
 
-    let worker = tokio::spawn(keep_going(db.clone(), health.clone()));
-    let started = Instant::now();
-    let answer = loop {
-        let answer = ask(&app, "GET", "/api/health", &[], None).await;
-        if answer.status == StatusCode::OK || started.elapsed() > Duration::from_secs(60) {
-            break answer;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    worker.abort();
-    assert_eq!((answer.status, answer.json()), (StatusCode::OK, json!({ "ok": true, "database": true, "worker": true })));
+    // Флоу, которые не запустились, — поломка, а выключенные — нет.
+    for (flows, status) in [(None, StatusCode::OK), (Some(true), StatusCode::OK), (Some(false), StatusCode::SERVICE_UNAVAILABLE)] {
+        let health = Health::with_flows(flows);
+        let app = mycrm_server::app(AppState { health: health.clone(), ..state(&busy) });
+        let worker = tokio::spawn(keep_going(db.clone(), health));
+        let started = Instant::now();
+        let answer = loop {
+            let answer = ask(&app, "GET", "/api/health", &[], None).await;
+            if answer.json()["worker"] == true || started.elapsed() > Duration::from_secs(60) {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        worker.abort();
+        assert_eq!((answer.status, answer.json()), (status, json!({ "ok": status == StatusCode::OK, "database": true, "worker": true, "flows": flows })));
+    }
 }
 
 /// База, которая не отвечает: `accepted` — сколько раз к ней пришли, `drops` — обрывает ли она разговор сразу.

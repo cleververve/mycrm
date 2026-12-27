@@ -55,12 +55,12 @@ async function open() {
           </>
         ),
         children: [
-          { path: '/flowman', element: <FlowmanPage /> },
+          { path: '/flowman-connection', element: <FlowmanPage /> },
           { path: '/elsewhere', element: <p>Another page</p> },
         ],
       },
     ],
-    { initialEntries: ['/flowman'] },
+    { initialEntries: ['/flowman-connection'] },
   );
   render(<RouterProvider router={router} />);
   await screen.findByLabelText('Address of Flowman');

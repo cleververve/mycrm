@@ -129,22 +129,27 @@ impl Counters {
     }
 }
 
-/// Адрес того, кто прислал запрос. С этого же компьютера запросы передаёт клиент (Vite), и настоящий адрес он дописывает
-/// последним в `X-Forwarded-For`; заголовку, присланному не с этого компьютера, верить нельзя.
+/// Адрес того, кто прислал запрос, каким его считают ([`network`]).
 pub struct Address(pub Option<IpAddr>);
 
 impl<S: Sync> FromRequestParts<S> for Address {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip().to_canonical());
-        if peer.is_some_and(|ip| !ip.is_loopback()) {
-            return Ok(Self(peer.map(network)));
-        }
-        let forwarded = parts.headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
-        let sender = forwarded.and_then(|v| v.rsplit(',').next()?.trim().parse::<IpAddr>().ok()).map(|ip| ip.to_canonical());
-        Ok(Self(sender.or(peer).map(network)))
+        Ok(Self(sender(parts).map(network)))
     }
+}
+
+/// Адрес того, кто прислал запрос. С этого же компьютера запросы передаёт клиент (Vite), и настоящий адрес он дописывает
+/// последним в `X-Forwarded-For`; заголовку, присланному не с этого компьютера, верить нельзя.
+pub(crate) fn sender(parts: &Parts) -> Option<IpAddr> {
+    let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip().to_canonical());
+    if peer.is_some_and(|ip| !ip.is_loopback()) {
+        return peer;
+    }
+    let forwarded = parts.headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
+    let sender = forwarded.and_then(|v| v.rsplit(',').next()?.trim().parse::<IpAddr>().ok()).map(|ip| ip.to_canonical());
+    sender.or(peer)
 }
 
 /// У одного компьютера адресов IPv6 сколько угодно — общая у них сеть /64.

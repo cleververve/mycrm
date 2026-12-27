@@ -1877,6 +1877,8 @@ export interface CurrentUser {
   manages_pricing?: boolean;
   /** Выгружает счета и оплаты для бухгалтерии. Сервер до MC-70 ключа не отдаёт. */
   exports_accounting?: boolean;
+  /** Работают ли встроенные флоу; `null` — выключены. */
+  flows?: boolean | null;
   /** В какой валюте видит итоги; `null` — в валюте компании. */
   currency?: string | null;
   company_currency?: string;

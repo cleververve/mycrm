@@ -4,6 +4,7 @@
 программа на Rust, которая при запуске применяет свои миграции к такому файлу и отвечает 401.
 """
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -86,7 +87,7 @@ echo $! > "$CRM_FAKE_DIR/busy-pid"; wait
 CARGO = '#!/bin/sh\n[ -e "$CRM_FAKE_DIR/hang-cargo" ] && { mkdir -p target; cd target; sh "$CRM_FAKE_DIR/../bin/busy" cargo; exit 1; }\n[ -e "$CRM_FAKE_DIR/fail-build" ] && { echo "error: does not compile" >&2; exit 101; }\nmkdir -p target/debug\nexec rustc -C debuginfo=0 -C strip=symbols --remap-path-prefix "$PWD"=/s src/main.rs -o target/debug/mycrm-server\n'
 # Сборка без --outDir — соседнего пакета: его dist делается из src. Страница несёт в себе то, что нашлось в node_modules.
 NPM = '''#!/bin/sh
-[ "$1 $2 $4" != 'run build ' ] || { [ ! -e "$CRM_FAKE_DIR/fail-package" ] || { echo 'the package does not build' >&2; exit 2; }; [ ! -e "$CRM_FAKE_DIR/hang-package" ] || sh "$CRM_FAKE_DIR/../bin/busy" package; mkdir dist && cp src dist/index.js; exit; }
+[ "$1 $2 $4" != 'run build ' ] && [ "$1 $2 $4" != 'run build --base' ] || { echo "$*" >> "$CRM_FAKE_DIR/npm-package"; [ ! -e "$CRM_FAKE_DIR/fail-package" ] || { echo 'the package does not build' >&2; exit 2; }; [ ! -e "$CRM_FAKE_DIR/hang-package" ] || sh "$CRM_FAKE_DIR/../bin/busy" package; mkdir dist && cp src dist/index.js; exit; }
 case "$1 $2" in
   'run build') [ -e "$CRM_FAKE_DIR/fail-client" ] && { echo 'TS2322: a type error' >&2; exit 2; }; echo "$PWD $*" >> "$CRM_FAKE_DIR/npm-build"; [ -e "$CRM_FAKE_DIR/no-page" ] || cat package.json page node_modules/@x/*/dist/index.js node_modules/react/index.js > "$5/index.html" 2> /dev/null || true
   [ ! -e "$CRM_FAKE_DIR/stale-gz" ] || echo old | gzip > "$5/index.html.gz";;
@@ -114,6 +115,8 @@ fn main() {
     let rest = url.rsplit(':').next().unwrap().to_string();
     let live = rest.ends_with("/crm");
     let dir = std::env::var("CRM_FAKE_DIR").unwrap();
+    let given: Vec<String> = std::env::vars().filter(|(name, _)| name.starts_with("CRM_")).map(|(name, value)| format!("{name}={value}")).collect();
+    std::fs::write(format!("{dir}/env-{}", if live { "live" } else { "trial" }), given.join("\n")).unwrap();
     let file = format!("{dir}/{rest}");
     if std::path::Path::new(&format!("{dir}/slow-exit")).exists() { unsafe { signal(15, slow_exit as *const () as usize); } }
     for (v, act) in MIGRATIONS {
@@ -139,6 +142,12 @@ fn main() {
         if b.starts_with(b"GET / ") {
             let page = std::env::var("CRM_WEB").ok().and_then(|d| std::fs::read(format!("{d}/index.html")).ok());
             if let Some(page) = page { let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len()).as_bytes()); let _ = s.write_all(&page); continue; }
+        }
+        if b.starts_with(b"GET /api/health ") {
+            let works = !std::path::Path::new(&format!("{dir}/fail-flows")).exists();
+            let body = if std::env::var("CRM_FLOWS_KEY").is_ok() { format!("{{\"flows\": {works}}}") } else { "{}".into() };
+            let _ = s.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            continue;
         }
         let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
@@ -411,7 +420,7 @@ class ReleaseTest(unittest.TestCase):
         out = self.release('deploy', 'mc-1', code=0)
         # Сосед ушёл вперёд: страница прежняя, а как взять новую — сказано.
         self.assertRegex(self.page(), '<one><react>$')
-        self.assertIn(f'(новых коммитов: 1), а страница собирается с закреплённым {first[:7]}', out)
+        self.assertIn(f'(новых коммитов: 1), а сборка идёт с закреплённым {first[:7]}', out)
         self.assertIn(f'вписать в web/pinned-packages.json и закоммитить {second}', out)
         self.assertEqual((self.fake / 'npm-linked').read_text(), '{"package":"one"}')  # и сверка package-lock.json — с ним же
         self.assertNotIn('Сборка grid', out)  # готовое взято с пробы
@@ -444,7 +453,7 @@ class ReleaseTest(unittest.TestCase):
         folder = self.dir / 'grid'
         self.git(folder, 'switch', '-qc', 'older', first)
         out = self.release('check', 'mc-1', code=0)
-        self.assertIn(f'grid в соседней папке на {first[:7]}, а страница собирается с закреплённым {second[:7]}: соседняя папка отстаёт, в ней нет закреплённых коммитов: 1', out)
+        self.assertIn(f'grid в соседней папке на {first[:7]}, а сборка идёт с закреплённым {second[:7]}: соседняя папка отстаёт, в ней нет закреплённых коммитов: 1', out)
         self.grid('other')  # разошлись: новое есть, но закреплённого в нём нет
         for out in (out, self.release('check', 'mc-1', code=0)):
             self.assertIn('соседняя папка отстаёт', out)
@@ -473,6 +482,87 @@ class ReleaseTest(unittest.TestCase):
             self.release('check', 'mc-1', code=0)
         self.assertEqual(self.kept(), {f'grid-{made[n]}' for n in (0, 2, 3)})
         self.assertFalse(killed.exists())
+
+    # --- Встроенные флоу -------------------------------------------------------
+
+    def editor(self, text):
+        """Коммит соседнего Flowman, закреплённый в ветке; его SHA."""
+        folder = self.dir / 'flowman'
+        inside = folder / 'frontend/flowmanui'
+        if not folder.exists():
+            inside.mkdir(parents=True)
+            self.git(folder, 'init', '-qb', 'main')
+        (inside / 'package.json').write_text('{}')
+        (inside / 'src').write_text(text)
+        self.git(folder, 'add', '-A')
+        self.git(folder, 'commit', '-qm', text)
+        sha = self.git(folder, 'rev-parse', 'HEAD')
+        (self.tree / 'server/Cargo.toml').write_text(f'flowman-client = {{ git = "x", rev = "other" }}\nflowman-server = {{ git = "x", rev = "{sha}" }}\n')
+        self.commit(self.tree, OLD)
+        return sha
+
+    def given(self, which):
+        return dict(line.split('=', 1) for line in (self.fake / f'env-{which}').read_text().splitlines())
+
+    def test_flows_get_their_editor_and_a_key(self):
+        sha, file = self.editor('one'), self.dir / 'server.env'
+        self.settings('CRM_COOKIE_SECURE=false')
+        file.chmod(0o644)
+        before = file.read_text()
+        self.release('check', 'mc-1', code=0)
+        self.assertEqual(file.read_text(), before)
+        # Проба сама ничего не начинает, а рабочая CRM — начинает.
+        self.assertEqual((self.given('trial')['CRM_REHEARSAL'], (self.fake / 'npm-package').read_text()), ('true', 'run build -- --base /flowman/\n'))
+        out = self.release('deploy', 'mc-1', code=0)
+        live, saved = self.given('live'), dict(line.split('=', 1) for line in file.read_text().splitlines() if '=' in line)
+        self.assertNotIn('CRM_REHEARSAL', live)
+        self.assertRegex(live['CRM_FLOWS_KEY'], '^[0-9a-f]{64}$')
+        self.assertEqual((saved['CRM_FLOWS_KEY'], saved['CRM_COOKIE_SECURE'], file.stat().st_mode & 0o777), (live['CRM_FLOWS_KEY'], 'false', 0o600))
+        self.assertIn('заведён ключ флоу', out)
+        self.assertNotIn(live['CRM_FLOWS_KEY'], out)
+        editor = Path(live['CRM_FLOWS_UI'])
+        self.assertEqual((editor.parent.name, (editor / 'index.js').read_text()), (f'flowman-{sha}', 'one'))
+        self.assertEqual(os.path.realpath(saved['CRM_FLOWS_UI']), str(editor))  # так её найдёт служба
+        kept = file.read_text()
+        self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
+        # Новый коммит Flowman — новый редактор; ключ прежний.
+        self.editor('two')
+        self.release('deploy', 'mc-1', code=0)
+        now = self.given('live')
+        self.assertEqual((now['CRM_FLOWS_KEY'], (Path(now['CRM_FLOWS_UI']) / 'index.js').read_text()), (live['CRM_FLOWS_KEY'], 'two'))
+        self.assertEqual((file.read_text(), os.path.realpath(saved['CRM_FLOWS_UI'])), (kept, now['CRM_FLOWS_UI']))
+
+    def test_flows_that_do_not_start_are_a_refusal(self):
+        self.editor('one')
+        self.settings('')
+        head, before = self.head(), (self.dir / 'server.env').read_text()
+        (self.fake / 'fail-flows').touch()
+        self.assertIn('на копии базы не запустились флоу', self.release('deploy', 'mc-1', code=1))
+        self.untouched(head)
+        self.assertEqual((self.dir / 'server.env').read_text(), before)
+
+    def test_flows_are_off_when_there_is_nowhere_to_keep_the_key(self):
+        self.editor('one')
+        self.assertIn('флоу выключены', self.release('deploy', 'mc-1', code=0))
+        self.assertNotIn('CRM_FLOWS_KEY', self.given('live'))
+        self.assertFalse((self.dir / 'server.env').exists())
+
+    def test_the_editor_in_use_is_not_removed(self):
+        used = self.editor('0')
+        self.settings('')
+        self.release('deploy', 'mc-1', code=0)
+        for n in range(1, 5):
+            self.editor(str(n))
+            self.release('check', 'mc-1', code=0)
+        self.assertTrue((self.dir / f'state/packages/flowman-{used}/dist').is_dir())
+        self.assertEqual(len([p for p in (self.dir / 'state/packages').iterdir() if p.name != 'flowman']), 4)
+
+    def test_only_what_people_made_in_flows_is_counted(self):
+        spec = importlib.util.spec_from_file_location('release', HERE / 'release.py')
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        diff = {'flowman.flows': (2, 1), 'flowman.executions': (9, 3), 'flowman.timers': (1, 0), 'crm.account': (2, 1), 'crm.session': (3, 1), 'crm.gone': (1, None), 'flowman.gone': (1, None)}
+        self.assertEqual(release.lost(diff), ['crm.account', 'crm.gone', 'flowman.flows', 'flowman.gone'])
 
     def settings(self, text):
         (self.dir / 'server.env').write_text(f'CRM_FAKE_DIR={self.fake}\n{text}')

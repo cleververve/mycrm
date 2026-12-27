@@ -43,7 +43,8 @@
 ## Закреплённые `datagrid` и `charts`
 
 `web/pinned-packages.json` — полные SHA коммитов, с которыми собирается страница. Их берут `release.py` (`check` и `deploy`) и CI, поэтому
-старый коммит mycrm собирается с теми же пакетами. `flowman` закреплён в `server/Cargo.toml`.
+старый коммит mycrm собирается с теми же пакетами. `flowman` закреплён в `server/Cargo.toml`: сервер собирает его с собой,
+а `release.py` — его редактор из того же коммита соседней папки `../flowman` ([embedded-flows.md](embedded-flows.md)).
 
 - `release.py` выгружает коммит из соседнего репозитория (`../datagrid`, `../charts`), собирает его в `~/.local/state/mycrm/packages/` и хранит
   по три последних нужных версии каждого. Первой сборке новой версии нужна сеть или кэш npm: зависимости пакета

@@ -110,6 +110,13 @@ pub async fn admit(State(db): State<PgPool>, mut request: Request, next: Next) -
     next.run(request).await
 }
 
+/// Чей токен в запросе; для адресов вне этого API ([`crate::embedded_flows`]).
+pub(crate) async fn by_token(db: &PgPool, headers: &HeaderMap) -> Result<CurrentUser, ApiError> {
+    let program = owner(db, bearer(headers).ok_or_else(refused)?).await?;
+    request_log::by_user(&program.user.id);
+    Ok(program.user)
+}
+
 /// Чей токен. Читается из базы на каждый запрос: отзыв, срок и выключение пользователя действуют сразу.
 async fn owner(db: &PgPool, token: &str) -> Result<Program, ApiError> {
     let secret = token.strip_prefix(PREFIX).unwrap_or_default();

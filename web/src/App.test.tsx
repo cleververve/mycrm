@@ -205,7 +205,31 @@ describe('the menu', () => {
     await screen.findByText('A page');
     expect(screen.queryByRole('button', { name: /^App: / })).toBeNull();
     expect(menu()).toEqual(['Home', 'Account', 'Lead', 'Product', 'Role', 'Dashboards', 'Reports', 'Price Rules', 'Price Procedures',
-      'Configuration Rules', 'Document Templates', 'Billing Settings', 'Currencies', 'Languages', 'Custom labels', 'Flowman', 'Sales Plans', 'Object Manager', 'Apps']);
+      'Configuration Rules', 'Document Templates', 'Billing Settings', 'Currencies', 'Languages', 'Custom labels', 'Flowman connection', 'Sales Plans', 'Object Manager', 'Apps']);
+  });
+});
+
+describe('the editor of flows', () => {
+  const admin = { is_admin: true, manages_pricing: true };
+  const start = async (flows: boolean | null) => {
+    mocks.apps.mockResolvedValue([]);
+    mocks.me.mockResolvedValue(me({ ...admin, flows }));
+    open();
+    await screen.findByText('A page');
+    return screen.queryByRole('link', { name: 'Flows' });
+  };
+
+  it('is a page of its own, not a route of this one', async () => {
+    const link = await start(true);
+    expect(link?.getAttribute('href')).toBe('/flowman/');
+    // Маршрут перехватил бы щелчок и показал «нет такой страницы».
+    expect(fireEvent.click(link!)).toBe(true);
+  });
+
+  it('is on the menu when flows are broken, and not when they are off', async () => {
+    expect(await start(false)).not.toBeNull();
+    cleanup();
+    expect(await start(null)).toBeNull();
   });
 });
 

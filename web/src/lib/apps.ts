@@ -3,7 +3,7 @@
 import type { AppInfo, AppTab, CurrentUser, ObjectInfo } from '../api';
 import { menuObjects } from './access';
 import { CURRENCIES_PATH } from './currencies';
-import { FLOWMAN_PATH } from './flows';
+import { FLOWMAN_PATH, FLOWS_PATH } from './flows';
 import { FORECAST_PATH, SALES_PLANS_PATH } from './forecast';
 import { t } from './i18n';
 import { INVOICE_OBJECT, OVERDUE_PATH } from './invoices';
@@ -47,7 +47,8 @@ export const APP_PAGES: AppPage[] = [
   { name: 'currencies', label: t('Currencies'), path: CURRENCIES_PATH, open: admin },
   { name: 'languages', label: t('Languages'), path: LANGUAGES_PATH, open: admin },
   { name: 'custom_labels', label: t('Custom labels'), path: LABELS_PATH, open: admin },
-  { name: 'flowman', label: t('Flowman'), path: FLOWMAN_PATH, open: admin },
+  { name: 'flows', label: t('Flows'), path: FLOWS_PATH, open: (me) => admin(me) && me?.flows != null },
+  { name: 'flowman', label: t('Flowman connection'), path: FLOWMAN_PATH, open: admin },
   { name: 'sales_plans', label: t('Sales Plans'), path: SALES_PLANS_PATH, open: admin },
   { name: 'object_manager', label: t('Object Manager'), path: '/setup', open: admin },
   { name: 'apps', label: t('Apps'), path: APPS_PATH, open: admin },
@@ -79,6 +80,9 @@ export function fullMenu(objects: ObjectInfo[], me: CurrentUser | null): MenuIte
   ];
   return appMenu({ id: '', label: '', tabs }, objects, me);
 }
+
+/** Ведёт ли пункт со страницы CRM: туда переходят обычной ссылкой, а не маршрутом. */
+export const isOutside = (item: MenuItem): boolean => item.path === FLOWS_PATH;
 
 /** Выбор полного списка вместо приложения. */
 export const ALL_ITEMS = 'all';

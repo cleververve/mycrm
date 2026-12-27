@@ -40,7 +40,10 @@ pub fn note_panics() {
     std::panic::set_hook(Box::new(move |panic| {
         let place = panic.location().map(ToString::to_string).unwrap_or_default();
         tracing::error!("panicked at {place}");
-        usual(panic);
+        // У Flowman в собранном тексте бывают данные флоу; записанный в коде их не несёт.
+        if !place.contains("flowman") || panic.payload().is::<&'static str>() {
+            usual(panic);
+        }
     }));
 }
 

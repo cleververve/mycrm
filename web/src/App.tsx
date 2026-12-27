@@ -8,7 +8,7 @@ import { GlobalSearch } from './components/GlobalSearch';
 import { LoadError } from './components/LoadError';
 import { retryAfterSignIn, useAsync, usePageTitle } from './hooks';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
-import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
+import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, isOutside, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
 import { backupWarning } from './lib/backups';
 import { language, t } from './lib/i18n';
 import { requestLanguage, restartInOwnLanguage } from './lib/languages';
@@ -174,7 +174,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
 
   const openApp = (id: string) => {
     setMenuAt(null);
-    navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH, { state: { app: id, user: me.id } });
+    navigate((apps.find(({ app }) => app.id === id)?.menu ?? full).find((item) => !isOutside(item))?.path ?? HOME_PATH, { state: { app: id, user: me.id } });
   };
 
   // Сначала переход на стартовую страницу, потом выход: страница с несохранённым успевает спросить, а следующий, кто
@@ -214,9 +214,13 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
             {data &&
               menu.map((item) => (
                 <li key={item.key}>
-                  <NavLink to={item.path} end={item.path === HOME_PATH}>
-                    {item.label}
-                  </NavLink>
+                  {isOutside(item) ? (
+                    <a href={item.path}>{item.label}</a>
+                  ) : (
+                    <NavLink to={item.path} end={item.path === HOME_PATH}>
+                      {item.label}
+                    </NavLink>
+                  )}
                 </li>
               ))}
           </ul>

@@ -31,6 +31,7 @@ pub mod configurator;
 pub mod counts;
 pub mod currencies;
 pub mod dashboards;
+pub mod embedded_flows;
 pub mod error;
 pub mod groups;
 pub mod filter;

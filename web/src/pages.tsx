@@ -104,7 +104,7 @@ const router = createBrowserRouter(
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="billing-settings" element={<BillingSettingsPage />} />
         <Route path="currencies" element={<CurrenciesPage />} />
-        <Route path="flowman" element={<FlowmanPage />} />
+        <Route path="flowman-connection" element={<FlowmanPage />} />
         <Route path="languages" element={<LanguagesPage />} />
         <Route path="languages/:code" element={<TranslationsPage />} />
         <Route path="custom-labels" element={<CustomLabelsPage />} />

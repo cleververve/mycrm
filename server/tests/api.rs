@@ -217,7 +217,7 @@ async fn sign_in_and_out(db: PgPool) {
     assert_eq!(
         body,
         json!({ "id": id, "name": "Dana", "username": "Dana", "is_admin": false, "system_user_id": system,
-            "manages_pricing": false, "exports_accounting": false, "currency": null, "company_currency": "USD" })
+            "manages_pricing": false, "exports_accounting": false, "currency": null, "company_currency": "USD", "flows": null })
     );
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
     for attribute in ["Path=/", "HttpOnly", "SameSite=Strict", "Secure", "Max-Age=2592000"] {
@@ -4119,7 +4119,7 @@ async fn search_and_names(db: PgPool) {
     assert_eq!(
         me,
         json!({ "id": user, "name": "System", "username": "system", "is_admin": true, "system_user_id": user,
-            "manages_pricing": true, "exports_accounting": true, "currency": null, "company_currency": "USD" })
+            "manages_pricing": true, "exports_accounting": true, "currency": null, "company_currency": "USD", "flows": null })
     );
 
     let (status, body) = call(&app, "POST", "/api/names", Some(json!({ "ids": [] }))).await;
@@ -25829,7 +25829,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     // Сервер и клиент знают одни и те же страницы.
     let client = include_str!("../../web/src/lib/apps.ts");
     let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
-    assert_eq!(pages.len(), 18);
+    assert_eq!(pages.len(), 19);
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }

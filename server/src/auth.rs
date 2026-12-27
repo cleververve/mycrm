@@ -69,40 +69,45 @@ impl FromRequestParts<AppState> for CurrentUser {
         if let Some(Program { user, .. }) = parts.extensions.get() {
             return Ok(user.clone());
         }
-        // Токен, которого никто не проверил, сессией не подменяют.
-        if tokens::bearer(&parts.headers).is_some() {
-            return Err(tokens::refused());
-        }
-        let token = session_token(&parts.headers)
-            .ok_or_else(|| ApiError::unauthorized("sign in to continue"))?;
-        // Время последнего запроса обновляется не чаще раза в пять минут,
-        // чтобы чтение не превращалось в запись на каждый запрос.
-        let user: Option<(String, bool)> = sqlx::query_as(
-            "WITH s AS (
-                 SELECT s.token_hash, s.user_id, s.last_seen_at, u.is_admin
-                   FROM crm.session s
-                   JOIN crm.app_user u ON u.id = s.user_id
-                  WHERE s.token_hash = $1
-                    AND s.expires_at > now()
-                    AND s.last_seen_at > now() - make_interval(secs => $2)
-                    AND u.is_active AND NOT u.is_deleted
-             ), touch AS (
-                 UPDATE crm.session t SET last_seen_at = now()
-                   FROM s
-                  WHERE t.token_hash = s.token_hash
-                    AND s.last_seen_at < now() - interval '5 minutes'
-             )
-             SELECT user_id::text, is_admin FROM s",
-        )
-        .bind(token_hash(token))
-        .bind(SESSION_IDLE_SECS as f64)
-        .fetch_optional(&state.db)
-        .await?;
-        let (id, is_admin) =
-            user.ok_or_else(|| ApiError::unauthorized("the session has ended, sign in again"))?;
-        request_log::by_user(&id);
-        Ok(CurrentUser { id, is_admin })
+        by_session(&state.db, &parts.headers).await
     }
+}
+
+/// Чья это сессия.
+pub(crate) async fn by_session(db: &PgPool, headers: &HeaderMap) -> Result<CurrentUser, ApiError> {
+    // Токен, которого никто не проверил, сессией не подменяют.
+    if tokens::bearer(headers).is_some() {
+        return Err(tokens::refused());
+    }
+    let token = session_token(headers)
+        .ok_or_else(|| ApiError::unauthorized("sign in to continue"))?;
+    // Время последнего запроса обновляется не чаще раза в пять минут,
+    // чтобы чтение не превращалось в запись на каждый запрос.
+    let user: Option<(String, bool)> = sqlx::query_as(
+        "WITH s AS (
+             SELECT s.token_hash, s.user_id, s.last_seen_at, u.is_admin
+               FROM crm.session s
+               JOIN crm.app_user u ON u.id = s.user_id
+              WHERE s.token_hash = $1
+                AND s.expires_at > now()
+                AND s.last_seen_at > now() - make_interval(secs => $2)
+                AND u.is_active AND NOT u.is_deleted
+         ), touch AS (
+             UPDATE crm.session t SET last_seen_at = now()
+               FROM s
+              WHERE t.token_hash = s.token_hash
+                AND s.last_seen_at < now() - interval '5 minutes'
+         )
+         SELECT user_id::text, is_admin FROM s",
+    )
+    .bind(token_hash(token))
+    .bind(SESSION_IDLE_SECS as f64)
+    .fetch_optional(db)
+    .await?;
+    let (id, is_admin) =
+        user.ok_or_else(|| ApiError::unauthorized("the session has ended, sign in again"))?;
+    request_log::by_user(&id);
+    Ok(CurrentUser { id, is_admin })
 }
 
 /// Токен сессии из заголовка `Cookie`, если он похож на выданный сервером.
@@ -298,15 +303,18 @@ fn too_many_attempts() -> ApiError {
     )
 }
 
-pub(crate) async fn user_json(db: impl PgExecutor<'_>, user_id: &str) -> Result<Value, ApiError> {
+/// `flows` — работают ли встроенные флоу (`Health::flows`).
+pub(crate) async fn user_json(db: impl PgExecutor<'_>, user_id: &str, flows: Option<bool>) -> Result<Value, ApiError> {
     let user: Option<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id', id, 'name', name, 'username', username, 'is_admin', is_admin,
                                   'system_user_id', crm.system_user_id(), 'currency', currency,
                                   'company_currency', (SELECT company_currency FROM crm.currency_settings),
-                                  'manages_pricing', crm.manages_pricing(id), 'exports_accounting', crm.exports_accounting(id))
+                                  'manages_pricing', crm.manages_pricing(id), 'exports_accounting', crm.exports_accounting(id),
+                                  'flows', $2::boolean)
            FROM crm.app_user WHERE id = $1",
     )
     .bind(user_id)
+    .bind(flows)
     .fetch_optional(db)
     .await?;
     user.ok_or_else(|| ApiError::unauthorized("the user no longer exists"))
@@ -341,7 +349,7 @@ pub async fn login(
     .execute(&state.db)
     .await?;
 
-    let user = user_json(&state.db, &user_id).await?;
+    let user = user_json(&state.db, &user_id, state.health.flows()).await?;
     let token = create_session(&state.db, &user_id).await?;
     let cookie = session_cookie(&token, SESSION_MAX_AGE_SECS, state.secure_cookies || encrypted.is_some());
     Ok(([(SET_COOKIE, cookie)], Json(user)).into_response())
@@ -424,9 +432,9 @@ pub async fn set_user_password(
 
 /// `GET /api/me` — кто вошёл: `{"id", "name", "username", "is_admin", "system_user_id"}`;
 /// `system_user_id` — Id служебного пользователя (`crm.system_user_id()`); `currency` — в чём он видит итоги, `null` — в
-/// `company_currency`.
+/// `company_currency`; `flows` — работают ли встроенные флоу, `null` — они выключены.
 pub async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
-    user_json(&state.db, &user.id).await.map(Json)
+    user_json(&state.db, &user.id, state.health.flows()).await.map(Json)
 }
 
 /// Отклоняет изменяющие запросы, которые браузер отправил с чужого сайта.
@@ -435,9 +443,7 @@ pub async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json
 /// закрывающая и соседние поддомены. Заголовок `Sec-Fetch-Site` ставит сам
 /// браузер, страница подделать его не может; у клиентов вне браузера его нет.
 pub async fn reject_cross_site(request: Request, next: Next) -> Response {
-    let safe = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    let site = request.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok());
-    if !safe && !matches!(site, None | Some("same-origin") | Some("none")) {
+    if is_cross_site(request.method(), request.headers()) {
         let body = json!({ "error": {
             "code": "cross_site_request",
             "message": "requests from other sites are not allowed",
@@ -446,6 +452,13 @@ pub async fn reject_cross_site(request: Request, next: Next) -> Response {
         return (StatusCode::FORBIDDEN, Json(body)).into_response();
     }
     next.run(request).await
+}
+
+/// Изменение, которое браузер отправил с чужого сайта.
+pub(crate) fn is_cross_site(method: &Method, headers: &HeaderMap) -> bool {
+    let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    !safe && !matches!(site, None | Some("same-origin") | Some("none"))
 }
 
 /// Заголовки безопасности каждого ответа API: данные клиентов не остаются в кэше браузера, а ответ не откроют страницей или во

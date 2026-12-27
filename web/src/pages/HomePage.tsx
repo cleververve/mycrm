@@ -9,7 +9,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { PageLayout, type TabSetView } from '../components/PageLayout';
 import { useAsync } from '../hooks';
 import { isAdminObject } from '../lib/access';
-import { APPS_PATH, HOME_PATH } from '../lib/apps';
+import { APPS_PATH, HOME_PATH, isOutside } from '../lib/apps';
 import { rich, t } from '../lib/i18n';
 import { homeSetupPath } from '../lib/home';
 import { activeTab, parseTabParam, templateRegions, withOpenedTabs, withTab } from '../lib/page';
@@ -21,7 +21,7 @@ const TAB_PARAM = 'tab';
 /** Домашняя страница открытого приложения (docs/home-page.md): нет её вкладки — первая из остальных. */
 export function HomePage() {
   const { app, menu } = useObjects();
-  const first = menu[0];
+  const first = menu.find((item) => !isOutside(item));
   if (first && menu.every((item) => item.path !== HOME_PATH)) return <Navigate to={first.path} replace />;
   // key: от страницы прежнего приложения ничего не остаётся.
   return <Home key={app?.id} />;
@@ -58,7 +58,7 @@ function Home() {
   if (me?.is_admin) return <NoHome />;
   const mine = objects.filter((o) => !isAdminObject(o.name)).map((o) => `/o/${o.name}`);
   // В приложении без записей — другая его вкладка: в чужой список из него не уводим.
-  const other = app ? menu.find((item) => item.path !== HOME_PATH) : undefined;
+  const other = app ? menu.find((item) => item.path !== HOME_PATH && !isOutside(item)) : undefined;
   const first = (menu.find((item) => mine.includes(item.path)) ?? other)?.path ?? mine[0];
   if (first) return <Navigate to={first} replace />;
   return (

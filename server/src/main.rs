@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use mycrm_server::embedded_flows::{Flows, Start, with_flows};
 use mycrm_server::flowman::Flowman;
 use mycrm_server::health::Health;
 use mycrm_server::limits::{self, Limits};
@@ -21,6 +22,10 @@ use tokio::sync::watch;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+/// По нему Flowman ограничивает память флоу; с обычным он не запустится.
+#[global_allocator]
+static ALLOCATOR: flowman_server::Counting = flowman_server::Counting;
 
 const USAGE: &str = "usage:
   mycrm-server                                 run the API server
@@ -43,9 +48,13 @@ The password is asked on the terminal, or read from the first line of stdin.";
 ///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным;
 ///   CRM_BACKUPS        — папка ежедневных копий базы: перестали сниматься — скажет администратору (docs/backup.md);
 ///   CRM_FLOWMAN_CA     — файл PEM со своим центром сертификации серверов Flowman, в дополнение к общеизвестным (docs/flows.md);
+///   CRM_FLOWS_KEY      — ключ, которым зашифрованы учётные данные флоу; без него флоу выключены. Остальные CRM_FLOWS_… и CRM_URL —
+///                        docs/embedded-flows.md;
+///   CRM_REHEARSAL      — `true` у пробы на копии базы: сервер отвечает, но сам ничего не начинает и наружу не шлёт;
 ///   CRM_MIGRATE        — `true` разрешает применить к базе новые миграции; без него сборка,
 ///                        которой они нужны, отказывается работать с базой.
 fn main() -> ExitCode {
+    flowman_server::return_large_blocks();
     // Печать документа — свой процесс: ни базы, ни настроек ему не нужно.
     if env::args().nth(1).as_deref() == Some(print::COMMAND) {
         return print::run();
@@ -57,11 +66,16 @@ fn main() -> ExitCode {
 /// (глубина 10) идут друг в друге. С обычными 2 МиБ переполнение роняло весь сервер.
 const STACK: usize = 8 << 20;
 
+/// Без строки о каждом запросе к Flowman: о долгих и неудачных говорит журнал самой CRM.
+fn usual_levels() -> Targets {
+    Targets::new().with_default(tracing::Level::INFO).with_target("flowman_server::guard", tracing::Level::WARN)
+}
+
 /// Уровни — из `RUST_LOG`. В файле цвета мешают искать: их знаки стоят внутри `user=…` и `route=…`.
 fn log() {
     let levels = env::var("RUST_LOG").ok().and_then(|levels| levels.parse::<Targets>().inspect_err(|error| eprintln!("RUST_LOG: {error}")).ok());
     let lines = tracing_subscriber::fmt::layer().with_ansi(io::stdout().is_terminal());
-    tracing_subscriber::registry().with(lines).with(levels.unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO))).init();
+    tracing_subscriber::registry().with(lines).with(levels.unwrap_or_else(usual_levels)).init();
 }
 
 fn start() -> ExitCode {
@@ -120,15 +134,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+const MIGRATE: &str = "CRM_MIGRATE";
+
+/// Да или нет; не задана — нет.
+fn flag(name: &str) -> Result<bool, String> {
+    match env::var(name).as_deref() {
+        Err(_) | Ok("false") => Ok(false),
+        Ok("true") => Ok(true),
+        Ok(other) => Err(format!("{name} must be true or false, not \"{other}\"")),
+    }
+}
+
 /// Новые миграции применяет только выкатка (`CRM_MIGRATE=true`): сборка из ветки, запущенная с базой по ошибке, и
 /// команда вроде `set-password` рабочую базу не переделывают.
 async fn migrate(db: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    let allowed = match env::var("CRM_MIGRATE").as_deref() {
-        Err(_) | Ok("false") => false,
-        Ok("true") => true,
-        Ok(other) => return Err(format!("CRM_MIGRATE must be true or false, not \"{other}\"").into()),
-    };
-    if !allowed {
+    if !flag(MIGRATE)? {
         let started: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL").fetch_one(db).await?;
         let applied: Vec<i64> = if started {
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations").fetch_all(db).await?
@@ -194,10 +214,11 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         Some(file) => flow_worker::roots(file.as_ref()).map_err(|e| format!("CRM_FLOWMAN_CA: {e}"))?,
         None => Vec::new(),
     };
+    let is_rehearsal = flag("CRM_REHEARSAL")?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let own_flows = Flows::start(&db, Start { may_migrate: flag(MIGRATE)?, is_rehearsal }, |name| env::var(name).ok()).await;
     let flowman = Flowman::new(flowman_roots.clone());
-    let health = Health::default();
-    tokio::spawn(flowman.clone().during(mycrm_server::action_plans::keep_going(db.clone(), health.clone())));
+    let health = Health::with_flows(own_flows.work());
     let (stopping, stopped) = watch::channel(false);
     let mut terminated = signal(SignalKind::terminate())?;
     tokio::spawn(async move {
@@ -213,12 +234,16 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
     };
-    let flows = tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()));
+    let deliveries = (!is_rehearsal).then(|| {
+        tokio::spawn(flowman.clone().during(mycrm_server::action_plans::keep_going(db.clone(), health.clone())));
+        tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()))
+    });
     let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman, seats: Seats::default(), limits: Limits::default(), health });
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,
     };
+    let app = with_flows(app, own_flows.clone());
     // Порт HTTP открывается последним: по его ответу выкатка судит, что сервер поднялся.
     tracing::info!("listening on http://{}", listener.local_addr()?);
     let plain = axum::serve(listener, app.clone().into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop());
@@ -231,8 +256,15 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
             https.await;
         }
     };
+    let background = async {
+        stop().await;
+        own_flows.stop().await;
+        if let Some(deliveries) = deliveries {
+            let _ = deliveries.await;
+        }
+    };
     tokio::select! {
-        (plain, (), _) = async { tokio::join!(plain.into_future(), secure, flows) } => Ok(plain?),
+        (plain, (), ()) = async { tokio::join!(plain.into_future(), secure, background) } => Ok(plain?),
         // Долгий запрос выкатку не держит: его транзакция откатится.
         () = async { stop().await; tokio::time::sleep(LAST_REQUESTS).await } => {
             tracing::warn!("stopped without waiting for the last requests");
@@ -241,8 +273,10 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Сколько остановка ждёт начатых запросов: дольше, чем отправки флоу — своих.
-const LAST_REQUESTS: Duration = Duration::from_secs(flow_worker::GRACE.as_secs() + 2);
+/// Сколько остановка ждёт начатых запросов: дольше, чем отправки флоу — своих, а встроенные флоу — конца запусков
+/// (`CRM_FLOWS_SHUTDOWN_TIMEOUT`).
+const LAST_REQUESTS: Duration = Duration::from_secs(20);
+const _: () = assert!(LAST_REQUESTS.as_secs() > flow_worker::GRACE.as_secs());
 
 /// Пароль с терминала (дважды, без показа на экране) либо первой строкой stdin.
 fn read_password() -> Result<String, Box<dyn std::error::Error>> {

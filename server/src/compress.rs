@@ -28,19 +28,28 @@ pub(crate) fn takes_gzip(headers: &HeaderMap) -> bool {
     })
 }
 
-/// JSON или CSV, целиком лежащий в памяти; у потока длины нет.
-fn is_worth_it(response: &Response) -> bool {
+/// Нужного вида и целиком лежит в памяти; у потока длины нет.
+fn is_worth_it(response: &Response, kinds: &[&str]) -> bool {
     let kind = response.headers().get(CONTENT_TYPE).and_then(|kind| kind.to_str().ok()).unwrap_or_default();
-    ["application/json", "text/csv"].iter().any(|text| kind.starts_with(text))
+    kinds.iter().any(|text| kind.starts_with(text))
         && !response.headers().contains_key(CONTENT_ENCODING)
         && response.body().size_hint().exact().is_some_and(|size| size >= WORTH)
 }
 
 pub async fn compressed(request: Request, next: Next) -> Response {
     let secret = SECRETS.contains(&seats::path(&request));
+    packed(request, next, if secret { &[] } else { &["application/json", "text/csv"] }).await
+}
+
+/// Программа и стили редактора флоу: сам он их не сжимает.
+pub(crate) async fn assets(request: Request, next: Next) -> Response {
+    packed(request, next, &["text/javascript", "text/css"]).await
+}
+
+async fn packed(request: Request, next: Next, kinds: &[&str]) -> Response {
     let packs = takes_gzip(request.headers()) && request.method() != Method::HEAD;
     let mut response = next.run(request).await;
-    if secret || !is_worth_it(&response) {
+    if !is_worth_it(&response, kinds) {
         return response;
     }
     response.headers_mut().append(VARY, HeaderValue::from_static("accept-encoding"));

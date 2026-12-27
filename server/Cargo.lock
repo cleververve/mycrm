@@ -883,9 +883,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flowman-alloc"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+
+[[package]]
 name = "flowman-client"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=29fe74d2f0ab0e13d1fe555b8989148bfb31129c#29fe74d2f0ab0e13d1fe555b8989148bfb31129c"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
 dependencies = [
  "hmac",
  "http-body-util",
@@ -898,6 +903,127 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "flowman-connectors"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "flowman-jq",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "quick-xml 0.42.0",
+ "ring",
+ "rustix",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "flowman-engine"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+dependencies = [
+ "flowman-jq",
+ "flowman-model",
+ "flowman-schema",
+ "futures-util",
+ "num-bigint 0.4.8",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "flowman-jq"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+dependencies = [
+ "memchr",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "regex-automata",
+ "serde_json",
+]
+
+[[package]]
+name = "flowman-model"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "flowman-schema"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+dependencies = [
+ "flowman-jq",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "regex-automata",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "flowman-server"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "flowman-alloc",
+ "flowman-client",
+ "flowman-connectors",
+ "flowman-engine",
+ "flowman-jq",
+ "flowman-model",
+ "flowman-store",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hmac",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "flowman-store"
+version = "0.1.0"
+source = "git+https://github.com/cleververve/flowman.git?rev=6686b3c8720d24995f9ed1deb103a742698ce71a#6686b3c8720d24995f9ed1deb103a742698ce71a"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1412,12 +1538,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "bytes",
+ "futures-channel",
+ "futures-util",
  "http",
  "http-body",
+ "httparse",
  "hyper",
+ "libc",
  "pin-project-lite",
+ "socket2",
+ "sync_wrapper",
  "tokio",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -1711,6 +1844,49 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jobserver"
@@ -2018,6 +2194,8 @@ dependencies = [
  "axum",
  "flate2",
  "flowman-client",
+ "flowman-server",
+ "futures-util",
  "getrandom 0.4.4",
  "http-body-util",
  "hyper",
@@ -2811,6 +2989,15 @@ name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "postcard"

@@ -27,6 +27,8 @@ const gzip: Plugin = {
   },
 };
 
+const server = process.env.CRM_API ?? 'http://127.0.0.1:8080';
+
 export default defineConfig({
   plugins: [react(), gzip],
   resolve: {
@@ -36,7 +38,9 @@ export default defineConfig({
   server: {
     proxy: {
       // xfwd: сервер видит адрес того, кто вошёл, а не этого компьютера (docs/security.md).
-      '/api': { target: process.env.CRM_API ?? 'http://127.0.0.1:8080', xfwd: true },
+      '/api': { target: server, xfwd: true },
+      // Редактор флоу и webhook — у сервера; `/flowman-connection` — страница самой CRM.
+      '^/flowman(/|$)': { target: server, xfwd: true },
     },
     // Страницу CRM не показать во фрейме чужого сайта: щелчки по ней можно было бы подставить.
     headers: {

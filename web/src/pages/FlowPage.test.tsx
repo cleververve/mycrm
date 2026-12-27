@@ -785,7 +785,7 @@ describe('the moment, the flow and the records', () => {
     await openSaved(before());
     expect((await screen.findByRole('alert')).textContent).toBe('Flowman did not answer');
     screen.getByText('Chosen flow: Check the discount');
-    expect(screen.getByRole('link', { name: 'Flowman connection' }).getAttribute('href')).toBe('/flowman');
+    expect(screen.getByRole('link', { name: 'Flowman connection' }).getAttribute('href')).toBe('/flowman-connection');
     await renamed();
     expect(saved()[0]).toMatchObject({ flow_id: 7, flow_name: 'Check the discount' });
     routes['GET /api/flowman/flows'] = () => [200, { flows: LISTED }];
@@ -820,7 +820,7 @@ describe('the moment, the flow and the records', () => {
     open('new');
     await screen.findByLabelText('Webhook URL');
     fireEvent.click(input('Before the record is saved'));
-    expect(screen.getByRole('link', { name: 'Connect Flowman' }).getAttribute('href')).toBe('/flowman');
+    expect(screen.getByRole('link', { name: 'Connect Flowman' }).getAttribute('href')).toBe('/flowman-connection');
     expect(requests('GET', '/api/flowman/flows')).toEqual([]);
     type('Name', 'Discounts');
     fireEvent.click(input('Created'));

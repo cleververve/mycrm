@@ -167,7 +167,9 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true' && matrix.share == 1 && github.event_name == 'push'
         working-directory: server
         run: |
-          cargo clean --offline -p mycrm-server -p flowman-client
+          own=$(cargo metadata --offline --locked --format-version 1 | jq -r '.packages[].name | select(. == "mycrm-server" or startswith("flowman-"))')
+          # shellcheck disable=SC2046  # имена пакетов — по одному слову
+          cargo clean --offline $(printf -- '-p %s ' $own)
           rm -rf target/server-tests
           if grep -rlqi flowman target; then echo '::error::В кэш попал бы код flowman: не сохраняется'; exit 1; fi
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

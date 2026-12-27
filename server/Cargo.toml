@@ -7,7 +7,10 @@ edition = "2024"
 argon2 = "0.6"
 axum = "0.8"
 flate2 = "1"
-flowman-client = { git = "https://github.com/cleververve/flowman.git", rev = "29fe74d2f0ab0e13d1fe555b8989148bfb31129c" }
+flowman-client = { git = "https://github.com/cleververve/flowman.git", rev = "6686b3c8720d24995f9ed1deb103a742698ce71a" }
+# Весь Flowman — встроенный (docs/embedded-flows.md); коммит у обоих один.
+flowman-server = { git = "https://github.com/cleververve/flowman.git", rev = "6686b3c8720d24995f9ed1deb103a742698ce71a" }
+futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -43,6 +44,8 @@ AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"""
 VERSIONS = 'SELECT version FROM _sqlx_migrations WHERE success ORDER BY 1'
 # Отсюда сервер убирает строки и сам, едва запустится: счета пересчитаны, событие отправлено, сессия кончилась.
 TRANSIENT = ('crm.billing_queue', 'crm.flow_delivery', 'crm.session')
+# У встроенного Flowman своя уборка: убыль видна только здесь. Остальные его таблицы — запуски, сроки, журнал.
+FLOWS = ('flowman.credential_key', 'flowman.credentials', 'flowman.flow_versions', 'flowman.flows', 'flowman.oauth_providers', 'flowman.users')
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Во сколько раз дольше --wait ждать живой процесс: рабочая база медленнее пробной, а прежняя сборка может ждать, пока
 # PostgreSQL бросит оборванную миграцию.
@@ -51,6 +54,8 @@ DAILY = 'mycrm-daily'
 FAILED = 'mycrm-daily.failed'  # отметка о неудачной копии: её видит и сервер (server/src/backups.rs)
 LATE = 2 * 86400  # с какого возраста последней ежедневной копии о ней пора говорить, с
 PINNED = 'pinned-packages.json'  # в web/: коммиты соседних пакетов, из которых собирается страница (docs/ci.md)
+EDITOR = 'frontend/flowmanui'  # редактор флоу в репозитории Flowman; его коммит закреплён в server/Cargo.toml
+FLOWS_KEY, FLOWS_UI = 'CRM_FLOWS_KEY', 'CRM_FLOWS_UI'  # docs/embedded-flows.md
 PACKAGES_KEPT = 3  # сколько собранных версий каждого пакета хранить: ветка и main могут закреплять разные
 
 
@@ -152,6 +157,21 @@ def status(port, path='/api/me', scheme='http'):
         return None
 
 
+def flows_work(port):
+    """Работают ли встроенные флоу; None — выключены, или сборка о них не знает."""
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=10) as r:
+            text = r.read()
+    except urllib.error.HTTPError as e:  # 503 — ответ и тогда, когда не работает другое
+        text = e.read()
+    except OSError:
+        return None
+    try:
+        return json.loads(text).get('flows')
+    except (ValueError, AttributeError):
+        return None
+
+
 def answers(port, process, seconds):
     """Ответил 401 именно этот процесс: порт сервер занимает после миграций, и до того ответить может чужой."""
     end = time.monotonic() + seconds
@@ -209,7 +229,8 @@ def changes(before, after):
 
 
 def lost(diff):
-    return sorted(t for t, (a, b) in diff.items() if b is None or b < (a or 0) and t not in TRANSIENT)
+    kept = lambda t: t not in TRANSIENT and (not t.startswith('flowman.') or t in FLOWS)
+    return sorted(t for t, (a, b) in diff.items() if b is None or b < (a or 0) and kept(t))
 
 
 def show(diff):
@@ -229,6 +250,8 @@ class Release:
         self.npm_due = self.state / 'release-npm'
         self.log = self.state / 'server.log'
         self.db = self.new = self.title = self.pid = self.pidfd = self.backup = None
+        self.editors = self.state.resolve() / 'packages'
+        self.new_settings = {}  # чего не было в файле настроек: допишет выкатка
         self.pages = self.state.resolve() / 'web'  # собранные клиенты: папка названа по содержимому, `current` — у работающей CRM
         self.next = None  # окружение новой сборки; прежняя возвращается со своим
         self.kept_versions = None  # миграции базы, с которыми работала прежняя сборка
@@ -301,7 +324,7 @@ class Release:
     def chosen(env):
         # Миграции разрешает сама выкатка (`allowed`): сервер, запущенный этим окружением руками, базу не меняет.
         # `current` сдвинется, а сборка должна вернуться со своей страницей: ссылка разбирается сразу.
-        env = {k: os.path.realpath(v) if k == 'CRM_WEB' else v for k, v in env.items()}
+        env = {k: os.path.realpath(v) if k in ('CRM_WEB', FLOWS_UI) else v for k, v in env.items()}
         return {k: v for k, v in env.items() if k in ('DATABASE_URL', 'PATH', 'HOME', 'LANG', 'TZ') or k != 'CRM_MIGRATE' and k.startswith(('CRM_', 'RUST_'))}
 
     def database(self, env):
@@ -318,8 +341,8 @@ class Release:
         return {**(env or self.next or self.env), 'CRM_MIGRATE': 'true', **more}
 
     def aloof(self, url, port):
-        """Окружение пробы: своя база, свой порт; HTTPS — на случайном, чтобы проверить сертификат, не мешая работающей CRM."""
-        env = self.allowed(DATABASE_URL=url, CRM_BIND=f'127.0.0.1:{port}')
+        """Окружение пробы: своя база, свой порт, сама ничего не начинает — в копии те же расписания и письма; HTTPS — на случайном, чтобы проверить сертификат, не мешая работающей CRM."""
+        env = self.allowed(DATABASE_URL=url, CRM_BIND=f'127.0.0.1:{port}', CRM_REHEARSAL='true')
         return {**env, 'CRM_HTTPS': '127.0.0.1:0'} if 'CRM_HTTPS' in env else env
 
     def settings(self):
@@ -351,37 +374,81 @@ class Release:
             raise Refused(f'web/{PINNED}: нужен полный SHA для каждой file:-зависимости web/package.json и ни для чего больше: {", ".join(wrong)}')
         return {name: self.package(Path(os.path.normpath(self.repo / 'web' / path)), pinned[name]) for name, path in linked.items()}
 
-    def package(self, sibling, sha):
+    def editor(self, tree):
+        """Папка с редактором флоу того коммита Flowman, с которым собран сервер; None — в этой сборке флоу не встроены."""
+        manifest = tree / 'server/Cargo.toml'
+        pin = re.search(r'^flowman-server = .*\brev = "([^"]*)"', manifest.read_text() if manifest.exists() else '', re.M)
+        if pin is None:
+            return None
+        if not re.fullmatch('[0-9a-f]{40}', pin[1]):
+            raise Refused('server/Cargo.toml: у flowman-server нужен полный SHA')
+        return self.package(self.repo.parent / 'flowman', pin[1], 'server/Cargo.toml', EDITOR, ('--', '--base', '/flowman/')) / 'dist'
+
+    def embed_flows(self, tree):
+        """Настройки встроенных флоу: редактор и ключ их учётных данных. Ключ в первый раз выкатка заводит сама."""
+        editor = self.editor(tree)
+        if editor is None:
+            return
+        is_kept = Path(self.args.settings).expanduser().exists()
+        if is_kept and FLOWS_UI not in self.next:
+            self.new_settings[FLOWS_UI] = str(self.editors / 'flowman')
+        self.next[FLOWS_UI] = str(editor)
+        if self.next.get(FLOWS_KEY):
+            return
+        if not is_kept:
+            return say(f'Внимание: флоу выключены — в окружении сервера нет {FLOWS_KEY} (docs/embedded-flows.md)')
+        self.next[FLOWS_KEY] = self.new_settings[FLOWS_KEY] = secrets.token_hex(32)
+
+    def save_settings(self):
+        """До запуска: ключ, которым уже что-то зашифровано, терять нельзя."""
+        if not self.new_settings:
+            return
+        path = Path(self.args.settings).expanduser()
+        old = path.read_text()
+        path.chmod(0o600)
+        with open(path, 'a') as out:
+            out.write('\n' * bool(old and not old.endswith('\n')))
+            out.write('# Встроенные флоу (docs/embedded-flows.md)\n')
+            out.writelines(f'{name}={value}\n' for name, value in self.new_settings.items())
+            out.flush()
+            os.fsync(out.fileno())
+        if FLOWS_KEY in self.new_settings:
+            say(f'Внимание: заведён ключ флоу, {FLOWS_KEY} в {path}. Его нет в копиях базы: сохранить в надёжном месте')
+
+    def package(self, sibling, sha, pinned=f'web/{PINNED}', source='.', build=()):
         """Готовый пакет — package.json и dist; собирается один раз на коммит."""
         if subprocess.run(['git', '-C', sibling, 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True).returncode:
-            raise Refused(f'в {sibling} нет закреплённого коммита {sha} (web/{PINNED}); забрать его: git -C {sibling} fetch')
+            raise Refused(f'в {sibling} нет закреплённого коммита {sha} ({pinned}); забрать его: git -C {sibling} fetch')
         if (head := git(sibling, 'rev-parse', 'HEAD')) != sha:
             count = lambda commits: git(sibling, 'rev-list', '--count', commits)
             where = f'Внимание: {sibling.name} в соседней папке на {head[:7]}'
             if behind := int(count(f'{head}..{sha}')):
-                say(f'{where}, а страница собирается с закреплённым {sha[:7]}: соседняя папка отстаёт, в ней нет закреплённых коммитов: {behind}')
+                say(f'{where}, а сборка идёт с закреплённым {sha[:7]}: соседняя папка отстаёт, в ней нет закреплённых коммитов: {behind}')
             else:
-                say(f'{where} (новых коммитов: {count(f"{sha}..{head}")}), а страница собирается с закреплённым {sha[:7]}. '
-                    f'Чтобы взять новый, вписать в web/{PINNED} и закоммитить {head}')
-        kept = self.state.resolve() / 'packages'
+                say(f'{where} (новых коммитов: {count(f"{sha}..{head}")}), а сборка идёт с закреплённым {sha[:7]}. '
+                    f'Чтобы взять новый, вписать в {pinned} и закоммитить {head}')
+        kept = self.editors
         ready = kept / f'{sibling.name}-{sha}'
         if not ready.is_dir():
             say(f'Сборка {sibling.name} {sha[:7]}')
             with tempfile.TemporaryDirectory(dir=self.state, prefix='release-package-', ignore_cleanup_errors=True) as out:
                 unpack(sibling, sha, Path(out))
-                run('npm', 'ci', '--no-audit', '--no-fund', cwd=out, what=f'зависимости {sibling.name}')
-                run('nice', '-n', '10', 'npm', 'run', 'build', cwd=out, what=f'сборка {sibling.name}')
-                if not (Path(out) / 'dist').is_dir():
+                work = Path(out) / source
+                run('npm', 'ci', '--no-audit', '--no-fund', cwd=work, what=f'зависимости {sibling.name}')
+                run('nice', '-n', '10', 'npm', 'run', 'build', *build, cwd=work, what=f'сборка {sibling.name}')
+                if not (work / 'dist').is_dir():
                     raise Refused(f'сборка {sibling.name} не дала dist')
                 partial = kept / f'{ready.name}.partial'
                 shutil.rmtree(partial, ignore_errors=True)
-                shutil.copytree(Path(out) / 'dist', partial / 'dist')
-                shutil.copy(Path(out) / 'package.json', partial)
+                shutil.copytree(work / 'dist', partial / 'dist')
+                shutil.copy(work / 'package.json', partial)
                 partial.rename(ready)
         os.utime(ready)  # хранятся те, что нужны были последними
         versions = [p for p in kept.iterdir() if re.fullmatch(re.escape(sibling.name) + '-[0-9a-f]{40}', p.name)]
+        used = self.env.get(FLOWS_UI, '')  # с этим редактором вернётся прежняя сборка
         for old in sorted(versions, key=lambda p: p.stat().st_mtime_ns)[:-PACKAGES_KEPT]:
-            shutil.rmtree(old)
+            if not used.startswith(f'{old}/'):
+                shutil.rmtree(old)
         return ready
 
     @staticmethod
@@ -437,18 +504,26 @@ class Release:
     def keep_page(self):
         """CRM работает с новой страницей: на неё указывает `current` — для запуска службой. Остаются она и прежняя: из неё сервер
         отдаёт части открытым вкладкам. Страница та же — та же и прежняя."""
+        self.point(self.editors / 'flowman', (self.next or self.env).get(FLOWS_UI, ''))
         page = Path((self.next or self.env).get('CRM_WEB', ''))
         if page.parent != self.pages or not re.fullmatch(r'[0-9a-f]{16}', page.name) or not page.is_dir():
             return
-        link = self.pages / '.current'
-        link.unlink(missing_ok=True)
-        link.symlink_to(page.name)
-        os.replace(link, self.pages / 'current')
+        self.point(self.pages / 'current', page)
         if str(page) == self.env.get('CRM_WEB'):
             return
         for old in self.pages.iterdir():
             if re.fullmatch(r'[0-9a-f]{16}', old.name) and str(old) not in (str(page), self.env.get('CRM_WEB')):
                 shutil.rmtree(old)
+
+    @staticmethod
+    def point(link, target):
+        """Ссылка для запуска службой — на то, с чем CRM работает сейчас."""
+        if not str(target).startswith(f'{link.parent}/'):
+            return
+        fresh = link.with_name(f'.{link.name}')
+        fresh.unlink(missing_ok=True)
+        fresh.symlink_to(os.path.relpath(target, link.parent))
+        os.replace(fresh, link)
 
     def build(self, tree):
         env = {**os.environ, 'CARGO_BUILD_JOBS': str(self.args.jobs)}
@@ -492,6 +567,8 @@ class Release:
                 raise Refused(f'на копии базы новая сборка не запустилась; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
             if status(free, '/') != 200:
                 raise Refused('новая сборка не отдаёт страницу CRM')
+            if flows_work(free) is False:
+                raise Refused(f'на копии базы не запустились флоу; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
             versions = copy.versions()
             added = sorted(set(versions) - set(self.db.versions()))
             diff = changes(before, copy.counts())
@@ -592,6 +669,8 @@ class Release:
         show(diff)
         if (port := self.https_port()) and status(port, scheme='https') != 401:
             say(f'Внимание: HTTPS на порту {port} не отвечает')
+        if flows_work(self.args.port) is False:
+            say(f'Внимание: флоу не работают, причина — в {self.log}')
         if unexpected := set(lost(diff)) - set(expected_loss):
             raise Refused(f'строк стало меньше, чем на пробе: {", ".join(sorted(unexpected))}; копия — {self.backup}')
         if versions != expected_versions:
@@ -740,6 +819,8 @@ class Release:
         try:
             if not answers(free, process, self.args.wait * PATIENCE):
                 raise Refused(f'на этой копии сервер не запустился; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
+            if flows_work(free) is False:  # данные CRM важнее
+                say(f'Внимание: на этой копии флоу не работают, причина — в {log}. Часто это другой {FLOWS_KEY}: нужен тот, что был при копии')
         finally:
             process.kill()
             process.wait()
@@ -852,6 +933,7 @@ class Release:
             self.started = True
             self.client()
         self.next['CRM_WEB'] = self.build_client(tree, sha)
+        self.embed_flows(tree)
         same = self.next == self.env and not (self.pid and self.certificate_changed())
         if same and sha == self.main and self.pid and digest(built) == digest(f'/proc/{self.pid}/exe'):
             if self.args.command == 'deploy':
@@ -874,6 +956,7 @@ class Release:
         if same and self.pid and digest(self.binary) == digest(f'/proc/{self.pid}/exe'):
             self.keep_page()
             return say(f'Сервер и страница в {sha[:7]} не изменились: CRM не перезапускалась')
+        self.save_settings()
         self.restart(*expected)
         ahead = subprocess.run(['git', '-C', self.repo, 'rev-list', '--count', 'origin/main..main'], capture_output=True, text=True).stdout.strip()
         say(f'Готово. На GitHub не отправлено коммитов: {ahead or "неизвестно"}. Записать в память: {sha[:7]}, копия {self.backup or "не нужна"}')

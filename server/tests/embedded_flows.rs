@@ -1,0 +1,314 @@
+//! Встроенный Flowman (MC-84, `docs/embedded-flows.md`): кого пускает, где живёт и что без него. Движок проверен у себя.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use mycrm_server::embedded_flows::{Flows, Start, with_flows};
+use mycrm_server::health::Health;
+use mycrm_server::triggers::TIME_LIMIT;
+use mycrm_server::{AppState, app, auth};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tower::ServiceExt;
+
+#[global_allocator]
+static ALLOCATOR: flowman_server::Counting = flowman_server::Counting;
+
+const KEY: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+const OTHER_KEY: &str = "0202020202020202020202020202020202020202020202020202020202020202";
+const USUAL: Start = Start { may_migrate: true, is_rehearsal: false };
+const EDITOR: &str = "editor()";
+
+/// `root` — администратор, `dana` — нет.
+struct Crm {
+    app: Router,
+    flows: Flows,
+    db: PgPool,
+}
+
+struct Answer {
+    status: u16,
+    headers: axum::http::HeaderMap,
+    text: String,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or_else(|_| panic!("{} {}", self.status, self.text))
+    }
+}
+
+/// Собранный редактор.
+fn editor() -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("flows-editor-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), "the editor of flows").unwrap();
+    std::fs::write(dir.join("assets/app.js"), EDITOR.repeat(500)).unwrap();
+    dir
+}
+
+async fn address(db: &PgPool) -> String {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(db).await.unwrap();
+    format!("{}/{database}", url.rsplit_once('/').unwrap().0)
+}
+
+async fn start(db: &PgPool, key: Option<&str>, start: Start) -> Crm {
+    let (url, ui) = (address(db).await, editor().display().to_string());
+    let var = |name: &str| match name {
+        "DATABASE_URL" => Some(url.clone()),
+        "CRM_FLOWS_KEY" => key.map(str::to_owned),
+        "CRM_FLOWS_UI" => Some(ui.clone()),
+        "CRM_FLOWS_DATABASE_MAX_OPEN_CONNS" => Some("5".to_owned()),
+        _ => None,
+    };
+    let flows = Flows::start(db, start, var).await;
+    let state = AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Health::with_flows(flows.work()) };
+    Crm { app: with_flows(app(state), flows.clone()), flows, db: db.clone() }
+}
+
+impl Crm {
+    /// Cookie нового пользователя.
+    async fn person(&self, name: &str) -> String {
+        let mut tx = self.db.begin().await.unwrap();
+        sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+        let id: String = sqlx::query_scalar("INSERT INTO crm.app_user (name, username, is_admin) VALUES ($1, $1, $1 = 'root') RETURNING id::text")
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        format!("{}={}", auth::SESSION_COOKIE, auth::create_session(&self.db, &id).await.unwrap())
+    }
+
+    async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Answer {
+        let mut request = Request::builder().method(method).uri(path).header("host", "localhost").header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request.body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000))));
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let (status, headers) = (response.status().as_u16(), response.headers().clone());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        Answer { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
+    }
+
+    async fn get(&self, path: &str, cookie: &str) -> Answer {
+        self.send("GET", path, &[("cookie", cookie)], None).await
+    }
+
+    async fn number(&self, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&self.db).await.unwrap()
+    }
+
+    /// Ждёт, пока запрос не даст больше `than`.
+    async fn more(&self, sql: &'static str, than: i64) {
+        let wait = async {
+            while self.number(sql).await <= than {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), wait).await.unwrap_or_else(|_| panic!("nothing new: {sql}"));
+    }
+}
+
+fn flow(name: &str) -> Value {
+    json!({"display_name": name, "api_name": name, "flow_type": "webhook", "status": "Active",
+           "definition": {"document": {"dsl": "1.0.0", "namespace": "default", "name": "test", "version": "1.0.0"}, "do": [{"a": {"set": {"x": 1}}}]}})
+}
+
+const DONE: &str = "SELECT count(*) FROM flowman.executions WHERE status = 'completed'";
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn only_administrators_work_with_flows(db: PgPool) {
+    let crm = start(&db, Some(KEY), USUAL).await;
+    let (root, dana) = (crm.person("root").await, crm.person("dana").await);
+    assert_eq!(crm.get("/flowman/", &root).await.text, "the editor of flows");
+    assert_eq!(crm.get("/flowman/", &dana).await.status, 403);
+    let guest = crm.send("GET", "/flowman/", &[], None).await;
+    assert_eq!((guest.status, &guest.headers["location"]), (303, &"/".parse().unwrap()));
+    assert_eq!(crm.send("GET", "/flowman/api/flows", &[], None).await.status, 401);
+
+    let made = crm.send("POST", "/flowman/api/flows", &[("cookie", &root), ("sec-fetch-site", "same-origin")], Some(flow("first"))).await;
+    assert!(made.status < 300, "{} {}", made.status, made.text);
+    let refused = crm.send("POST", "/flowman/api/flows", &[("cookie", &dana)], Some(flow("second"))).await;
+    assert_eq!(refused.status, 403);
+    // Страница чужого сайта с cookie администратора.
+    for site in ["cross-site", "same-site"] {
+        let foreign = crm.send("POST", "/flowman/api/flows", &[("cookie", &root), ("sec-fetch-site", site)], Some(flow("second"))).await;
+        assert_eq!(foreign.status, 403, "{site}");
+    }
+    let owner: (String, String) = sqlx::query_as("SELECT u.host_id, c.username FROM flowman.flows f JOIN flowman.users u ON u.id = f.owner_id JOIN crm.app_user c ON c.id = u.host_id").fetch_one(&db).await.unwrap();
+    assert_eq!(owner.1, "root", "{owner:?}");
+
+    // Webhook — без входа: адрес и есть право.
+    let webhook = format!("/flowman/webhook/{}", made.json()["webhook_id"].as_str().unwrap());
+    let called = crm.send("POST", &webhook, &[], Some(json!({}))).await;
+    assert!(called.status < 300 && called.headers.contains_key("x-request-id"), "{} {}", called.status, called.text);
+    crm.more(DONE, 0).await;
+
+    // Право отняли — флоу закрыты сразу, а сам флоу работает.
+    sqlx::raw_sql(
+        "SELECT set_config('crm.user_id', crm.system_user_id(), true);
+         UPDATE crm.app_user SET is_admin = true WHERE username = 'dana'; UPDATE crm.app_user SET is_admin = false WHERE username = 'root'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!((crm.get("/flowman/api/flows", &root).await.status, crm.get("/flowman/api/flows", &dana).await.status), (403, 200));
+    let done = crm.number(DONE).await;
+    crm.send("POST", &webhook, &[], Some(json!({}))).await;
+    crm.more(DONE, done).await;
+    crm.flows.stop().await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn programs_use_the_token_of_an_administrator(db: PgPool) {
+    let crm = start(&db, Some(KEY), USUAL).await;
+    let mut tokens: Vec<(String, String)> = Vec::new();
+    for name in ["root", "dana"] {
+        let cookie = crm.person(name).await;
+        let id = crm.get("/api/me", &cookie).await.json()["id"].as_str().unwrap().to_owned();
+        let made = crm.send("POST", &format!("/api/users/{id}/tokens"), &[("cookie", tokens.first().map_or(&cookie, |(root, _)| root))], Some(json!({"name": "agent", "expires_in_days": 1}))).await;
+        assert!(made.status < 300, "{} {}", made.status, made.text);
+        tokens.push((cookie, format!("Bearer {}", made.json()["token"].as_str().unwrap())));
+    }
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let ask = async |headers: &[(&str, &str)]| {
+        let mut all = vec![("accept", "application/json, text/event-stream")];
+        all.extend(headers);
+        crm.send("POST", "/flowman/mcp", &all, Some(hello.clone())).await.status
+    };
+    let (root, dana) = (&tokens[0], &tokens[1]);
+    assert!(![401, 403].contains(&ask(&[("authorization", &root.1)]).await));
+    assert_eq!(ask(&[("authorization", &dana.1)]).await, 403);
+    assert_eq!(ask(&[("authorization", "Bearer mcrm_unknown")]).await, 401);
+    assert_eq!(ask(&[("cookie", &root.0)]).await, 401);
+    // И наоборот: токен редактора не открывает, даже рядом с сессией.
+    assert_eq!(crm.send("GET", "/flowman/api/flows", &[("authorization", &root.1)], None).await.status, 401);
+    assert_eq!(crm.send("GET", "/flowman/api/flows", &[("cookie", &root.0), ("authorization", &root.1)], None).await.status, 401);
+    crm.flows.stop().await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn flows_have_their_own_place(db: PgPool) {
+    let crm_tables = "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('flowman', 'pg_catalog', 'information_schema')";
+    let before: i64 = sqlx::query_scalar(crm_tables).fetch_one(&db).await.unwrap();
+    let crm = start(&db, Some(KEY), USUAL).await;
+    let root = crm.person("root").await;
+    assert_eq!(crm.number(crm_tables).await, before);
+    assert!(crm.number("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'flowman'").await > 10);
+
+    // Адреса CRM остались ей, и слои у каждой программы свои.
+    let me = crm.get("/api/me", &root).await;
+    assert_eq!((me.json()["flows"].clone(), &me.headers["content-security-policy"]), (json!(true), &"default-src 'none'; frame-ancestors 'none'".parse().unwrap()));
+    let page = crm.get("/flowman/flows/1", &root).await;
+    assert_eq!(page.text, "the editor of flows");
+    assert!(page.headers["content-security-policy"].to_str().unwrap().contains("script-src 'self'"));
+    assert_eq!(crm.get("/flowman", &root).await.headers["location"], "/flowman/");
+    assert_eq!(crm.get("/flowman-connection", &root).await.status, 404);
+
+    let plain = crm.get("/flowman/assets/app.js", &root).await;
+    let packed = crm.send("GET", "/flowman/assets/app.js", &[("cookie", &root), ("accept-encoding", "gzip")], None).await;
+    assert_eq!((plain.text.len(), &packed.headers["content-encoding"]), (EDITOR.len() * 500, &"gzip".parse().unwrap()));
+    assert!(packed.text.len() < 1000 && packed.headers["cache-control"].to_str().unwrap().contains("immutable"));
+    crm.flows.stop().await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_crm_works_without_flows(db: PgPool) {
+    let expect = async |crm: Crm, cookie: &str, flows: Value, why: &str| {
+        let me = crm.get("/api/me", cookie).await;
+        assert_eq!((me.status, me.json()["flows"].clone()), (200, flows.clone()));
+        let health = crm.get("/api/health", "").await.json();
+        assert_eq!((&health["database"], &health["flows"]), (&json!(true), &flows));
+        let page = crm.get("/flowman/", cookie).await;
+        assert!(page.status == 503 && page.text.contains(why), "{} {}", page.status, page.text);
+        crm.flows.stop().await;
+    };
+    let crm = start(&db, None, USUAL).await;
+    let root = crm.person("root").await;
+    expect(crm, &root, Value::Null, "CRM_FLOWS_KEY").await;
+    // Новые таблицы заводит только выкатка.
+    let crm = start(&db, Some(KEY), Start { may_migrate: false, is_rehearsal: false }).await;
+    assert_eq!(crm.number("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'flowman'").await, 0);
+    expect(crm, &root, json!(false), "log").await;
+    expect(start(&db, Some("not a key"), USUAL).await, &root, json!(false), "log").await;
+
+    let crm = start(&db, Some(KEY), USUAL).await;
+    let kept = json!({"name": "secret", "type": "apiKey", "content": {"api_key": "made up"}});
+    let made = crm.send("POST", "/flowman/api/credentials", &[("cookie", &root)], Some(kept)).await;
+    assert!(made.status < 300, "{} {}", made.status, made.text);
+    crm.flows.stop().await;
+    // Ключ потеряли или подменили: учётные данные флоу им не открыть.
+    expect(start(&db, Some(OTHER_KEY), USUAL).await, &root, json!(false), "log").await;
+}
+
+/// Настоящая программа: проба на копии ничего не начинает, а остановка ждёт начатый запуск.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_program_runs_flows_and_a_rehearsal_does_not(db: PgPool) {
+    let crm = start(&db, Some(KEY), USUAL).await;
+    let root = crm.person("root").await;
+    crm.flows.stop().await;
+    let url = address(&db).await;
+    let ui = editor();
+    let run = async |rehearsal: &str| {
+        let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_mycrm-server"))
+            .env_remove("CRM_MIGRATE")
+            .env_remove("RUST_MIN_STACK")
+            .envs([("DATABASE_URL", url.as_str()), ("CRM_BIND", "127.0.0.1:0"), ("RUST_LOG", "info"), ("NO_COLOR", "1")])
+            .envs([("CRM_FLOWS_KEY", KEY), ("CRM_FLOWS_UI", ui.to_str().unwrap()), ("CRM_REHEARSAL", rehearsal)])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(server.stdout.take().unwrap()).lines();
+        let address = loop {
+            let line = log.next_line().await.unwrap().expect("the server did not start");
+            if let Some((_, address)) = line.split_once("listening on http://") {
+                break address.trim().to_string();
+            }
+        };
+        tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
+        (server, address)
+    };
+    let ask = async |address: &str, method: &str, path: &str, body: &str| {
+        let request = format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\ncookie: {root}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut answer).await.unwrap();
+        answer
+    };
+    let stop = async |mut server: tokio::process::Child| {
+        assert!(Command::new("kill").arg("-TERM").arg(server.id().unwrap().to_string()).status().unwrap().success());
+        tokio::time::timeout(Duration::from_secs(30), server.wait()).await.expect("the server does not stop").unwrap()
+    };
+
+    let (server, address) = run("false").await;
+    let mut often = flow("often");
+    often["flow_type"] = json!("scheduled");
+    often["definition"]["schedule"] = json!({"every": {"seconds": 1}});
+    let made = ask(&address, "POST", "/flowman/api/flows", &often.to_string()).await;
+    assert!(made.starts_with("HTTP/1.1 20"), "{made}");
+    crm.more(DONE, 0).await;
+    assert!(stop(server).await.success());
+
+    let all = "SELECT count(*) FROM flowman.executions";
+    let before = crm.number(all).await;
+    let (server, address) = run("true").await;
+    assert!(ask(&address, "GET", "/flowman/api/flows", "").await.starts_with("HTTP/1.1 200"));
+    // Расписание успело бы сработать дважды.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(crm.number(all).await, before);
+    assert!(stop(server).await.success());
+}

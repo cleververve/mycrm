@@ -1,4 +1,4 @@
-//! Жив ли сервер (MC-82, `docs/server-log.md`): ответила ли база и работает ли фоновый работник.
+//! Жив ли сервер (MC-82, `docs/server-log.md`): ответила ли база, работают ли фоновый работник и флоу.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -27,9 +27,19 @@ pub struct Health {
     passed: Arc<Mutex<Option<Instant>>>,
     /// Когда спрашивали базу и ответила ли она.
     asked: Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>,
+    /// Запустились ли флоу; `None` — они выключены.
+    flows: Option<bool>,
 }
 
 impl Health {
+    pub fn with_flows(flows: Option<bool>) -> Self {
+        Self { flows, ..Self::default() }
+    }
+
+    pub(crate) fn flows(&self) -> Option<bool> {
+        self.flows
+    }
+
     pub(crate) fn worker_passed(&self) {
         *self.passed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     }
@@ -70,13 +80,14 @@ impl Health {
     }
 }
 
-/// `GET /api/health` — `{"ok", "database", "worker"}`, 200 или 503. Без входа, поэтому ни версии, ни причин.
+/// `GET /api/health` — `{"ok", "database", "worker", "flows"}`, 200 или 503; `flows` — `null`, когда они выключены. Без входа, поэтому ни версии, ни причин.
 pub async fn show(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     let database = state.health.database(&state.db).await;
     let worker = state.health.worker();
-    let ok = database && worker;
+    let flows = state.health.flows();
+    let ok = database && worker && flows != Some(false);
     let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
-    (status, Json(json!({ "ok": ok, "database": database, "worker": worker })))
+    (status, Json(json!({ "ok": ok, "database": database, "worker": worker, "flows": flows })))
 }
 
 #[cfg(test)]
