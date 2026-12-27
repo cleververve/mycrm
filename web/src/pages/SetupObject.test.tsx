@@ -261,8 +261,8 @@ describe('SetupObject: the fields', () => {
 describe('SetupObject: the flows', () => {
   it('are shown for an object with records of its own, not for users', async () => {
     await open(invoice('private'));
-    screen.getByRole('heading', { name: 'Flows' });
-    expect(mocks.listFlows).toHaveBeenCalledWith('invoice', expect.any(AbortSignal));
+    await screen.findByRole('heading', { name: 'Flows' });
+    await vi.waitFor(() => expect(mocks.listFlows).toHaveBeenCalledWith('invoice', expect.any(AbortSignal)));
     cleanup();
     mocks.listFlows.mockClear();
     mocks.describe.mockResolvedValue({ ...invoice('private'), name: 'app_user', label: 'User' });

@@ -153,3 +153,30 @@ async fn https_is_served_and_plain_http_is_sent_there() {
     stop.send(()).unwrap();
     soon(served).await.unwrap();
 }
+
+#[tokio::test]
+async fn an_open_page_still_gets_the_parts_of_its_build() {
+    let builds = folder("builds");
+    for (build, file) in [("0123456789abcdef", "old.js"), ("fedcba9876543210", "new.js"), ("0123456789abcdef.partial", "half.js"), ("notes", "other.js")] {
+        std::fs::create_dir_all(builds.join(build).join("assets")).unwrap();
+        for (name, text) in [("index.html".to_string(), build), (format!("assets/{file}"), file), ("assets/same.js".into(), build)] {
+            std::fs::write(builds.join(build).join(name), text).unwrap();
+        }
+    }
+    // Служба запускает CRM по ссылке, выкатка — по самой папке.
+    std::os::unix::fs::symlink("fedcba9876543210", builds.join("current")).unwrap();
+    for start in ["current", "fedcba9876543210"] {
+        let app = with_client(api(), Client::load(&builds.join(start)).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
+        let ask = async |path: &str| ask(TcpStream::connect(address).await.unwrap(), &format!("GET {path} HTTP/1.1")).await;
+        for (path, text) in [("/", "fedcba9876543210"), ("/assets/new.js", "new.js"), ("/assets/old.js", "old.js"), ("/assets/same.js", "fedcba9876543210")] {
+            let (head, body) = ask(path).await;
+            assert!(head.starts_with("http/1.1 200") && body.contains(text), "{start} {path}: {head} {body}");
+        }
+        for path in ["/assets/half.js", "/assets/other.js"] {
+            assert!(ask(path).await.0.starts_with("http/1.1 404"), "{start} {path}");
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! Страница CRM и HTTPS (MC-56, `docs/https.md`): собранный клиент (`npm run build` в `web/`) и шифрованный вход.
 //!
-//! Клиент читается в память при запуске: сервер отдаёт ровно ту сборку, с которой его выпустили, а путь из запроса до файлов не
+//! Клиент читается в память при запуске: сервер отдаёт ту сборку, с которой его выпустили, и части прежней, а путь из запроса до файлов не
 //! доходит.
 
 use std::collections::HashMap;
@@ -54,7 +54,25 @@ struct File {
 pub struct Client(HashMap<String, File>);
 
 impl Client {
+    /// Вместе с частями прежней сборки: у открытой вкладки она, и страницы, которых в ней ещё не открывали, просит оттуда. Папки сборок
+    /// названы по содержимому и лежат рядом — так их держит выкатка (`release.py`).
     pub fn load(dir: &Path) -> io::Result<Self> {
+        let mut client = Self::read(dir)?;
+        let dir = dir.canonicalize()?;
+        for entry in dir.parent().map(std::fs::read_dir).transpose()?.into_iter().flatten() {
+            let path = entry?.path();
+            let build = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+            // Сборку могут убирать прямо сейчас: без неё страница работает.
+            if let (true, Ok(before)) = (build && path != dir, Self::read(&path)) {
+                for (name, file) in before.0.into_iter().filter(|(name, _)| name.starts_with("assets/")) {
+                    client.0.entry(name).or_insert(file);
+                }
+            }
+        }
+        Ok(client)
+    }
+
+    fn read(dir: &Path) -> io::Result<Self> {
         let mut files = HashMap::new();
         let mut folders = vec![dir.to_path_buf()];
         while let Some(folder) = folders.pop() {
@@ -83,7 +101,7 @@ impl Client {
             return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET, HEAD")]).into_response();
         }
         let path = request.uri().path().trim_start_matches('/');
-        // Адреса страниц разбирает сам клиент; а файла прежней сборки больше нет, и страница вместо него сбила бы с толку.
+        // Адреса страниц разбирает сам клиент; а файла давней сборки больше нет, и страница вместо него сбила бы с толку.
         let name = if self.0.contains_key(path) { path } else { INDEX };
         if name == INDEX && path.starts_with("assets/") {
             return StatusCode::NOT_FOUND.into_response();

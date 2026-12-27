@@ -101,5 +101,5 @@ test('an answer that did not arrive sends the reader to the list', async () => {
   await to();
   fireEvent.click(screen.getByRole('button', { name: 'Send' }));
   await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('see below whether the letter was sent'));
-  expect(mocks.invoiceEmail).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(mocks.invoiceEmail).toHaveBeenCalledTimes(2));
 });

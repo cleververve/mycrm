@@ -292,6 +292,7 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
                   object="app_user"
                   value={draft.ignored_user?.id ?? ''}
                   displayName={draft.ignored_user?.name}
+                  fieldLabel={t('Ignore changes made by')}
                   invalid={problems.ignored_user_id !== undefined}
                   describedBy={problems.ignored_user_id === undefined ? 'flow-ignored-hint' : 'flow-ignored-hint flow-ignored_user_id-error'}
                   onChange={(id, name) => patch('ignored_user_id', { ignored_user: id === '' ? null : { id, name } })}

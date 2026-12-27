@@ -1186,7 +1186,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-28] Make the lookup field usable with a screen reader [RESOLVED as of 2026-12-27]
-- Status: done, MC-76: `LookupInput` points to the active option, scrolls to it, says its status, keeps its `id` on the chip and names the button “Clear <field>”; the lookups in conditions (`ConditionsEditor`) and flows (`FlowPage`) do not pass `fieldLabel` yet, so there it is still “Clear”
+- Status: done, MC-76: `LookupInput` points to the active option, scrolls to it, says its status, keeps its `id` on the chip and names the button “Clear <field>”
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/components/LookupInput.tsx:77-101, 116-180

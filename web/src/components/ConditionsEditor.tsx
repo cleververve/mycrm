@@ -359,6 +359,7 @@ function ConditionValue({ id, field, operator, item, model, names, onNames, onCh
             object={field.references ?? ''}
             value={text}
             displayName={names[text]?.name}
+            fieldLabel={field.label}
             invalid={false}
             onChange={(recordId, name) => {
               if (recordId !== '') onNames({ [recordId]: { name, object: field.references ?? '' } });
