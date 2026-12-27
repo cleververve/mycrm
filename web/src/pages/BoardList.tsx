@@ -10,6 +10,7 @@ import { onDemand } from '../components/onDemand';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
 import { CLOSED_DAYS, MAX_CARD_FIELDS, cardFields, columnFields, hiddenText, laneFields } from '../lib/board';
+import { currencyColumns } from '../lib/currencies';
 import { NO_FILTER, filterKey, filterRecordIds, parseFilterParam } from '../lib/filters';
 import { t } from '../lib/i18n';
 import { canSort, isRelated, usableSort } from '../lib/relatedFields';
@@ -42,10 +43,11 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   const usedKey = filterKey(used.filter);
   // Вместе с поиском фильтр сменило «назад» или ссылка: набора нет, ждать нечего.
   if (used.q !== q || (filterText === settled && usedKey !== filterText)) setUsed({ filter: listed, q });
+  const include = [...new Set(currencyColumns(describe, describe.fields.filter((f) => board.fields.includes(f.name)), available))];
   const query = useMemo(
-    () => listQuery({ view: { id: view.id }, sort, include: [], q, filter: used.filter }),
+    () => listQuery({ view: { id: view.id }, sort, include, q, filter: used.filter }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [view.id, sort, usedKey, q],
+    [view.id, sort, usedKey, q, include.join()],
   );
 
   const [version, setVersion] = useState(0);

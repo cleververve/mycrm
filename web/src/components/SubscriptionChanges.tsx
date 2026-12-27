@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 
 import { api } from '../api';
 import { useAsync } from '../hooks';
-import { QUOTE_OBJECT, amount, money } from '../lib/quoteLines';
+import { QUOTE_OBJECT, amount, money, quantityText } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { t } from '../lib/i18n';
 import { formatDate } from '../lib/fields';
@@ -31,7 +31,7 @@ export function SubscriptionChanges({ id, currency }: { id: string; currency: un
             <tr key={change.version}>
               <td>{formatDate(change.changed_on)}</td>
               <td>{change.quote_id && <Link to={`/o/${QUOTE_OBJECT}/${change.quote_id}`}>{change.quote}</Link>}</td>
-              <td className="number">{change.quantity !== null && Number(change.quantity)}</td>
+              <td className="number">{quantityText(change.quantity)}</td>
               <td className="number">{amount(change.unit_price, currency)}</td>
               <td className="number">{amount(change.period_total, currency)}</td>
               <td className="number">{money(change.amount, currency)}</td>

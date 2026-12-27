@@ -2621,6 +2621,11 @@ fieldset.events > label {
   margin: 0;
 }
 
+/* О чём отмеченное — под кнопками во всю ширину. */
+.send-many .form-actions > p.hint {
+  flex-basis: 100%;
+}
+
 /* Причина отказа не сжимается в столбик по слову: на узком экране таблица прокручивается. */
 .overdue-list td > :is(div.hint:not(.record-kind), .email-problem) {
   min-width: 14em;

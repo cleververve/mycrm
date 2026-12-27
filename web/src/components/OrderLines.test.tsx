@@ -55,6 +55,15 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+it('groups the digits of the quantities', async () => {
+  mocks.describe.mockResolvedValue({ name: 'order_line', fields: fields(true) });
+  lines([row('1', { quantity: 1200, fulfilled_quantity: 1000.5, status: 'In progress' }), row('2', { quantity: 0 })]);
+  await show();
+  const cells = [...screen.getByText('Seat').closest('tr')!.cells].map((cell) => cell.textContent);
+  expect(cells.slice(2, 4)).toEqual(['1,000.5', '1,200']);
+  expect([...screen.getByText('Support').closest('tr')!.cells].map((cell) => cell.textContent).slice(2, 4)).toEqual(['', '']);
+});
+
 it('keeps what is typed when the lines cannot be read again', async () => {
   function Host() {
     const [version, setVersion] = useState(0);

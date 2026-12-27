@@ -37,6 +37,7 @@ import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { gridLocaleText } from '../lib/gridLocale';
 import { defaultBoard, parseBoardParam, usableBoard } from '../lib/board';
+import { currencyColumns } from '../lib/currencies';
 import { clashingFields, describeFor, lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
 import {
@@ -256,7 +257,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const sort = usableSort(url.sort, available, objects);
   const { columns: visible } = url;
   // Поля связанных записей запрашиваются, только когда показаны; от порядка колонок запрос не зависит.
-  const include = useMemo(() => visible.filter(isRelated).sort(), [visible]);
+  const include = useMemo(() => {
+    const shownFields = available.filter((f) => visible.includes(f.name));
+    return [...new Set([...visible.filter(isRelated), ...currencyColumns(describe, shownFields, available)])].sort();
+  }, [describe, available, visible]);
   const { pagination, setPagination } = url;
   const listKey = `${sort} ${filterKey(listedFilter)}`;
   // На новый порядок или фильтр грид просит первую страницу ещё до этого эффекта, а страница уже названа в адресе: вернулись на третью.
@@ -555,7 +559,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   );
   const columns = useMemo(() => {
     const built = buildColumns(
-      object,
+      describe,
       ordered,
       names ?? {},
       model,
@@ -565,7 +569,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       editing,
     );
     return editing ? [MARKER_COLUMN, ...built] : built;
-  }, [object, ordered, names, model, objects, mode, available, editing]);
+  }, [describe, ordered, names, model, objects, mode, available, editing]);
   const slotProps = useMemo(
     () => ({ columnsManagement: { groups: fieldGroups(describe, available) } }),
     [describe, available],

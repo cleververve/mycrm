@@ -7,7 +7,7 @@ import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
 import { inSentence, t } from '../lib/i18n';
 import { UNCHOSEN } from '../lib/lookup';
-import { QUOTE_OBJECT, money, termName } from '../lib/quoteLines';
+import { QUOTE_OBJECT, money, quantityText, termName } from '../lib/quoteLines';
 import {
   ACCOUNT_OBJECT,
   ACTIONS,
@@ -163,7 +163,7 @@ export function AccountSubscriptions() {
                       )}
                     </td>
                     <td>{names[String(row.product_id)]?.name}</td>
-                    <td className="number">{row.quantity != null && Number(row.quantity)}</td>
+                    <td className="number">{quantityText(row.quantity)}</td>
                     <td className="number">
                       {money(row.unit_price, row.currency)}
                       {row.unit_price != null && row.billing_period != null && (

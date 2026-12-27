@@ -3,6 +3,7 @@
 import { ApiError } from '../api';
 import type { CalculateRequest, ListFilter, NameMap, OfferedComponent, OfferedEntry, OfferedProduct, QuoteCalculation, RecordData, RuleMessage } from '../api';
 import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type AttributeDraft } from './attributes';
+import { currencyDigits } from './currencies';
 import { known, locale, msg, t } from './i18n';
 
 export const QUOTE_OBJECT = 'quote';
@@ -593,14 +594,14 @@ export function entryFilter(pricebook: string, unavailable: { products: string[]
 
 /** Значение, которое строка получит вместо набранного: его поставило правило или триггер. Пусто — всё как набрано. */
 export function correction(typed: string, calculated: unknown): string {
-  return calculated === null || calculated === undefined || typed.trim() === '' || equal(typed, text(calculated)) ? '' : String(Number(calculated));
+  return calculated === null || calculated === undefined || typed.trim() === '' || equal(typed, text(calculated)) ? '' : quantityText(calculated);
 }
 
 /** Чем строка меняет подписку: «Increase, was 9 × 900.00»; у новой продажи — пусто. */
 export function describeChange(line: RecordData | undefined, currency?: unknown): string {
   const kind = text(line?.change_type);
   if (!line || kind === '' || kind === 'New') return '';
-  const was = [text(line.prior_quantity) && String(Number(line.prior_quantity)), amount(line.prior_price, currency)].filter(Boolean);
+  const was = [quantityText(line.prior_quantity), amount(line.prior_price, currency)].filter(Boolean);
   return was.length > 0 ? t('{kind}, was {was}', { kind: termName(kind), was: was.join(' × ') }) : termName(kind);
 }
 
@@ -642,27 +643,26 @@ export function withKept<T>(old: T, next: T): T {
 
 const formats = new Map<string, Intl.NumberFormat>();
 
-/** Не меньше знаков, чем принято у валюты (у евро два, у иены ни одного), а у цены за единицу — сколько есть. */
-function moneyFormat(currency: string): Intl.NumberFormat {
+/** Число на языке пользователя. Текст идёт в формат текстом: переход к числу стёр бы последние цифры длинного. */
+function shownNumber(value: unknown, least: number, most: number): string {
+  if (value === null || value === undefined || value === '') return '';
   const language = locale();
-  const key = `${language} ${currency}`;
+  const key = `${language} ${least} ${most}`;
   let format = formats.get(key);
   if (!format) {
-    let digits = 2;
-    try {
-      digits = new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? digits;
-    } catch {
-      // Валюту завёл администратор, и её код — не из трёх букв.
-    }
-    format = new Intl.NumberFormat(language, { minimumFractionDigits: digits, maximumFractionDigits: 6 });
+    format = new Intl.NumberFormat(language, { minimumFractionDigits: least, maximumFractionDigits: most });
     formats.set(key, format);
   }
-  return format;
+  return format.format(value as number);
 }
+
+/** Количество — без лишних нулей. Знаков у него в базе не больше четырёх, остальное — погрешность сложения. */
+export const quantityText = (value: unknown): string => shownNumber(value, 0, 6);
 
 /** Сумма или цена в `currency` без её кода — для таблиц, где валюта одна; вид чисел — как в карточках и списках. */
 export function amount(value: unknown, currency?: unknown): string {
-  return value === null || value === undefined || value === '' ? '' : moneyFormat(text(currency)).format(Number(value));
+  // Не меньше знаков, чем принято у валюты (у евро два, у иены ни одного), а у цены за единицу — сколько есть.
+  return shownNumber(value, currencyDigits(text(currency)), 6);
 }
 
 /** То же с кодом валюты. */

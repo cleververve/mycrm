@@ -4,7 +4,7 @@ import { ApiError, type LineAttribute, type LineUsage, type PriceStep, type Reco
 import { attributeText, sameAttribute } from '../lib/attributes';
 import { formatDate } from '../lib/fields';
 import { t } from '../lib/i18n';
-import { amount, correction, derivedHint, describeChange, surprising, termName, type DiscountKind, type LineDraft, type TermKind } from '../lib/quoteLines';
+import { amount, correction, derivedHint, describeChange, quantityText, surprising, termName, type DiscountKind, type LineDraft, type TermKind } from '../lib/quoteLines';
 import { AttributeInput } from './AttributeInput';
 import { UsageTermsEditor } from './Usage';
 
@@ -200,10 +200,10 @@ export const QuoteLineRow = memo(function QuoteLineRow(props: Props) {
               {/* Отказаться можно и от купленного компонента с твёрдым количеством. */}
               {draft.amendment || props.countEditable
                 ? input('componentQuantity', t('Quantity'), 'component_quantity')
-                : (draft.componentQuantity || line?.component_quantity) != null && String(Number(draft.componentQuantity || line?.component_quantity))}
+                : quantityText(draft.componentQuantity || line?.component_quantity)}
               {willBe(draft.componentQuantity, line?.component_quantity)}
               <div className="hint">
-                {line?.quantity_rule === 'Per order' ? t('per order') : line && `× ${String(Number(bundle?.quantity ?? 0))} = ${String(Number(line.quantity))}`}
+                {line?.quantity_rule === 'Per order' ? t('per order') : line && `× ${quantityText(bundle?.quantity ?? 0)} = ${quantityText(line.quantity)}`}
               </div>
             </>
           )}

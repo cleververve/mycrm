@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type FieldMeta, type RecordData } from '../api';
 import { formatValue } from './fields';
 import { setTexts } from './i18n';
-import { adoptComponents, amount, calculatedLines, describeChange, draftError, isTemporary, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, unlistedParts, withKept, withoutLine, type LineDraft } from './quoteLines';
+import { adoptComponents, amount, calculatedLines, correction, describeChange, draftError, isTemporary, lineDraft, linesRequest, money, newLine, preferredEntry, quantityText, rebase, surprising, unlistedParts, withKept, withoutLine, type LineDraft } from './quoteLines';
 import { isUncertain } from './uncertain';
 
 const record = (id: string, more: Partial<RecordData> = {}): RecordData => ({
@@ -118,8 +118,20 @@ describe('quote lines', () => {
     expect([money(1234.5, 'EUR'), money('49.45'), money(0.333333), money(null)]).toEqual(['1,234.50 EUR', '49.45', '0.333333', '']);
   });
 
+  it('groups the digits of a quantity in the language of the user and loses none of them', () => {
+    expect(['1200.00', 1200.5, '0.0001', 0, '12345678901234567.25', null, undefined, ''].map(quantityText)).toEqual(['1,200', '1,200.5', '0.0001', '0', '12,345,678,901,234,567.25', '', '', '']);
+    // Погрешность сложения — не знаки количества.
+    expect(quantityText(0.1 + 0.2)).toBe('0.3');
+    expect(correction('3', 1200)).toBe('1,200');
+    expect(describeChange(record('L1', { change_type: 'Increase', prior_quantity: 1200, prior_price: 900 }), 'JPY')).toBe('Increase, was 1,200 × 900');
+    expect(amount('12345678901234567.25', 'EUR')).toBe('12,345,678,901,234,567.25');
+    setTexts({ code: 'uk', locale: null, direction: 'ltr', texts: {} });
+    expect(quantityText('1200.50')).toBe((1200.5).toLocaleString('uk'));
+    setTexts({ code: 'en', locale: null, direction: 'ltr', texts: {} });
+  });
+
   it('writes money the way the record page does, with the decimals of the currency', () => {
-    expect([money(1234, 'JPY'), money(1234.5, 'JPY'), money(1.5, 'KWD'), money(1.5, 'Points')]).toEqual(['1,234 JPY', '1,234.5 JPY', '1.500 KWD', '1.50 Points']);
+    expect([money(1234, 'JPY'), money(1234.5, 'JPY'), money(1.5, 'Points')]).toEqual(['1,234 JPY', '1,234.5 JPY', '1.50 Points']);
     const field = { type: 'decimal', scale: 2 } as FieldMeta;
     for (const code of ['uk', 'da', 'tr', 'en']) {
       setTexts({ code, locale: null, direction: 'ltr', texts: {} });
@@ -130,8 +142,9 @@ describe('quote lines', () => {
     const made = vi.spyOn(Intl, 'NumberFormat').mockImplementation(function (...args) {
       return new Format(...args);
     });
-    amount(1, 'CHF');
-    expect(made).toHaveBeenLastCalledWith(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+    // Форматы запоминаются по числу знаков: три до сих пор не просили.
+    amount(1, 'TND');
+    expect(made).toHaveBeenLastCalledWith(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 6 });
     made.mockRestore();
   });
 

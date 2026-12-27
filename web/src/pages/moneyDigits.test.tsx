@@ -1,0 +1,145 @@
+// @vitest-environment jsdom
+// Знаки денег — по валюте записи или документа: карточка, список, доска и связанный список (docs/currencies.md).
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+
+import { ApiError, type FieldMeta, type ListQuery, type ListView, type RecordData } from '../api';
+import { NO_FILTER } from '../lib/filters';
+import { ALL_VIEW } from '../lib/views';
+import { installDomStubs, restoreDomStubs } from '../test/dom';
+import { RecordList } from './RecordList';
+import { RecordPage } from './RecordPage';
+
+const mocks = vi.hoisted(() => ({
+  describe: vi.fn(), getLayout: vi.fn(), getRecord: vi.fn(), names: vi.fn(), listRecords: vi.fn(), listViews: vi.fn(), countColumns: vi.fn(), listColumn: vi.fn(),
+  recordFlows: vi.fn(), recordHistory: vi.fn(),
+}));
+vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
+
+const PERMISSIONS = { read: true, create: false, edit: false, delete: false, view_all: false, modify_all: false };
+const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
+vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false }, reload: () => {} }) }));
+
+const field = (name: string, type = 'text', extra: object = {}) =>
+  ({ name, label: name, type, required: false, read_only: false, system: false, custom: false, scale: null, references: null, controlling_field: null, picklist_values: null, dependencies: null, rollup: null, formula: null, track_history: false, money: false, ...extra }) as unknown as FieldMeta;
+const money = (name: string) => field(name, 'decimal', { scale: 2, money: true });
+const FIELDS: Record<string, FieldMeta[]> = {
+  payment: [money('amount'), field('invoice_id', 'masterdetail', { references: 'invoice' }), field('status', 'picklist', { picklist_values: [{ value: 'Open', label: 'Open', active: true, default: false }] })],
+  invoice: [field('currency')],
+  contracted_price: [{ ...money('unit_price'), track_history: true }, field('currency')],
+  pricebook_entry: [money('unit_price'), field('pricebook_id', 'masterdetail', { references: 'pricebook' }), field('gizmo_id', 'lookup', { references: 'gizmo' })],
+  pricebook: [field('currency')],
+};
+const related: Record<string, string> = { pricebook: 'pricebook_entry.pricebook_id', gizmo: 'pricebook_entry.gizmo_id' };
+const show = (path: string) => {
+  const routes = [{ path: '/o/:object', element: <RecordList /> }, { path: '/o/:object/:id', element: <RecordPage /> }];
+  render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [path] })} />);
+};
+const view = (extra: Partial<ListView>) => mocks.listViews.mockResolvedValue([{ ...ALL_VIEW, id: 'v1', label: 'Mine', default: true, ...extra }]);
+const listed = (...records: object[]) => ({ records: records.map((r, n) => ({ id: `R${n}`, name: `Row ${n}`, ...r }) as RecordData), total: records.length, limit: 50, offset: 0 });
+
+beforeEach(() => {
+  installDomStubs();
+  mocks.describe.mockImplementation(async (name: string) => ({
+    name, label: name, permissions: PERMISSIONS, custom: false, sharing: 'read', closing: null,
+    fields: [field('id', 'id', { system: true, read_only: true }), field('name'), ...(FIELDS[name] ?? [])],
+    child_relationships: [related[name] ?? ''].filter(Boolean).map((key) => ({ object: key.split('.')[0], field: key.split('.')[1], type: 'lookup' })),
+  }));
+  mocks.getLayout.mockResolvedValue(null);
+  mocks.names.mockResolvedValue({});
+  mocks.recordFlows.mockResolvedValue({ buttons: [], runs: [] });
+});
+afterEach(() => {
+  cleanup();
+  restoreDomStubs();
+  vi.resetAllMocks();
+});
+
+const shown = (label: string) => screen.getAllByText(label).find((e) => e.tagName === 'DT')!.parentElement!.querySelector('dd')!.textContent;
+
+test('the page of a record', async () => {
+  mocks.getRecord.mockResolvedValue({ id: 'C1', name: 'Deal', unit_price: 1200, currency: 'JPY' });
+  show('/o/contracted_price/C1');
+  await screen.findByRole('heading', { name: 'Deal' });
+  expect(shown('unit_price')).toBe('1,200');
+});
+
+test('the history of a record', async () => {
+  mocks.getRecord.mockResolvedValue({ id: 'C1', name: 'Deal', unit_price: 1200, currency: 'JPY' });
+  mocks.recordHistory.mockResolvedValue({ total: 1, rows: [{ id: 1, date: '2027-01-01T00:00:00Z', event: 'changed', field: 'unit_price', old: 1100, new: 1200, by: null }] });
+  show('/o/contracted_price/C1?tab=related');
+  expect(await screen.findByRole('cell', { name: '1,100' })).toBeTruthy();
+  expect(screen.getByRole('cell', { name: '1,200' })).toBeTruthy();
+});
+
+test('the page of a part of a document asks the document', async () => {
+  const records: Record<string, object> = { P1: { invoice_id: 'I1', amount: 1200 }, I1: { currency: 'JPY' } };
+  mocks.getRecord.mockImplementation(async (_: string, id: string) => ({ id, name: id, ...records[id] }));
+  show('/o/payment/P1');
+  await screen.findByRole('heading', { name: 'P1' });
+  expect(shown('amount')).toBe('1,200');
+  expect(mocks.getRecord).toHaveBeenCalledWith('invoice', 'I1', expect.anything());
+  cleanup();
+  // Документ закрыт — карточка открывается, а сумма — как задано полем.
+  mocks.getRecord.mockImplementation(async (object: string, id: string) => {
+    if (object === 'invoice') throw new ApiError(404, 'not_found', 'no', null);
+    return { id, name: id, ...records[id] };
+  });
+  show('/o/payment/P1');
+  await screen.findByRole('heading', { name: 'P1' });
+  expect(shown('amount')).toBe('1,200.00');
+});
+
+test('a related list of the parts of this document', async () => {
+  mocks.getRecord.mockResolvedValue({ id: 'B1', name: 'Japan', currency: 'JPY' });
+  mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200 }));
+  show('/o/pricebook/B1?tab=related');
+  expect((await screen.findByText('Row 0')).closest('tr')!.textContent).toContain('1,200');
+  expect(screen.queryByText('1,200.00')).toBeNull();
+  // Валюта уже на карточке: просить её у сервера незачем.
+  expect(mocks.listRecords.mock.calls.every(([, query]) => query.include === undefined)).toBe(true);
+});
+
+test('a related list whose rows have currencies of their own', async () => {
+  mocks.getRecord.mockResolvedValue({ id: 'X1', name: 'Gizmo' });
+  mocks.listRecords.mockImplementation(async (_: string, { include }: ListQuery) => {
+    expect(include).toEqual(['pricebook_id.currency']);
+    return listed({ unit_price: 1200, 'pricebook_id.currency': 'JPY' }, { unit_price: 1300, 'pricebook_id.currency': 'EUR' });
+  });
+  show('/o/gizmo/X1?tab=related');
+  await screen.findByText('Row 0');
+  expect([screen.getByText('1,200'), screen.getByText('1,300.00')]).toHaveLength(2);
+  cleanup();
+  // Валюта закрыта ролью: сервер откажет из-за неё одной, а список нужен.
+  mocks.listRecords.mockImplementation(async (_: string, { include }: ListQuery) => {
+    if (include) throw new ApiError(400, 'unknown_field', 'unknown field', 'pricebook_id.currency');
+    return listed({ unit_price: 1200 });
+  });
+  show('/o/gizmo/X1?tab=related');
+  await screen.findByText('1,200.00');
+});
+
+test('a list asks for the currency of the document together with the amounts', async () => {
+  view({ columns: ['name', 'amount'] });
+  mocks.listRecords.mockResolvedValue(listed({ amount: 1200, 'invoice_id.currency': 'JPY' }, { amount: 1300, 'invoice_id.currency': 'KWD' }));
+  show('/o/payment');
+  await screen.findByText('1,200');
+  expect(screen.getByText('1,300.000')).toBeTruthy();
+  expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency']);
+  cleanup();
+  // Сумму не показывают — и валюта не нужна.
+  view({ columns: ['name'] });
+  show('/o/payment');
+  await screen.findByText('Row 0');
+  expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual([]);
+});
+
+test('a board of the parts of documents', async () => {
+  view({ board: { column: 'status', lane: null, fields: ['amount'], closed_days: 14 }, filter: NO_FILTER });
+  mocks.countColumns.mockResolvedValue({ columns: [{ value: 'Open', total: 1, older: 0 }] });
+  mocks.listColumn.mockResolvedValue(listed({ amount: 1200, 'invoice_id.currency': 'JPY', status: 'Open' }));
+  show('/o/payment');
+  await waitFor(() => expect(shown('amount')).toBe('1,200'));
+  expect(mocks.listColumn.mock.calls[0]![3].include).toEqual(['invoice_id.currency']);
+});

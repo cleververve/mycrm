@@ -25,6 +25,8 @@ const open = () => {
 };
 const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
 const check = (name: string) => screen.findByRole<HTMLInputElement>('checkbox', { name });
+/** Флажок строки, письма о которой не будет: отметить её можно только для Do Not Email. */
+const checkAside = (name: string) => check(`Select ${name} for Do Not Email`);
 const row = (name: string) => screen.getByRole('link', { name }).closest('tr')!;
 /** Ответ, которого ждут. */
 function later<T>() {
@@ -61,10 +63,10 @@ test('what can be sent is chosen, and the rest says why not', async () => {
   open();
   const states = [];
   for (let n = 1; n <= 7; n++) {
-    const box = await check(`Send INV-${n}`);
+    const box = await ([1, 5, 7].includes(n) ? check(`Send INV-${n}`) : checkAside(`INV-${n}`));
     states.push(`${box.checked} ${box.disabled}`);
   }
-  expect(states).toEqual(['true false', 'false true', 'false true', 'false true', 'false true', 'false true', 'true false']);
+  expect(states).toEqual(['true false', 'false false', 'false false', 'false false', 'false true', 'false false', 'true false']);
   expect(row('INV-1').textContent).toContain('Not sent: 550 no such user');
   expect(within(row('INV-2')).getByRole('link', { name: 'add Invoice Email' }).getAttribute('href')).toBe('/o/account/A1');
   expect(row('INV-3').textContent).toContain('Not known whether an earlier letter was sent');
@@ -170,13 +172,13 @@ test('a letter whose answer was lost is not offered again', async () => {
   await send(3);
   await screen.findByText('Sent 0 of 3. It is not known whether 1 letter was sent. 2 letters were not started.');
   expect(screen.getByText(/^Sending has stopped: The answer did not arrive/)).toBeTruthy();
-  const box = await check('Send INV-1');
-  expect([box.checked, box.disabled]).toEqual([false, true]);
+  const box = await checkAside('INV-1');
+  expect([box.checked, box.disabled]).toEqual([false, false]);
   expect(row('INV-1').textContent).toContain('Not known whether it was sent');
   // И после следующей отправки: список о том письме мог ничего не узнать.
   await send(2);
   await screen.findByText('Sent 2 of 2.');
-  expect((await check('Send INV-1')).disabled).toBe(true);
+  expect((await checkAside('INV-1')).checked).toBe(false);
   expect(mocks.sendInvoice.mock.calls.map(([id]) => id)).toEqual(['I1', 'I2', 'I3']);
 });
 
@@ -288,6 +290,98 @@ test('invoices that are not emailed leave the list and come back', async () => {
   // Адреса нет — на бумаге отдают как раз такие.
   fireEvent.click(button('Do not email INV-3'));
   await waitFor(() => expect(mocks.saveRecords).toHaveBeenLastCalledWith('invoice', { records: [{ id: 'I3', skip_email: true }] }));
+});
+
+test('what cannot be sent can be marked together with the rest, and no letter goes to it', async () => {
+  const note = () => screen.queryByText(/^Selected:/)?.textContent;
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1), invoice(2), invoice(3, { to: '' }), invoice(4, { to: null }), invoice(5, { last: { id: 6, status: 'unknown', error: null } })]));
+  mocks.saveRecords.mockImplementation(async (_: string, { records }: { records: { id: string }[] }) => records.map(({ id }) => ({ id, action: 'updated' })));
+  open();
+  fireEvent.click(await checkAside('INV-3'));
+  fireEvent.click(await checkAside('INV-5'));
+  expect(note()).toBe('Selected: 4. Can be sent: 2. Can only be marked Do Not Email: 2. “Do not email” marks them all.');
+  expect(button('Do not email (4)').disabled).toBe(false);
+  fireEvent.click(button('Send letters (2)'));
+  expect(screen.getByRole('alertdialog').textContent).toContain('2 letters to 1 customer');
+  fireEvent.click(button('Send 2 letters'));
+  await screen.findByText('Sent 2 of 2.');
+  expect(mocks.sendInvoice.mock.calls.map(([id]) => id)).toEqual(['I1', 'I2']);
+  // Отмеченные остались отмеченными: их ещё снимать.
+  expect([(await checkAside('INV-3')).checked, (await checkAside('INV-5')).checked]).toEqual([true, true]);
+  await waitFor(() => expect(button('Select only those that cannot be sent (3)').disabled).toBe(false));
+  fireEvent.click(button('Select only those that cannot be sent (3)'));
+  expect(button('Send letters (0)').disabled).toBe(true);
+  expect(note()).toContain('Selected: 3. Can be sent: 0.');
+  await waitFor(() => expect(button('Do not email (3)').disabled).toBe(false));
+  fireEvent.click(button('Do not email (3)'));
+  await waitFor(() => expect(mocks.saveRecords).toHaveBeenLastCalledWith('invoice', { records: ['I3', 'I4', 'I5'].map((id) => ({ id, skip_email: true })) }));
+});
+
+test('a mark for Do Not Email never becomes consent to a letter', async () => {
+  mocks.saveRecords.mockResolvedValue([{ id: 'I9', action: 'updated' }]);
+  const start = [invoice(1), invoice(2, { to: '' }), invoice(3, { to: '' }), invoice(9, { to: '' })];
+  mocks.unsentInvoices.mockResolvedValueOnce(list(start));
+  open();
+  fireEvent.click(await checkAside('INV-2'));
+  // Тем временем адреса появились, а у первого счёта пропал.
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1, { to: '' }), invoice(2), invoice(3)]));
+  fireEvent.click(button('Do not email INV-9'));
+  const [first, second, third] = [await checkAside('INV-1'), await check('Send INV-2'), await check('Send INV-3')];
+  expect([first.checked, second.checked, third.checked]).toEqual([false, false, true]);
+  await waitFor(() => expect(button('Send letters (1)').disabled).toBe(false));
+  // Отметили сами — уже для письма.
+  fireEvent.click(second);
+  await send(2);
+  await screen.findByText('Sent 2 of 2.');
+  expect(mocks.sendInvoice.mock.calls.map(([id]) => id)).toEqual(['I2', 'I3']);
+});
+
+test('the box in the head clears every mark and gives back only what can be sent', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1), invoice(2, { to: '' })]));
+  open();
+  const head = await check('Send every invoice that is neither paid nor cancelled');
+  fireEvent.click(await checkAside('INV-2'));
+  fireEvent.click(await check('Send INV-1'));
+  expect([head.checked, head.indeterminate, head.disabled]).toEqual([false, true, false]);
+  fireEvent.click(head);
+  expect(button('Do not email (0)').disabled).toBe(true);
+  fireEvent.click(head);
+  expect([(await check('Send INV-1')).checked, (await checkAside('INV-2')).checked]).toEqual([true, false]);
+  expect(screen.queryByText(/^Selected:/)).toBeNull();
+  fireEvent.click(button('Select only those that cannot be sent (1)'));
+  expect([(await check('Send INV-1')).checked, (await checkAside('INV-2')).checked]).toEqual([false, true]);
+});
+
+test('a mark for a letter whose end is unknown does not turn into Do Not Email', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1, { is_paid: true })]));
+  mocks.invoiceEmail.mockResolvedValue(draft('I1', { is_paid: true }));
+  mocks.sendInvoice.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  open();
+  fireEvent.click(await check('Send INV-1'));
+  await send(1);
+  expect((await checkAside('INV-1')).checked).toBe(false);
+});
+
+test('without the right to mark invoices the rest cannot be chosen', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1, { to: '' })], { may_skip: false }));
+  open();
+  expect((await check('Send INV-1')).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: /^Select only/ })).toBeNull();
+});
+
+test('why a letter was not sent is said once', async () => {
+  mocks.sendInvoice.mockRejectedValueOnce(new ApiError(400, 'mail_failed', 'the invoice was not sent: 550 no such user', null)).mockRejectedValueOnce(new ApiError(409, 'already_emailed', 'see the letters below', null));
+  mocks.invoiceEmail.mockImplementation(async (id: string) => draft(id, id === 'I3' ? { is_paid: true } : {}));
+  open();
+  await send(3);
+  await screen.findByText('Sent 0 of 3. 3 letters were not sent.');
+  const said = ['INV-1', 'INV-2', 'INV-3'].map((name) => row(name).querySelector('.email-problem')!.parentElement!.firstChild!.textContent);
+  expect(said).toEqual([
+    'the invoice was not sent: 550 no such user',
+    'Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.',
+    'Not sent: This invoice has been paid or cancelled since this page was loaded: look at the row again.',
+  ]);
+  expect(row('INV-1').textContent!.match(/not sent/gi)).toHaveLength(1);
 });
 
 test('more than one batch is marked part by part', async () => {

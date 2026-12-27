@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use lettre::Address;
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -15,6 +15,7 @@ use tracing::Instrument;
 use crate::access::{Access, Action, Saving};
 use crate::auth::CurrentUser;
 use crate::billing::{ACCOUNT_OBJECT, INVOICE_LINE_OBJECT, INVOICE_OBJECT, require_invoice};
+use crate::currencies::digits;
 use crate::error::{ApiError, ApiJson, internal};
 use crate::language::{self, Cache};
 use crate::mail::{Failure, Letter, addresses, foreign};
@@ -415,7 +416,7 @@ fn letter(data: &Value, template: &Template) -> (String, String) {
     let say = |phrase: &str| data["texts"][phrase].as_str().unwrap_or(phrase).to_string();
     let invoice = &data["invoice"];
     let text = |field: &str| invoice[field].as_str().unwrap_or_default();
-    let amount = |field: &str| money(text(field), &say("1,234.5")).map(|amount| format!("{amount} {}", text("currency")).trim().to_string());
+    let amount = |field: &str| money(text(field), text("currency"), &say("1,234.5")).map(|amount| format!("{amount} {}", text("currency")).trim().to_string());
     let (total, balance) = (amount("total"), amount("balance"));
     let due = day(text("due_date"), &say);
     let is_owed = text("balance").parse::<Decimal>().is_ok_and(|balance| balance > Decimal::ZERO);
@@ -469,11 +470,11 @@ pub(crate) fn filled(text: &str, values: &[(&str, Option<String>)]) -> String {
 }
 
 /// Сумма, как её пишут на языке документа: разделители — из перевода образца «1,234.5», как и в самом документе. Знака нет: у
-/// кредит-ноты минус понятен и так.
-pub(crate) fn money(amount: &str, sample: &str) -> Option<String> {
-    let amount = amount.parse::<Decimal>().ok()?.abs().round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
-    let text = format!("{amount:.2}");
-    let (whole, cents) = text.split_once('.')?;
+/// кредит-ноты минус понятен и так. Знаков — сколько принято у валюты, и больше, если они значащие.
+pub(crate) fn money(amount: &str, currency: &str, sample: &str) -> Option<String> {
+    let amount = amount.parse::<Decimal>().ok()?.abs().normalize();
+    let text = format!("{amount:.*}", digits(currency).max(amount.scale()) as usize);
+    let (whole, cents) = text.split_once('.').unwrap_or((&text, ""));
     let marks = sample.strip_prefix('1').and_then(|rest| rest.strip_suffix('5')).and_then(|rest| rest.split_once("234"));
     let (thousands, point) = marks.unwrap_or((",", "."));
     let mut grouped = String::new();
@@ -483,7 +484,7 @@ pub(crate) fn money(amount: &str, sample: &str) -> Option<String> {
         }
         grouped.push(digit);
     }
-    Some(format!("{grouped}{point}{cents}"))
+    Some(if cents.is_empty() { grouped } else { format!("{grouped}{point}{cents}") })
 }
 
 /// 2027-01-31 → 31 Jan 2027.
@@ -517,6 +518,11 @@ mod tests {
         data["invoice"]["total"] = json!("-5");
         let (subject, body) = letter(&data, &template);
         assert!(subject == "Credit note INV-1" && body.contains("credit note INV-1 for 5,00 EUR."), "{subject} {body}");
+        for (total, currency, said) in [("-1200", "JPY", "for 1 200 JPY."), ("1200.5", "JPY", "for 1 200,5 JPY."), ("1200.5", "KWD", "for 1 200,500 KWD."), ("7", "Points", "for 7,00 Points."), ("7", "", "for 7,00.")] {
+            data["invoice"]["total"] = json!(total);
+            data["invoice"]["currency"] = json!(currency);
+            assert!(letter(&data, &template).1.contains(said), "{total} {currency}");
+        }
         data["invoice"]["total"] = Value::Null;
         assert!(letter(&data, &template).1.contains("Please find INV-1 attached."));
     }

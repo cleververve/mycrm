@@ -46,6 +46,7 @@ import {
   newComponent,
   newLine,
   productNames,
+  quantityText,
   rebase,
   ruleLines,
   seenLines,
@@ -539,7 +540,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         {line.price_error != null && <div className="warning">{String(line.price_error)}</div>}
         {messagesFor(line.id)}
       </td>
-      <td>{String(Number(line.quantity))}</td>
+      <td>{quantityText(line.quantity)}</td>
       {showStart && <td>{formatDate(line.start_date)}</td>}
       {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? t('until {date}', { date: formatDate(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}</td>}
       {readable('list_price') && <td className="number">{price(line.list_price)}{derivedHint(line, currency) !== '' && <div className="hint">{derivedHint(line, currency)}</div>}</td>}

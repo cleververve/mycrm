@@ -22,6 +22,8 @@ interface Props {
   block: HistoryBlock;
   describe: ObjectDescribe;
   record: RecordData;
+  /** Валюта записи. */
+  currency: unknown;
 }
 
 interface Loaded {
@@ -33,7 +35,7 @@ interface Loaded {
  * Связанный список History карточки: кто, когда и что поменял в записи, новые
  * события сверху. «Show more» догружает следующие `rows` строк.
  */
-export function HistoryList({ block, describe, record }: Props) {
+export function HistoryList({ block, describe, record, currency }: Props) {
   const object = describe.name;
   const loaded = useAsync<Loaded>(
     async (signal) => {
@@ -81,7 +83,7 @@ export function HistoryList({ block, describe, record }: Props) {
   };
 
   const value = (meta: ReturnType<typeof historyField>['meta'], raw: unknown) =>
-    meta ? <FieldValue field={meta} value={raw} names={names} /> : plainValue(raw);
+    meta ? <FieldValue field={meta} value={raw} names={names} currency={currency} /> : plainValue(raw);
 
   return (
     <section className="card related-list" data-history>

@@ -5,6 +5,7 @@ import { api, type RecordData } from '../api';
 import { useAsync } from '../hooks';
 import { formatDate, formatValue, lookupIds } from '../lib/fields';
 import { ORDER_LINE_OBJECT, editedLine, isOpen, orderTree, shownLine, type LineDraft } from '../lib/orders';
+import { quantityText } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
@@ -179,10 +180,10 @@ export function OrderLines({ id, version, onChanged }: Props) {
                         onChange={(e) => edit(line, { fulfilled_quantity: e.target.value })}
                       />
                     ) : (
-                      Number(now.fulfilled)
+                      quantityText(now.fulfilled)
                     )}
                   </td>
-                  <td className="number">{!nothing && line.quantity != null && Number(line.quantity)}</td>
+                  <td className="number">{!nothing && quantityText(line.quantity)}</td>
                   <td>
                     {!statusField || nothing ? null : editable(line, 'status') ? (
                       <select aria-label={t('Status: {name}', { name: String(product) })} value={now.status} disabled={saving} onChange={(e) => edit(line, { status: e.target.value })}>

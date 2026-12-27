@@ -1,8 +1,9 @@
 import { Link, useLocation } from 'react-router-dom';
 
-import { api, type ObjectDescribe, type RecordData, type RelatedListItem } from '../api';
+import { api, ApiError, type ObjectDescribe, type RecordData, type RelatedListItem } from '../api';
 import { useObjects } from '../App';
 import { useAsync } from '../hooks';
+import { columnCurrency, currencyLink, currencyPath } from '../lib/currencies';
 import { lookupIds } from '../lib/fields';
 import { relatedListUrl } from '../lib/filters';
 import { t } from '../lib/i18n';
@@ -15,21 +16,35 @@ interface Props {
   item: RelatedListItem;
   describe: ObjectDescribe;
   record: RecordData;
+  /** Валюта записи: у строк документа она та же. */
+  currency: unknown;
   /** Меняется, когда карточку перечитали: в списке могло что-то появиться. */
   version?: number;
 }
 
 /** Связанный список карточки: записи другого объекта, которые ссылаются на эту. */
-export function RelatedList({ item, describe, record, version = 0 }: Props) {
+export function RelatedList({ item, describe, record, currency, version = 0 }: Props) {
   const parentId = record.id;
   const parentEditable = record._access?.edit === true;
   const { object, field } = item;
   const { objects } = useObjects();
   const { pathname, search } = useLocation();
+  // Валюта строк, чей документ — не эта карточка: её присылают вместе со строками.
+  const own = currencyLink(object) === field;
+  const path = currencyPath(object);
+  const far = !own && path?.includes('.') ? path : null;
   const loaded = useAsync(
     async (signal) => {
+      const query = { filter: { conditions: [{ field, op: 'eq' as const, value: parentId }] }, limit: item.rows };
+      const plain = (sort: string) => api.listRecords(object, { ...query, sort }, signal);
       const ask = (sort: string) =>
-        api.listRecords(object, { filter: { conditions: [{ field, op: 'eq', value: parentId }] }, limit: item.rows, sort }, signal);
+        far === null
+          ? plain(sort)
+          : api.listRecords(object, { ...query, sort, include: [far] }, signal).catch((e: unknown) => {
+              // Валюта закрыта ролью: список нужен и без неё.
+              if (e instanceof ApiError && e.status < 500) return plain(sort);
+              throw e;
+            });
       // Вместе с описанием: порядок почти всегда годен. Не годен — скажет описание, и ответ на него не нужен.
       const early = ask(item.sort);
       early.catch(() => {});
@@ -87,7 +102,7 @@ export function RelatedList({ item, describe, record, version = 0 }: Props) {
                     {column.name === 'name' ? (
                       <Link to={`/o/${object}/${row.id}`}>{row.name}</Link>
                     ) : (
-                      <FieldValue field={column} value={row[column.name]} names={names} />
+                      <FieldValue field={column} value={row[column.name]} names={names} currency={own ? currency : columnCurrency(child, column, row)} />
                     )}
                   </td>
                 ))}

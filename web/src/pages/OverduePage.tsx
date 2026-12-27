@@ -102,6 +102,12 @@ interface AccountsProps {
 
 function Accounts({ accounts, mayRemind, sending }: AccountsProps) {
   const isSending = sending?.queue.run?.isRunning === true;
+  /** Последнее письмо — из этой отправки: чем оно кончилось, говорит соседний столбец. */
+  const isTold = ({ id, last }: OverdueAccount) => {
+    const before = sending?.queue.run?.items.find((one) => one.id === id);
+    const outcome = sending?.queue.outcomes.get(id);
+    return before !== undefined && before.last?.id !== last?.id && (outcome?.state === 'unknown' || (outcome?.state === 'refused' && outcome.says === true));
+  };
   return (
     <table className="plain">
       <thead>
@@ -150,9 +156,9 @@ function Accounts({ accounts, mayRemind, sending }: AccountsProps) {
             </td>
             <td>
               {account.last ? `${reminderSteps()[account.last.step - 1]} · ${formatDateTime(account.last.created_date)}` : '—'}
-              {account.last?.status === 'failed' && <div className="email-problem">{t('Not sent')}</div>}
+              {account.last?.status === 'failed' && !isTold(account) && <div className="email-problem">{t('Not sent')}</div>}
               {account.last?.status === 'sending' && <div className="hint">{t('Being sent')}</div>}
-              {account.last?.status === 'unknown' && <div className="email-problem">{t('Not known whether it was sent')}</div>}
+              {account.last?.status === 'unknown' && !isTold(account) && <div className="email-problem">{t('Not known whether it was sent')}</div>}
             </td>
             {sending && (
               <td>

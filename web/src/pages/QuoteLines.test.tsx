@@ -538,6 +538,14 @@ describe('bundles', () => {
     expect(bodies()[0]!.lines).toEqual([{ parent: 'L1', bundle_component_id: 'C2', pricebook_entry_id: 'E4', component_quantity: '2' }]);
   });
 
+  it('groups the digits of what is shown, and not of what is typed', async () => {
+    const parts = { ...keyboard, quantity: 2400000, component_quantity: 2000 };
+    mocks.quoteLines.mockResolvedValue(withBundles([station({ quantity: 1200 }), parts]));
+    open(true, RIGHTS, {}, FULL);
+    expect(((await screen.findByLabelText('Quantity, Station')) as HTMLInputElement).value).toBe('1200');
+    expect(screen.getByRole('cell', { name: '2,000 × 1,200 = 2,400,000' })).toBeTruthy();
+  });
+
   it('shows the components of a new bundle and does not add a removed one again', async () => {
     const small = part('X3', 'P3', 'E3', 'C2', { parent_line_id: 'X1', component_quantity: 2 });
     const made = [station({ id: 'X1' }), { ...keyboard, id: 'X2', parent_line_id: 'X1' }];
@@ -634,12 +642,13 @@ describe('configuration rules', () => {
   it('shows the lines a rule will add, and what it will change, before they are saved', async () => {
     mocks.names.mockImplementation(async (ids: string[]) => Object.fromEntries(ids.map((id) => [id, { object: 'pricebook_entry', name: id === 'E2' ? 'Dock' : 'Seat' }])));
     mocks.quoteLines.mockResolvedValue(withRules([chair()], {}));
-    const dock = line('X9', 4, { pricebook_entry_id: 'E2', product_id: 'P2', unit_price: 80, total_price: 320 });
+    const dock = line('X9', 1200, { pricebook_entry_id: 'E2', product_id: 'P2', unit_price: 80, total_price: 320 });
     mocks.calculateQuote.mockResolvedValue(withRules([chair({ quantity: 4, attributes: { color: 'Blue' } }), dock], { added: { X9: 'Dock for a seat' } }, ['L1']));
     open(true, RIGHTS, {}, FULL);
     fireEvent.change(await screen.findByLabelText('Quantity, Seat'), { target: { value: '3' } });
     expect((await screen.findByText('Dock')).closest('tr')!.textContent).toContain('Added by the rule “Dock for a seat” when you save');
     expect(screen.queryByLabelText('Quantity, Dock')).toBeNull();
+    expect(screen.getByRole('cell', { name: '1,200' })).toBeTruthy();
     expect(screen.getByText('will be 4')).toBeTruthy();
     expect(screen.getByText('will be Blue')).toBeTruthy();
     // Добавляет её правило, а не запрос.
@@ -651,7 +660,7 @@ describe('configuration rules', () => {
   });
 
   it.each([
-    ['quantity', { quantity: 4 }, 'will be 4'],
+    ['quantity', { quantity: 1200 }, 'will be 1,200'],
     ['attribute', { quantity: 3, attributes: { color: 'Blue' } }, 'will be Blue'],
   ])('says what a rule makes of the line, if only its %s, until the next edit', async (_, made, text) => {
     mocks.quoteLines.mockResolvedValue(withRules([chair()], {}));

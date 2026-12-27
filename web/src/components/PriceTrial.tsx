@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { TriedPrice, TriedQuote } from '../api';
 import { t } from '../lib/i18n';
 import { MAX_TRIED, QUOTE_OBJECT } from '../lib/priceRules';
-import { money } from '../lib/quoteLines';
+import { money, quantityText } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { LookupInput } from './LookupInput';
 
@@ -125,7 +125,7 @@ function Tried({ quote, what }: { quote: TriedQuote; what: Props['what'] }) {
             {changed.map((line) => (
               <tr key={line.id}>
                 <td>{line.product ?? line.name}</td>
-                <td className="number">{line.quantity === null ? '' : Number(line.quantity)}</td>
+                <td className="number">{quantityText(line.quantity)}</td>
                 <td className="number">{show(line.before)}</td>
                 <td className="number">{show(line.after)}</td>
               </tr>

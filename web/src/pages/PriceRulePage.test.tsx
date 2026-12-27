@@ -227,7 +227,7 @@ describe('PriceRulePage', () => {
       {
         id: 'Q1', name: 'Q-1', status: 'Draft', currency: 'EUR', before: '150', after: null,
         lines: [
-          { id: 'L1', name: 'QL-1', product: 'Seat', quantity: '1.00', term: null, list_price: '100', before: price('100'), after: price('90') },
+          { id: 'L1', name: 'QL-1', product: 'Seat', quantity: '1200.00', term: null, list_price: '100', before: price('100'), after: price('90') },
           { id: 'L2', name: 'QL-2', product: 'Setup', quantity: '1.00', term: null, list_price: '50', before: price('50'), after: { error: 'below zero' } },
           { id: 'L3', name: 'QL-3', product: 'Same', quantity: '1.00', term: null, list_price: '0', before: price('0'), after: price('0') },
         ],
@@ -243,6 +243,7 @@ describe('PriceRulePage', () => {
     await screen.findByRole('button', { name: 'Do not try Q-1' });
     click('Try');
     await screen.findByText(/Q-1 \(Draft\): 150.00 EUR → no price/);
+    expect(screen.getByRole('cell', { name: '1,200' })).toBeTruthy();
     expect(mocks.tryPriceRule).toHaveBeenCalledWith('R1', expect.objectContaining({ rows: [{ keys: ['P1'], from: '10', value: '9' }] }), ['Q1']);
     expect(screen.getByText('below zero')).toBeTruthy();
     expect(screen.queryByText('Same')).toBeNull();

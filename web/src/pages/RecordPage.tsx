@@ -51,6 +51,7 @@ import {
   withSeen,
   type FormValues,
 } from '../lib/fields';
+import { currencyLink, currencyOf, ownCurrency } from '../lib/currencies';
 import { inSentence, t } from '../lib/i18n';
 import { USAGE_RECORD_OBJECT } from '../lib/usage';
 import { INVOICE_LINE_OBJECT, INVOICE_OBJECT } from '../lib/invoices';
@@ -89,6 +90,8 @@ interface Loaded {
   page: RecordPageLayout;
   record: RecordData | null;
   names: NameMap;
+  /** Валюта документа, строка которого эта запись. */
+  documentCurrency: unknown;
   /** Значения новой записи из адреса страницы, например главная запись. */
   preset: Record<string, string>;
 }
@@ -120,8 +123,14 @@ export function RecordPage() {
       );
       const preset = record ? {} : presetFromParams(describe, new URLSearchParams(query));
       const ids = record ? lookupIds(describe.fields, [record]) : Object.values(preset);
-      const names = await api.names(ids, signal);
-      return { describe, page, record, names, preset };
+      const [names, documentCurrency] = await Promise.all([
+        api.names(ids, signal),
+        // Документ закрыт — суммы строки показываются, как задано полем.
+        record && currencyLink(object) !== null
+          ? currencyOf(object, record, (parent, parentId) => api.getRecord(parent, parentId, signal)).catch(() => undefined)
+          : undefined,
+      ]);
+      return { describe, page, record, names, documentCurrency, preset };
     },
     [object, id, query, isAdmin],
   );
@@ -136,7 +145,7 @@ export function RecordPage() {
   }
   if (!loaded.data || loaded.loading) return <p className="empty">{t('Loading…')}</p>;
 
-  const { describe, page, record, names, preset } = loaded.data;
+  const { describe, page, record, names, documentCurrency, preset } = loaded.data;
   if (!record && !describe.permissions.create) {
     const name = inSentence(describe.label);
     return (
@@ -155,6 +164,7 @@ export function RecordPage() {
       page={page}
       record={record}
       names={names}
+      documentCurrency={documentCurrency}
       preset={preset}
       onSaved={(saved, savedNames) =>
         loaded.setData({
@@ -162,6 +172,7 @@ export function RecordPage() {
           page,
           record: saved,
           names: savedNames,
+          documentCurrency,
           preset: {},
         })
       }
@@ -174,6 +185,7 @@ interface ViewProps {
   page: RecordPageLayout;
   record: RecordData | null;
   names: NameMap;
+  documentCurrency: unknown;
   preset: Record<string, string>;
   onSaved: (record: RecordData, names: NameMap) => void;
 }
@@ -181,7 +193,7 @@ interface ViewProps {
 /** Сетка полей секции: не больше стольких колонок, сколько задано в форме. */
 const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSProperties;
 
-function RecordView({ describe, page, record, names: loadedNames, preset, onSaved }: ViewProps) {
+function RecordView({ describe, page, record, names: loadedNames, documentCurrency, preset, onSaved }: ViewProps) {
   const navigate = useNavigate();
   const arrived = useLocation().state as { from?: string } | null;
   /** Карточка, со списка которой создают эту запись: Cancel ведёт на неё. Переключение вкладки состояние адреса стирает. */
@@ -189,6 +201,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const [searchParams, setSearchParams] = useSearchParams();
   const { me, objects } = useObjects();
   const object = describe.name;
+  const currency = documentCurrency ?? (record && ownCurrency(object, record));
   const [editing, setEditing] = useState(record === null);
   // Владелец новой записи — текущий пользователь, как и поставила бы база.
   const [initial, setInitial] = useState<FormValues>(() =>
@@ -527,7 +540,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               <div className={`field${field.type === 'textarea' ? ' wide' : ''}`} key={field.name}>
                 <dt>{field.label}</dt>
                 <dd>
-                  <FieldValue field={field} value={record[field.name]} names={names} total={record._totals?.[field.name]} />
+                  <FieldValue field={field} value={record[field.name]} names={names} total={record._totals?.[field.name]} currency={currency} />
                 </dd>
               </div>
             ))}
@@ -561,9 +574,9 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       );
     }
     return block.type === 'history' ? (
-      <HistoryList key="history" block={block.history} describe={describe} record={record} />
+      <HistoryList key="history" block={block.history} describe={describe} record={record} currency={currency} />
     ) : (
-      <RelatedList key={listKey(block.list)} item={block.list} describe={describe} record={record} version={rereads} />
+      <RelatedList key={listKey(block.list)} item={block.list} describe={describe} record={record} currency={currency} version={rereads} />
     );
   };
 

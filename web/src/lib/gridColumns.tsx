@@ -19,10 +19,11 @@ import {
   type GridRenderEditCellParams,
 } from '@cleververve/datagrid';
 
-import type { FieldMeta, FilterMode, NameMap, RecordData } from '../api';
+import type { FieldMeta, FilterMode, NameMap, ObjectDescribe, RecordData } from '../api';
 import { DateFilterInput } from '../components/DateFilterInput';
 import { EnumFilterInput } from '../components/EnumFilterInput';
 import { recordFilterInput } from '../components/RecordFilterInput';
+import { columnCurrency } from './currencies';
 import { formatValue, isReference } from './fields';
 import { rowKind, rowOperators } from './filterRow';
 import { filterOperators, filterOptions, type FilterInputKind, type FilterModel } from './filters';
@@ -133,7 +134,7 @@ export interface ColumnEditing {
 }
 
 export function buildColumns(
-  object: string,
+  describe: ObjectDescribe,
   fields: FieldMeta[],
   names: NameMap,
   filterModel: FilterModel,
@@ -154,7 +155,7 @@ export function buildColumns(
     };
     if (field.name === 'name') {
       column.hideable = false;
-      column.renderCell = (params) => <Link to={`/o/${object}/${params.row.id}`}>{String(params.value ?? '')}</Link>;
+      column.renderCell = (params) => <Link to={`/o/${describe.name}/${params.row.id}`}>{String(params.value ?? '')}</Link>;
     } else if (isReference(field)) {
       column.renderCell = (params) => {
         const id = typeof params.value === 'string' ? params.value : '';
@@ -167,7 +168,7 @@ export function buildColumns(
       if (field.type === 'integer' || field.type === 'decimal') column.type = 'number';
       if (field.type === 'picklist') column.type = 'singleSelect';
       if (field.picklist_values) column.valueOptions = filterOptions(field, filterModel);
-      column.valueFormatter = (value: unknown) => formatValue(field, value);
+      column.valueFormatter = (value: unknown, row: RecordData) => formatValue(field, value, undefined, columnCurrency(describe, field, row));
     }
     if (editing?.fields.has(field.name)) {
       column.editable = true;

@@ -135,9 +135,10 @@ export function SendResult<T>({ queue, id }: { queue: SendQueue<T>; id: string }
   if (queue.run?.current === id && !outcome) return <div>{t('Being sent')}</div>;
   if (!outcome) return null;
   if (outcome.state === 'sent') return <div>{t('Sent', {}, 'email')}</div>;
+  if (outcome.state === 'refused') return <div className="email-problem">{outcome.says ? outcome.reason : t('Not sent: {reason}', { reason: outcome.reason })}</div>;
   return (
     <>
-      <div className="email-problem">{outcome.state === 'unknown' ? t('Not known whether it was sent') : t('Not sent')}</div>
+      <div className="email-problem">{t('Not known whether it was sent')}</div>
       <div className="hint">
         <Reason outcome={outcome} />
       </div>
@@ -158,17 +159,18 @@ export function Check<T>({ choice, row, label, disabled }: { choice: Choice<T>; 
 export function CheckAll<T>({ choice, rows, label, disabled }: { choice: Choice<T>; rows: readonly T[]; label: string; disabled: boolean }) {
   const offered = rows.filter((row) => choice.offer(row) === 'yes');
   const isAll = offered.length > 0 && offered.every(choice.isChosen);
+  const isNone = choice.chosen.length + choice.aside.length === 0;
   return (
     <th className="check">
       <input
         type="checkbox"
         checked={isAll}
         ref={(box) => {
-          if (box) box.indeterminate = !isAll && choice.chosen.length > 0;
+          if (box) box.indeterminate = !isAll && !isNone;
         }}
-        disabled={disabled || (offered.length === 0 && choice.chosen.length === 0)}
+        disabled={disabled || (offered.length === 0 && isNone)}
         aria-label={label}
-        onChange={() => choice.toggleAll(!isAll && choice.chosen.length === 0)}
+        onChange={() => choice.toggleAll(!isAll && isNone)}
       />
     </th>
   );

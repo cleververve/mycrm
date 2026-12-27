@@ -99,6 +99,26 @@ test('each customer gets the letter CRM prepared, and the list learns of it', as
   expect((await check('Globex')).checked).toBe(false);
 });
 
+test('why a reminder was not sent is said once', async () => {
+  const before = [account('Acme', { last: last('sent') }), account('Globex', { last: last('sent') }), account('Third', { last: last('failed') })];
+  show(before);
+  open();
+  await check('Acme');
+  mocks.sendReminder.mockRejectedValueOnce(new ApiError(400, 'mail_failed', 'the reminder was not sent: 550 no such user', null));
+  mocks.reminder.mockImplementation(async (id: string) => {
+    if (id === 'Third') throw new TypeError('Failed to fetch');
+    return draft({ to: `pay@${id}.test`, is_due: id !== 'Globex' });
+  });
+  // Последнее у первого — это письмо, у второго — письмо коллеги, у третьего — прежнее.
+  show(before.map((one, n) => ({ ...one, last: { ...last('failed'), id: n === 2 ? 7 : 8 } })));
+  await send(3);
+  await screen.findByText('Sent 0 of 3. 3 letters were not sent.');
+  await waitFor(() => expect(row('Globex')).toMatch(/Not sent.*Not sent: What this customer owes has changed/));
+  expect(row('Acme')).toContain('the reminder was not sent: 550 no such user');
+  expect(row('Acme').match(/not sent/gi)).toHaveLength(1);
+  expect(row('Third')).toMatch(/Not sent.*The server did not answer, and the letter was not sent\./);
+});
+
 test('a letter that is no longer the one that was agreed to is not sent', async () => {
   const changes: [string, object][] = [
     ['Paid', { offered: [], chosen: [], invoices: [] }],

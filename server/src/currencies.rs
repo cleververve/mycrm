@@ -1,6 +1,9 @@
 //! Валюты и курсы (MC-61, контракт — `docs/currencies.md`). Пересчёт — в базе (`crm.convert_currency`); здесь — валюта компании,
 //! валюта вошедшего и ввод курсов.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use axum::Json;
 use axum::extract::{Query, State};
 use rust_decimal::Decimal;
@@ -14,6 +17,15 @@ use crate::error::{ApiError, ApiJson};
 use crate::filter::is_date;
 use crate::meta::ObjectMeta;
 use crate::{AppState, begin_as};
+
+/// Сколько знаков после точки у валют, где их не два (ISO 4217). Перечень общий: его же читают клиент (`web/src/lib/currencies.ts`) и
+/// шаблон документа (`print/crm.typ`).
+pub(crate) const DIGITS: &str = include_str!("../../locale/currency_digits.json");
+
+pub(crate) fn digits(currency: &str) -> u32 {
+    static KNOWN: LazyLock<HashMap<String, u32>> = LazyLock::new(|| serde_json::from_str(DIGITS).expect("the list of currency digits is valid"));
+    KNOWN.get(currency).copied().unwrap_or(2)
+}
 
 const MAX_ROWS: usize = 200;
 const PAGE: i64 = 1000;
@@ -133,8 +145,8 @@ pub async fn tick(db: &PgPool) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Валюта записи объекта и день, на который берут курс её сумм. То же для базы — `crm.money_source` (0086): новый объект с валютой
-/// добавляют в обе, их сверяет тест `both_sides_know_the_same_currencies`.
+/// Валюта записи объекта и день, на который берут курс её сумм. То же для базы — `crm.money_source` (0086), для страниц — `OWN` и `PARENTS`
+/// в `web/src/lib/currencies.ts`: новый объект с валютой добавляют везде, их сверяет тест `both_sides_know_the_same_currencies`.
 pub(crate) struct Moneys {
     /// Подключение главной записи, если валюта у неё.
     pub join: String,
@@ -448,14 +460,25 @@ mod tests {
         .await
         .unwrap();
         assert!(objects.len() > 20);
+        // `  quote: 'currency',` и `  quote_line: { link: 'quote_id', object: 'quote' },` — одна запись на строку.
+        let page: HashMap<&str, &str> =
+            include_str!("../../web/src/lib/currencies.ts").lines().filter_map(|line| line.strip_prefix("  ")?.strip_suffix(',')?.split_once(": ")).collect();
         for (object, root, currency, day) in objects {
             let Some(ours) = moneys(&object, "c", "r") else {
-                assert_eq!(currency, None, "{object}");
+                assert_eq!((currency, page.get(object.as_str())), (None, None), "{object}");
                 continue;
             };
             let root = root.unwrap_or_else(|| panic!("{object}"));
             // У самой записи второго имени нет: `{r}` — она же.
             let alias = if root == object { "c" } else { "r" };
+            let known = page.get(object.as_str()).unwrap_or_else(|| panic!("{object} is not in currencies.ts"));
+            if root == object {
+                assert!(ours.currency.contains(&format!("c.{}", known.trim_matches('\''))), "{object}: {known}");
+            } else {
+                let mut parts = known.split('\'').skip(1).step_by(2);
+                let (link, parent) = (parts.next().unwrap(), parts.next().unwrap());
+                assert!(ours.join.contains(&format!("c.{link}")) && ours.join.contains(&format!("crm.{parent} ")), "{object}: {known}");
+            }
             assert_eq!(currency.unwrap().replace("{r}", alias), ours.currency, "{object}");
             assert!(root == object || ours.join.contains(&root), "{object}: {}", ours.join);
             // Пояс у дней разный: здесь — смотрящего, в базе — UTC.

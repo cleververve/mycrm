@@ -121,15 +121,21 @@ describe('subscriptions of an account', () => {
     expect(unavailable(row('1') as never, 'renew', new Set(), '2027-01-01')).toBeNull();
   });
 
+  it('groups the digits of the quantity', async () => {
+    list([row('1', { quantity: 1200 })]);
+    open();
+    expect((await screen.findByText('SUB-1')).closest('tr')!.textContent).toContain('Seat1,200900.00 EUR');
+  });
+
   it('shows the history without the prices that are hidden from the user', async () => {
     mocks.subscriptionChanges.mockResolvedValue([
-      { version: 2, changed_on: '2027-08-08', quantity: '10.00', unit_price: null, period_total: null, amount: null, quote_id: 'Q2', quote: 'Q-2' },
+      { version: 2, changed_on: '2027-08-08', quantity: '1200.50', unit_price: null, period_total: null, amount: null, quote_id: 'Q2', quote: 'Q-2' },
       { version: 1, changed_on: '2027-01-01', quantity: '9.00', unit_price: '900', period_total: '8100.00', amount: '8100.00', quote_id: null, quote: null },
     ]);
     const router = createMemoryRouter([{ path: '/', element: <SubscriptionChanges id="1" currency="EUR" /> }]);
     render(<RouterProvider router={router} />);
     const rows = (await screen.findAllByRole('row')).slice(1).map((r) => [...r.querySelectorAll('td')].map((cell) => cell.textContent));
-    expect(rows).toEqual([['8/8/2027', 'Q-2', '10', '', '', ''], ['1/1/2027', '', '9', '900.00', '8,100.00', '8,100.00 EUR']]);
+    expect(rows).toEqual([['8/8/2027', 'Q-2', '1,200.5', '', '', ''], ['1/1/2027', '', '9', '900.00', '8,100.00', '8,100.00 EUR']]);
   });
 
   it('knows today by the clock of the user', () => {

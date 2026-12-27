@@ -45,12 +45,16 @@ export function UnsentPage() {
     invoices,
     (invoice): Offer => {
       const outcome = queue.outcomes.get(invoice.id)?.state;
-      if (!invoice.may_send || !invoice.to || isOpen(invoice) || outcome === 'sent' || outcome === 'unknown') return 'never';
+      if (!invoice.may_send || outcome === 'sent') return 'never';
+      // Письма не будет, но снять со страницы можно: на бумаге отдают чаще всего тем, у кого адреса нет.
+      if (!invoice.to || isOpen(invoice) || outcome === 'unknown') return data?.may_skip ? 'aside' : 'never';
       return isSettled(invoice) ? 'no' : 'yes';
     },
     (invoice) => JSON.stringify([invoice.last?.id, invoice.last?.status, invoice.to, standingOf(invoice)]),
   );
   const isSending = queue.run?.isRunning === true;
+  const picked = invoices.filter(choice.isChosen);
+  const aside = invoices.filter((invoice) => choice.offer(invoice) === 'aside').length;
 
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Error | null>(null);
@@ -120,10 +124,23 @@ export function UnsentPage() {
           nameOf={(invoice) => invoice.name}
         >
           {data.may_skip && (
-            <button type="button" disabled={busy || loading || choice.chosen.length === 0} onClick={() => void mark(choice.chosen.map((invoice) => invoice.id), true)}>
-              {t('Do not email ({count})', { count: choice.chosen.length })}
+            <button type="button" disabled={busy || loading || picked.length === 0} onClick={() => void mark(picked.map((invoice) => invoice.id), true)}>
+              {t('Do not email ({count})', { count: picked.length })}
             </button>
           )}
+          {aside > 0 && (
+            <button type="button" disabled={busy} onClick={choice.asideOnly}>
+              {t('Select only those that cannot be sent ({count})', { count: aside })}
+            </button>
+          )}
+          <p role="status" className={choice.aside.length > 0 ? 'hint' : 'visually-hidden'}>
+            {choice.aside.length > 0 &&
+              t('Selected: {total}. Can be sent: {letters}. Can only be marked Do Not Email: {aside}. “Do not email” marks them all.', {
+                total: picked.length,
+                letters: choice.chosen.length,
+                aside: choice.aside.length,
+              })}
+          </p>
         </SendMany>
       )}
       {data && invoices.length > 0 && (
@@ -144,7 +161,7 @@ export function UnsentPage() {
             <tbody>
               {invoices.map((invoice) => (
                 <tr key={invoice.id}>
-                  <Check choice={choice} row={invoice} disabled={isSending || busy} label={t('Send {invoice}', { invoice: invoice.name })} />
+                  <Check choice={choice} row={invoice} disabled={isSending || busy} label={choice.offer(invoice) === 'aside' ? t('Select {invoice} for Do Not Email', { invoice: invoice.name }) : t('Send {invoice}', { invoice: invoice.name })} />
                   <td>
                     <Link className="record-number" to={`/o/${INVOICE_OBJECT}/${invoice.id}`}>
                       {invoice.name}
@@ -167,8 +184,7 @@ export function UnsentPage() {
                           {t('See the letter')}
                         </Link>
                       )}
-                      {/* Отметить такую строку нельзя, а отдают на бумаге чаще всего тем, у кого адреса нет. */}
-                      {data.may_skip && invoice.may_send && choice.offer(invoice) === 'never' && !queue.outcomes.has(invoice.id) && (
+                      {choice.offer(invoice) === 'aside' && (
                         <button type="button" className="link" disabled={isSending || busy} aria-label={t('Do not email {invoice}', { invoice: invoice.name })} onClick={() => void mark([invoice.id], true)}>
                           {t('Do not email')}
                         </button>

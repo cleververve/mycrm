@@ -2,12 +2,12 @@
 
 import type { LineUsage, UsageTerms } from '../api';
 import { inSentence, locale, t } from './i18n';
-import { amount, termName, type UsageField } from './quoteLines';
+import { amount, quantityText, termName, type UsageField } from './quoteLines';
 
 export const USAGE_RECORD_OBJECT = 'usage_record';
 
-/** Количество с разделителями тысяч, без лишних нулей. */
-export const amountOf = (value: unknown): string => Number(value).toLocaleString(locale(), { maximumFractionDigits: 4 });
+/** Объём использования; пусто — ноль. */
+export const amountOf = (value: unknown): string => quantityText(value ?? 0);
 
 /** Цена единицы: бывает мельче цента. */
 export const unitPrice = (value: number, currency: unknown): string =>

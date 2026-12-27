@@ -430,7 +430,7 @@ async fn mark(state: &AppState, user: &str, invoices: &[String]) -> Result<(), A
 /// Тема и текст ступени на языке клиента: свои из шаблона счёта или стандартные.
 fn letter(data: &Value, template: &Template, step: u8, account: Option<&str>, invoices: &[&Late]) -> (String, String) {
     let say = |phrase: &str| data["texts"][phrase].as_str().unwrap_or(phrase).to_string();
-    let amount = |amount: &str, currency: &str| money(amount, &say("1,234.5")).map(|amount| format!("{amount} {currency}").trim().to_string()).unwrap_or_default();
+    let amount = |amount: &str, currency: &str| money(amount, currency, &say("1,234.5")).map(|amount| format!("{amount} {currency}").trim().to_string()).unwrap_or_default();
     let currency = |one: &Late| one.currency.clone().unwrap_or_default();
     let list: Vec<String> = invoices
         .iter()

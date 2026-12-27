@@ -15,6 +15,7 @@ import { ApiError, api, type Board, type BoardCounts, type FieldMeta, type ListQ
 import { useObjects } from '../App';
 import { acceptQuestion, daysText, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
 import { fitsField, isOverdue, moveChanges, peoplePlaces, picklistPlaces, placeId, placeIdValue, placeValue, type Place } from '../lib/board';
+import { columnCurrency } from '../lib/currencies';
 import { clashingFields, describeFor, formatValue, isReference, lookupIds, withSeen } from '../lib/fields';
 import { t } from '../lib/i18n';
 import { kanbanLocaleText } from '../lib/gridLocale';
@@ -562,7 +563,7 @@ function CardContent({ describe, card, fields, names, today, onMove }: CardProps
         <div key={field.name} className={overdue ? 'board-overdue' : undefined}>
           <dt>{field.label}</dt>
           <dd>
-            {isReference(field) ? (names[String(value)]?.name ?? t('Not available')) : formatValue(field, value)}
+            {isReference(field) ? (names[String(value)]?.name ?? t('Not available')) : formatValue(field, value, undefined, columnCurrency(describe, field, card))}
             {overdue && ` ${t('(overdue)')}`}
           </dd>
         </div>,

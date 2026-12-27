@@ -2,6 +2,7 @@
 
 import type { FieldMeta, FieldType, ObjectDescribe, PicklistValue, RecordData, RecordTotal, RollupFunction, RollupInfo } from '../api';
 import { attributesText } from './attributes';
+import { currencyDigits } from './currencies';
 import { locale as shownLocale, t } from './i18n';
 
 /** Значение поля в состоянии формы. */
@@ -447,9 +448,16 @@ export function formatDateTime(value: unknown, locale = shownLocale()): string {
     : date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
-/** Текст значения поля для карточки и списка (lookup показывается отдельно). */
-export function formatValue(field: FieldMeta, value: unknown, locale = shownLocale()): string {
+/**
+ * Текст значения поля для карточки и списка (lookup показывается отдельно). `currency` — валюта денежного поля: знаков — сколько принято
+ * у неё, а не у поля, и больше, если они значащие. Неизвестна — как задано полем.
+ */
+export function formatValue(field: FieldMeta, value: unknown, locale = shownLocale(), currency?: unknown): string {
   if (value === null || value === undefined || value === '') return '';
+  if (field.money && typeof value === 'number' && typeof currency === 'string' && currency !== '') {
+    const digits = currencyDigits(currency);
+    return value.toLocaleString(locale, { minimumFractionDigits: digits, maximumFractionDigits: Math.max(digits, field.scale ?? 20) });
+  }
   switch (field.type) {
     case 'checkbox':
       return value === true ? t('Yes') : t('No');
