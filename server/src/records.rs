@@ -896,7 +896,8 @@ pub async fn list(
     selection = selection.recent(params.closed_days, params.selection.zone())?;
     // Число записей от порядка и колонок не зависит: считается без них.
     let total = selection.count(&mut tx).await?;
-    selection.sorted = total < MANY;
+    // Где в порядке названий стоит найденное по названию, тоже неизвестно: частое имя из конца алфавита ждало бы обхода с начала.
+    selection.sorted = total < MANY || params.selection.q.as_deref().is_some_and(|q| !q.trim().is_empty());
     let include: Vec<&str> = params.include.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
     let mut selection = selection.sort(&mut tx, sort).await?.include(&mut tx, &include).await?;
     if params.access == Some(true) {

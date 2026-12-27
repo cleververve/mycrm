@@ -26661,6 +26661,18 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
     assert_eq!(index_reads(&db, "gizmo_2_lower").await, ordered, "the list walks the whole index of names");
 }
 
+
+    // Найденного много, но в порядке названий оно может стоять в самом конце: сортируют и его, даже когда базе велено обойтись без этого.
+    let found = index_reads(&db, "gizmo_2_trgm").await;
+    let answer = read("GET", "/api/records/gizmo?q=item", None, &[("enable_sort", "off"), ("enable_seqscan", "off")]).await;
+    assert_eq!((&answer["total"], &answer["records"][0]["name"]), (&json!(10000), &json!("Item 1")));
+    let mut polls = 0;
+    while index_reads(&db, "gizmo_2_trgm").await == found {
+        polls += 1;
+        assert!(polls < 400, "the search does not read its index");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(index_reads(&db, "gizmo_2_lower").await, ordered, "the search walks the whole index of names");
 /// База недоступна или занята — это 503, а истёкший срок и чужая блокировка называют себя сами.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_busy_database_is_not_an_internal_error(db: PgPool) {

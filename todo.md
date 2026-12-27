@@ -1245,7 +1245,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-35] Make the default list order and quick search use an index [RESOLVED as of 2026-12-27, except "contains"]
-- Status: done, MC-77: список на 400 тыс. контактов — 132 → 40–60 мс (остаток — счёт записей), быстрый поиск — `ILIKE` по индексу поиска, две буквы и у него без индекса. Горстку отобранных база сортирует, а не ищет обходом индекса. «Contains» в `filter.rs` прежний: файл тогда правила MC-74
+- Status: done, MC-77: список на 400 тыс. контактов — 132 → 40–60 мс (остаток — счёт записей), быстрый поиск — `ILIKE` по индексу поиска, две буквы и у него без индекса. Горстку отобранных и всё найденное быстрым поиском база сортирует, а не ищет обходом индекса: 12 тыс. имён из конца алфавита — 260 → 19 мс, зато запрос, под который подходит четверть таблицы и больше, — 104 → 220–260 мс. «Contains» в `filter.rs` прежний: файл тогда правила MC-74
 - Severity: P3
 - Area: performance
 - Location: server/src/records.rs:516-523, 613-639, 706-732; server/src/source.rs:273-277; server/src/filter.rs:507-511
