@@ -16,7 +16,7 @@ use mycrm_server::limits::Limits;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::{AppState, app, auth};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use tower::ServiceExt;
 
 async fn system_user(db: &PgPool) -> String {
@@ -26752,6 +26752,22 @@ async fn a_snapshot_locks_all_the_records_it_reads(db: PgPool) {
     let scans = "SELECT s.relid::regclass::text, coalesce(seq_scan, 0) + coalesce(idx_scan, 0) FROM pg_stat_user_tables s JOIN crm.object_type t ON t.rel = s.relid
                   WHERE relname NOT IN ('app_user', 'role', 'user_group')";
     let (quotes, invoices) = (mycrm_server::QUOTE_TABLES, mycrm_server::INVOICE_TABLES);
+    // Счёт чтений соединение отдаёт, когда закрыто: подготовка не должна попасть в чужой замер.
+    let options = (*db.connect_options()).clone();
+    db.close().await;
+    let counts = async || -> std::collections::HashMap<String, i64> {
+        let mut alone = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        let others = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()";
+        for _ in 0..400 {
+            if sqlx::query_scalar::<_, i64>(others).fetch_one(&mut alone).await.unwrap() == 0 {
+                let counted = sqlx::query_as(scans).fetch_all(&mut alone).await.unwrap().into_iter().collect();
+                alone.close().await.unwrap();
+                return counted;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("other connections stay open");
+    };
     for (path, locked) in [
         (format!("quotes/{quote}/lines"), quotes),
         (format!("quotes/{quote}/pdf"), quotes),
@@ -26759,13 +26775,14 @@ async fn a_snapshot_locks_all_the_records_it_reads(db: PgPool) {
         (format!("invoices/{invoice}/email"), invoices),
         (format!("accounts/{account}/reminder"), invoices),
     ] {
-        let before: std::collections::HashMap<String, i64> = sqlx::query_as(scans).fetch_all(&db).await.unwrap().into_iter().collect();
-        let (pool, app) = app_with(&db, Default::default(), &[]).await;
+        let before = counts().await;
+        let pool = sqlx::PgPool::connect_with(options.clone()).await.unwrap();
+        let app = anonymous_app(&pool);
         let (status, _, answer) = call_with(&app, "GET", &format!("/api/{path}"), None, &[("cookie", &u.cookies["root"])]).await;
         assert_eq!(status, StatusCode::OK, "{path}: {answer}");
         pool.close().await;
-        let after: Vec<(String, i64)> = sqlx::query_as(scans).fetch_all(&db).await.unwrap();
-        let read: Vec<&str> = after.iter().filter(|(table, n)| before[table] < *n).map(|(table, _)| table.as_str()).collect();
+        let after = counts().await;
+        let read: Vec<&str> = after.iter().filter(|(table, n)| before[*table] < **n).map(|(table, _)| table.as_str()).collect();
         assert!(!read.is_empty(), "{path}");
         let missed: Vec<_> = read.iter().filter(|table| !locked.split(',').any(|one| one.trim() == **table)).collect();
         assert!(missed.is_empty(), "{path}: {missed:?} of {read:?}");
