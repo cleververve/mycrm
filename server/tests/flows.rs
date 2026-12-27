@@ -1099,19 +1099,15 @@ async fn a_long_answer_keeps_its_lease(db: PgPool) {
     crm.status(&acme, "done").await;
 }
 
-/// Остановка сервера: начатое, что успело, — записано, остальное — сразу в очереди. Настоящий процесс, как его останавливает
-/// выкатка.
-#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
-async fn a_stopped_server_leaves_nothing_leased(db: PgPool) {
-    let crm = Crm::new(&db).await;
-    let mut flowman = Flowman::new().await;
-    crm.flow("account", flowman.flow(json!({}))).await;
+/// Сервер своим процессом и его адрес.
+async fn program(db: &PgPool, rehearsal: &str) -> (tokio::process::Child, String) {
     let url = std::env::var("DATABASE_URL").unwrap();
-    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(db).await.unwrap();
     let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_mycrm-server"))
         .env_remove("CRM_MIGRATE")
         .env("DATABASE_URL", format!("{}/{database}", url.rsplit_once('/').unwrap().0))
         .env("CRM_BIND", "127.0.0.1:0")
+        .env("CRM_REHEARSAL", rehearsal)
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
         .stdout(std::process::Stdio::piped())
@@ -1130,6 +1126,37 @@ async fn a_stopped_server_leaves_nothing_leased(db: PgPool) {
     .await;
     // Остальной журнал читают до конца, иначе сервер остановится на полном канале.
     tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
+    (server, address)
+}
+
+/// Проба выкатки: в копии базы та же очередь и те же сроки счетов, и второй раз наружу ничего не уходит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rehearsal_sends_nothing_and_works_on_nothing(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.flow("account", flowman.flow(json!({}))).await;
+    let acme = crm.account("Acme").await;
+    let (_rehearsal, address) = program(&db, "true").await;
+    // Работающий сервер доставляет сразу и сразу же проходит по планам и счетам.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stream, b"GET /api/health HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n").await.unwrap();
+    let mut health = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut health).await.unwrap();
+    assert!(health.contains(r#""database":true"#) && health.contains(r#""worker":false"#), "{health}");
+    let left: Vec<(String, String, i32)> = sqlx::query_as("SELECT record_id::text, status, attempts FROM crm.flow_delivery").fetch_all(&db).await.unwrap();
+    assert_eq!(left, [(acme, "pending".into(), 0)]);
+    assert!(flowman.is_quiet());
+}
+
+/// Остановка сервера: начатое, что успело, — записано, остальное — сразу в очереди. Настоящий процесс, как его останавливает
+/// выкатка.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_stopped_server_leaves_nothing_leased(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.flow("account", flowman.flow(json!({}))).await;
+    let (mut server, address) = program(&db, "false").await;
     let (quick, slow) = (crm.account("Quick").await, crm.account("Slow").await);
     let mut calls = [flowman.next().await, flowman.next().await];
     calls.sort_by_key(|call| call.about().0 != quick);

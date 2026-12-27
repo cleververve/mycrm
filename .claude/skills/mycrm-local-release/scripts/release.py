@@ -223,6 +223,12 @@ class Database:
             return []  # пустая база нового компьютера
         return [int(v) for v in self.psql(VERSIONS).split()]
 
+    def flow_versions(self):
+        """Миграции встроенного Flowman: свой журнал в своей схеме."""
+        if not self.psql("SELECT to_regclass('flowman._sqlx_migrations')"):
+            return []
+        return [int(v) for v in self.psql(VERSIONS.replace('_sqlx_migrations', 'flowman._sqlx_migrations')).split()]
+
 
 def changes(before, after):
     return {t: (before.get(t), after.get(t)) for t in sorted({*before, *after}) if before.get(t) != after.get(t)}
@@ -251,6 +257,7 @@ class Release:
         self.log = self.state / 'server.log'
         self.db = self.new = self.title = self.pid = self.pidfd = self.backup = None
         self.editors = self.state.resolve() / 'packages'
+        self.has_flows = False  # новой сборке есть с чем запустить флоу
         self.new_settings = {}  # чего не было в файле настроек: допишет выкатка
         self.pages = self.state.resolve() / 'web'  # собранные клиенты: папка названа по содержимому, `current` — у работающей CRM
         self.next = None  # окружение новой сборки; прежняя возвращается со своим
@@ -385,7 +392,8 @@ class Release:
         return self.package(self.repo.parent / 'flowman', pin[1], 'server/Cargo.toml', EDITOR, ('--', '--base', '/flowman/')) / 'dist'
 
     def embed_flows(self, tree):
-        """Настройки встроенных флоу: редактор и ключ их учётных данных. Ключ в первый раз выкатка заводит сама."""
+        """Настройки встроенных флоу: редактор и ключ их учётных данных. Ключ в первый раз выкатка заводит сама; пустой в файле
+        настроек — флоу выключены нарочно."""
         editor = self.editor(tree)
         if editor is None:
             return
@@ -393,11 +401,16 @@ class Release:
         if is_kept and FLOWS_UI not in self.next:
             self.new_settings[FLOWS_UI] = str(self.editors / 'flowman')
         self.next[FLOWS_UI] = str(editor)
-        if self.next.get(FLOWS_KEY):
+        if 'CRM_URL' not in self.next:
+            say('Внимание: в настройках нет CRM_URL — вход OAuth2 у флоу вернёт браузер на http://localhost:8080')
+        self.has_flows = bool(self.next.get(FLOWS_KEY))
+        if FLOWS_KEY in self.next:
             return
         if not is_kept:
             return say(f'Внимание: флоу выключены — в окружении сервера нет {FLOWS_KEY} (docs/embedded-flows.md)')
-        self.next[FLOWS_KEY] = self.new_settings[FLOWS_KEY] = secrets.token_hex(32)
+        # Из файла ключ пропал, а CRM с ним ещё работает: другого такого нет.
+        self.next[FLOWS_KEY] = self.new_settings[FLOWS_KEY] = self.env.get(FLOWS_KEY) or secrets.token_hex(32)
+        self.has_flows = True
 
     def save_settings(self):
         """До запуска: ключ, которым уже что-то зашифровано, терять нельзя."""
@@ -413,7 +426,8 @@ class Release:
             out.flush()
             os.fsync(out.fileno())
         if FLOWS_KEY in self.new_settings:
-            say(f'Внимание: заведён ключ флоу, {FLOWS_KEY} в {path}. Его нет в копиях базы: сохранить в надёжном месте')
+            what = 'ключ флоу возвращён в настройки' if self.env.get(FLOWS_KEY) else 'заведён ключ флоу'
+            say(f'Внимание: {what}, {FLOWS_KEY} в {path}. Его нет в копиях базы: сохранить в надёжном месте')
 
     def package(self, sibling, sha, pinned=f'web/{PINNED}', source='.', build=()):
         """Готовый пакет — package.json и dist; собирается один раз на коммит."""
@@ -567,10 +581,11 @@ class Release:
                 raise Refused(f'на копии базы новая сборка не запустилась; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
             if status(free, '/') != 200:
                 raise Refused('новая сборка не отдаёт страницу CRM')
-            if flows_work(free) is False:
+            if self.has_flows and not flows_work(free):
                 raise Refused(f'на копии базы не запустились флоу; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
             versions = copy.versions()
             added = sorted(set(versions) - set(self.db.versions()))
+            flow_versions = sorted(set(copy.flow_versions()) - set(self.db.flow_versions()))
             diff = changes(before, copy.counts())
         finally:
             if process and process.poll() is None:
@@ -578,6 +593,8 @@ class Release:
                 process.wait()
             subprocess.run(['docker', 'rm', '-fv', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         say(f'Новые миграции: {", ".join(f"{v:04}" for v in added) or "нет"}. Число строк на копии:')
+        if flow_versions:
+            say(f'  у Flowman — {", ".join(map(str, flow_versions))}: сорвётся выкатка после них — с прежней сборкой CRM работает, а флоу нет')
         show(diff)
         # Сервер убирает эти строки и сам, но стереть их могла и миграция: решает человек.
         if added and (fewer := [f'{t}: {diff[t][0]} → {diff[t][1]}' for t in TRANSIENT if t in diff and diff[t][1] is not None and diff[t][1] < (diff[t][0] or 0)]):
@@ -669,12 +686,12 @@ class Release:
         show(diff)
         if (port := self.https_port()) and status(port, scheme='https') != 401:
             say(f'Внимание: HTTPS на порту {port} не отвечает')
-        if flows_work(self.args.port) is False:
-            say(f'Внимание: флоу не работают, причина — в {self.log}')
         if unexpected := set(lost(diff)) - set(expected_loss):
             raise Refused(f'строк стало меньше, чем на пробе: {", ".join(sorted(unexpected))}; копия — {self.backup}')
         if versions != expected_versions:
             raise Refused(f'миграции базы не те, что после пробы: {sorted(set(versions) ^ set(expected_versions))}')
+        if self.has_flows and not flows_work(self.args.port):
+            raise Refused('CRM работает, а флоу не запустились')
 
     def launch(self, title):
         if (other := listener(self.args.port)) is not None:
@@ -898,6 +915,8 @@ class Release:
                 say('Прежняя сборка страницу не отдаёт: если Vite был остановлен, запустить его снова')
         else:
             crm = f'на порту {self.args.port} pid {pid}' + (', не из этой выкатки' if self.db else '')
+        if pid and flows_work(self.args.port) is False:
+            crm += f', но ФЛОУ НЕ РАБОТАЮТ, причина — в {self.log}'
         if self.aside:
             say(f'ВНИМАНИЕ: настоящая база — {self.aside}, а {self.db.name} — база из копии. Переименовать их обратно, потом release.py deploy')
         base = f'миграции базы — до {max(self.db.versions(), default=0):04}' if self.db else 'база не проверена'

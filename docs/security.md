@@ -14,7 +14,7 @@
 - Смена своего пароля считается отдельно от входа, у каждого пользователя.
 - **Очередь.** Одновременно хэшируются четыре пароля, остальные ждут до 20 секунд, дальше — `503 busy`.
 
-**Программы** входят по токену, и пускает он только к записям: [program-access.md](program-access.md).
+**Программы** входят по токену, и пускает он только к записям, а токен администратора — ещё и к флоу (`/flowman/mcp`): [program-access.md](program-access.md).
 
 **Адрес** — у соединения. Запросу с этого же компьютера сервер верит на слово: последний адрес в `X-Forwarded-For` дописывает
 посредник, при разработке это Vite (`xfwd` в `web/vite.config.ts`). У IPv6 адресом считается сеть /64, а в одной
@@ -25,6 +25,8 @@
 - Каждый ответ `/api/*`: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, CSP `default-src 'none'; frame-ancestors 'none'`.
 - `X-Request-Id` — номер запроса; ответы с секретом не сжимаются: [server-log.md](server-log.md). Без входа, кроме самого входа и списка языков,
   отвечает `GET /api/health`: только «да» и «нет».
+- Встроенные флоу ([embedded-flows.md](embedded-flows.md)) — администратору. Без входа отвечают webhook (его адрес и есть право), `/flowman/health`,
+  `/flowman/auth/session` («не вошёл») и возврат от провайдера OAuth2. CSP у редактора своя, `no-store` там ставит Flowman.
 - Страница: CSP — только свои скрипты и адреса, `Referrer-Policy: same-origin`, `nosniff` (`server/src/web.rs`).
 - По сети — только HTTPS: [https.md](https.md).
 

@@ -1659,6 +1659,7 @@
  "{name} is deleted.": "{name} er slettet.",
  "Flows": "Flows",
  "Flows can no longer be chosen from the list.": "Flows kan ikke længere vælges fra listen.",
+ "Flows do not work. The reason is in the log of the server.": "Flows virker ikke. Årsagen står i serverens log.",
  "Flows of Flowman": "Flows i Flowman",
  "Events": "Begivenheder",
  "Failed": "Mislykket",

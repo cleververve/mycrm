@@ -40,11 +40,15 @@ pub fn note_panics() {
     std::panic::set_hook(Box::new(move |panic| {
         let place = panic.location().map(ToString::to_string).unwrap_or_default();
         tracing::error!("panicked at {place}");
-        // У Flowman в собранном тексте бывают данные флоу; записанный в коде их не несёт.
-        if !place.contains("flowman") || panic.payload().is::<&'static str>() {
+        if may_show(&place, panic.payload().is::<&'static str>()) {
             usual(panic);
         }
     }));
+}
+
+/// Можно ли печатать текст паники. Собранный на ходу в чужом коде несёт данные флоу: оттуда годится только записанный в коде.
+fn may_show(place: &str, is_written: bool) -> bool {
+    is_written || place.starts_with("src/")
 }
 
 /// Номер, который прислал клиент, не нужен: по чужому в журнале ничего не найти.
@@ -115,6 +119,15 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_panic_outside_of_the_crm_is_not_shown() {
+        let ours = std::panic::Location::caller().to_string();
+        assert!(may_show(&ours, false), "{ours}");
+        for place in ["/home/u/.cargo/git/checkouts/flowman-1/2/rust/server/src/a.rs:1:1", "/rustc/1/library/core/src/str/mod.rs:1:1"] {
+            assert_eq!((may_show(place, false), may_show(place, true)), (false, true), "{place}");
         }
     }
 

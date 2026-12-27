@@ -227,9 +227,10 @@ describe('the editor of flows', () => {
   });
 
   it('is on the menu when flows are broken, and not when they are off', async () => {
-    expect(await start(false)).not.toBeNull();
+    const warning = () => screen.queryByText(/Flows do not work/);
+    expect([await start(false), warning()].map(Boolean)).toEqual([true, true]);
     cleanup();
-    expect(await start(null)).toBeNull();
+    expect([await start(null), warning()].map(Boolean)).toEqual([false, false]);
   });
 });
 

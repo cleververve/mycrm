@@ -1659,6 +1659,7 @@
  "{name} is deleted.": "{name} видалено.",
  "Flows": "Флоу",
  "Flows can no longer be chosen from the list.": "Вибирати флоу зі списку більше не можна.",
+ "Flows do not work. The reason is in the log of the server.": "Флоу не працюють. Причина — у журналі сервера.",
  "Flows of Flowman": "Флоу Flowman",
  "Events": "Події",
  "Failed": "Невдалі",

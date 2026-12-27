@@ -1659,6 +1659,7 @@
  "{name} is deleted.": "{name} er slettet.",
  "Flows": "Flyter",
  "Flows can no longer be chosen from the list.": "Flyter kan ikke lenger velges fra listen.",
+ "Flows do not work. The reason is in the log of the server.": "Flyter virker ikke. Årsaken står i serverloggen.",
  "Flows of Flowman": "Flyter i Flowman",
  "Events": "Hendelser",
  "Failed": "Mislyktes",

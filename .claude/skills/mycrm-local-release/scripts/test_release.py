@@ -69,7 +69,8 @@ elif a[0] == 'exec':
         if 'query_to_xml' in sql:
             hang('counts')
             if c == 'db': hang('counts-live')
-            print('\n'.join(l for l in lines if not l.startswith('mig')))
+            print('\n'.join(l for l in lines if not l.startswith(('mig', 'flowmig'))))
+        elif 'flowman._sqlx_migrations' in sql: print('\n'.join(l.split()[1] for l in lines if l.startswith('flowmig')))
         elif '_sqlx_migrations' in sql:
             if c != 'db': hang('versions')
             stands = [l[4:] for l in lines if l.startswith('mig')]
@@ -144,8 +145,10 @@ fn main() {
             if let Some(page) = page { let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len()).as_bytes()); let _ = s.write_all(&page); continue; }
         }
         if b.starts_with(b"GET /api/health ") {
-            let works = !std::path::Path::new(&format!("{dir}/fail-flows")).exists();
-            let body = if std::env::var("CRM_FLOWS_KEY").is_ok() { format!("{{\"flows\": {works}}}") } else { "{}".into() };
+            let fails = |name: &str| std::path::Path::new(&format!("{dir}/{name}")).exists();
+            let works = !fails("fail-flows") && !(live && fails("fail-flows-live"));
+            if fails("silent-flows") { continue; }
+            let body = if std::env::var("CRM_FLOWS_KEY").is_ok_and(|key| !key.is_empty()) { format!("{{\"flows\": {works}}}") } else { "{}".into() };
             let _ = s.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
             continue;
         }
@@ -536,10 +539,47 @@ class ReleaseTest(unittest.TestCase):
         self.editor('one')
         self.settings('')
         head, before = self.head(), (self.dir / 'server.env').read_text()
-        (self.fake / 'fail-flows').touch()
-        self.assertIn('на копии базы не запустились флоу', self.release('deploy', 'mc-1', code=1))
-        self.untouched(head)
-        self.assertEqual((self.dir / 'server.env').read_text(), before)
+        # Молчание — тоже не «работают».
+        for why in ('fail-flows', 'silent-flows'):
+            (self.fake / why).touch()
+            self.assertIn('на копии базы не запустились флоу', self.release('deploy', 'mc-1', code=1))
+            self.untouched(head)
+            self.assertEqual((self.dir / 'server.env').read_text(), before)
+            (self.fake / why).unlink()
+        # На копии работали, а на рабочей базе нет: CRM остаётся на новой сборке, но это не «Готово».
+        (self.fake / 'fail-flows-live').touch()
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertIn('флоу не запустились', out)
+        self.assertRegex(out.splitlines()[-1], 'работает новая сборка.*ФЛОУ НЕ РАБОТАЮТ')
+        self.assertNotIn('Готово', out)
+
+    def test_new_migrations_of_flows_are_named(self):
+        self.editor('one')
+        self.settings('')
+        self.release('deploy', 'mc-1', code=0)
+        kept = SERVER
+        try:
+            globals()['SERVER'] = SERVER.replace('    hang(live, "bind");', '    { use std::fs::OpenOptions; let _ = writeln!(OpenOptions::new().append(true).open(&file).unwrap(), "flowmig 17"); }\n    hang(live, "bind");')
+            self.editor('two')
+        finally:
+            globals()['SERVER'] = kept
+        self.assertRegex(self.release('check', 'mc-1', code=0), 'Новые миграции: нет[^\\n]*\\n  у Flowman — 17:')
+
+    def test_a_key_that_left_the_settings_comes_back(self):
+        self.editor('one')
+        self.settings('')
+        self.release('deploy', 'mc-1', code=0)
+        key = self.given('live')['CRM_FLOWS_KEY']
+        self.settings('CRM_COOKIE_SECURE=false')
+        out = self.release('deploy', code=0)
+        self.assertIn('ключ флоу возвращён в настройки', out)
+        self.assertIn(f'\nCRM_FLOWS_KEY={key}\n', (self.dir / 'server.env').read_text())
+        self.assertEqual(self.given('live')['CRM_FLOWS_KEY'], key)
+        # Пустой — выключены нарочно.
+        self.settings('CRM_FLOWS_KEY=\n')
+        self.release('deploy', code=0)
+        self.assertEqual(self.given('live')['CRM_FLOWS_KEY'], '')
+        self.assertIn('CRM_FLOWS_KEY=\n', (self.dir / 'server.env').read_text())
 
     def test_flows_are_off_when_there_is_nowhere_to_keep_the_key(self):
         self.editor('one')

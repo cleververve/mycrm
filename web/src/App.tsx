@@ -164,7 +164,11 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
   const { data: waiting, reload: recount } = useAsync((signal) => api.approvalCount(signal), [pathname]);
   // Копии базы остановились — об этом говорится на каждой странице, пока их не починят.
   const { data: backups } = useAsync((signal) => (me.is_admin ? api.backups(signal) : Promise.resolve(null)), [me.is_admin, pathname]);
-  const warning = backups && backupWarning(backups);
+  const warnings = [
+    backups && backupWarning(backups),
+    // Расписания и webhook молчат: само это незаметно.
+    me.is_admin && me.flows === false && t('Flows do not work. The reason is in the log of the server.'),
+  ].filter((text) => typeof text === 'string');
   // Пока вход не повторён, спрашивать сервер не о чем.
   useEffect(() => {
     if (asleep) return;
@@ -244,11 +248,11 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
             <GlobalSearch />
           </header>
           {/* Вне прокрутки: страница списка занимает всю оставшуюся высоту. */}
-          {warning && (
-            <div className="error-banner" role="status">
-              {warning}
+          {warnings.map((text) => (
+            <div key={text} className="error-banner" role="status">
+              {text}
             </div>
-          )}
+          ))}
           <div className="content-body" ref={body} tabIndex={-1}>
             {/* Не в меню: на узком экране оно уже закрыто. */}
             <ErrorBanner error={signOutError} />

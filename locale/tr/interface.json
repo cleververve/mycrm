@@ -1659,6 +1659,7 @@
  "{name} is deleted.": "{name} silindi.",
  "Flows": "Akışlar",
  "Flows can no longer be chosen from the list.": "Akışlar artık listeden seçilemez.",
+ "Flows do not work. The reason is in the log of the server.": "Akışlar çalışmıyor. Nedeni sunucu günlüğünde.",
  "Flows of Flowman": "Flowman akışları",
  "Events": "Olaylar",
  "Failed": "Başarısız",

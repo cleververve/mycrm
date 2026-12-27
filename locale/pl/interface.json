@@ -1659,6 +1659,7 @@
  "{name} is deleted.": "Usunięto: {name}.",
  "Flows": "Przepływy",
  "Flows can no longer be chosen from the list.": "Nie będzie można wybierać przepływów z listy.",
+ "Flows do not work. The reason is in the log of the server.": "Przepływy nie działają. Przyczyna jest w dzienniku serwera.",
  "Flows of Flowman": "Przepływy Flowman",
  "Events": "Zdarzenia",
  "Failed": "Nieudane",

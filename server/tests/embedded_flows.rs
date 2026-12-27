@@ -189,7 +189,7 @@ async fn programs_use_the_token_of_an_administrator(db: PgPool) {
         crm.send("POST", "/flowman/mcp", &all, Some(hello.clone())).await.status
     };
     let (root, dana) = (&tokens[0], &tokens[1]);
-    assert!(![401, 403].contains(&ask(&[("authorization", &root.1)]).await));
+    assert_eq!(ask(&[("authorization", &root.1)]).await, 200);
     assert_eq!(ask(&[("authorization", &dana.1)]).await, 403);
     assert_eq!(ask(&[("authorization", "Bearer mcrm_unknown")]).await, 401);
     assert_eq!(ask(&[("cookie", &root.0)]).await, 401);
@@ -248,12 +248,16 @@ async fn the_crm_works_without_flows(db: PgPool) {
     let kept = json!({"name": "secret", "type": "apiKey", "content": {"api_key": "made up"}});
     let made = crm.send("POST", "/flowman/api/credentials", &[("cookie", &root)], Some(kept)).await;
     assert!(made.status < 300, "{} {}", made.status, made.text);
+    assert!(crm.send("POST", "/flowman/api/flows", &[("cookie", &root)], Some(flow("kept"))).await.status < 300);
     crm.flows.stop().await;
-    // Ключ потеряли или подменили: учётные данные флоу им не открыть.
+    // Флоу есть, а ключа нет — беда; пустой ключ — выключили нарочно.
+    expect(start(&db, None, USUAL).await, &root, json!(false), "log").await;
+    expect(start(&db, Some(""), USUAL).await, &root, Value::Null, "CRM_FLOWS_KEY").await;
+    // Ключ подменили: учётные данные флоу им не открыть.
     expect(start(&db, Some(OTHER_KEY), USUAL).await, &root, json!(false), "log").await;
 }
 
-/// Настоящая программа: проба на копии ничего не начинает, а остановка ждёт начатый запуск.
+/// Настоящая программа: флоу в ней работают, а проба на копии ни одного не начинает. Доставки прежних флоу — в `flows.rs`.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_program_runs_flows_and_a_rehearsal_does_not(db: PgPool) {
     let crm = start(&db, Some(KEY), USUAL).await;

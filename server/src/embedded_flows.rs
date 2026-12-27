@@ -65,9 +65,17 @@ pub struct Start {
 impl Flows {
     /// `var` — переменные окружения. Зовётся внутри tokio.
     pub async fn start(db: &PgPool, start: Start, var: impl Fn(&str) -> Option<String>) -> Self {
-        if var(KEY).is_none_or(|key| key.trim().is_empty()) {
-            tracing::info!("flows are off: {KEY} is not set");
-            return Self::Off;
+        match var(KEY) {
+            Some(key) if !key.is_empty() => {}
+            // Пустой ключ — выключены нарочно, а пропавший при живых флоу — беда.
+            None if has_flows(db).await => {
+                tracing::error!("flows do not work: {KEY} is gone from the settings; set the one they were saved with");
+                return Self::Failed;
+            }
+            _ => {
+                tracing::info!("flows are off: {KEY} is not set");
+                return Self::Off;
+            }
         }
         let host = Host {
             people: Arc::new(Administrators(db.clone())),
@@ -101,6 +109,12 @@ impl Flows {
             flowman.stop().await;
         }
     }
+}
+
+/// Есть ли в базе флоу; таблицы может и не быть.
+async fn has_flows(db: &PgPool) -> bool {
+    let sql = "SELECT EXISTS (SELECT 1 FROM flowman.flows)";
+    sqlx::query_scalar(sql).fetch_one(db).await.unwrap_or(false)
 }
 
 /// Остальные ядра — запросам CRM и её базе.
