@@ -1,0 +1,235 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+
+import { ApiError, type UnsentInvoice, type UnsentList } from '../api';
+import { useSendQueue } from '../lib/sendQueue';
+import { closingWarns } from '../test/dom';
+import { UnsentPage } from './UnsentPage';
+
+const mocks = vi.hoisted(() => ({ unsentInvoices: vi.fn(), invoiceEmail: vi.fn(), sendInvoice: vi.fn(), saveRecords: vi.fn() }));
+vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
+
+const invoice = (n: number, extra: Partial<UnsentInvoice> = {}): UnsentInvoice => ({
+  id: `I${n}`, name: `INV-${n}`, kind: 'Invoice', account: { id: 'A1', name: 'Acme' }, to: `pay${n}@acme.test`, total: '100', currency: 'EUR', issue_date: '2026-12-01', due_date: '2026-12-31', last: null, may_send: true, ...extra,
+});
+const list = (invoices: UnsentInvoice[], extra: Partial<UnsentList> = {}): UnsentList => ({ from: 'Us <billing@us.test>', is_partial: false, may_skip: true, invoices, total: invoices.length, ...extra });
+const open = () => {
+  const router = createMemoryRouter([{ path: '/unsent', element: <UnsentPage /> }, { path: '*', element: <p>elsewhere</p> }], { initialEntries: ['/unsent'] });
+  render(<RouterProvider router={router} />);
+  return router;
+};
+const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
+const check = (name: string) => screen.findByRole<HTMLInputElement>('checkbox', { name });
+const row = (name: string) => screen.getByRole('link', { name }).closest('tr')!;
+/** Ответ, которого ждут. */
+function later<T>() {
+  let give!: (value: T) => void;
+  let refuse!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { give = yes; refuse = no; });
+  return { promise, give: (value: T) => act(async () => give(value)), refuse: (error: Error) => act(async () => refuse(error)) };
+}
+const send = async (count: number) => {
+  fireEvent.click(await screen.findByRole('button', { name: `Send letters (${count})` }));
+  fireEvent.click(button(count === 1 ? 'Send 1 letter' : `Send ${count} letters`));
+};
+
+beforeEach(() => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1), invoice(2, { account: { id: 'A2', name: 'Globex' } }), invoice(3)]));
+  mocks.invoiceEmail.mockImplementation(async (id: string) => ({ subject: `About ${id}`, body: 'Hello', to: 'other@acme.test', skip_email: false, emails: [{ id: 99 }] }));
+  mocks.sendInvoice.mockResolvedValue({ id: 8, status: 'sent' });
+});
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+test('what can be sent is chosen, and the rest says why not', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([
+    invoice(1, { last: { id: 5, status: 'failed', error: '550 no such user' } }),
+    invoice(2, { to: '' }),
+    invoice(3, { last: { id: 6, status: 'unknown', error: null } }),
+    invoice(4, { last: { id: 7, status: 'sending', error: null } }),
+    invoice(5, { may_send: false }),
+    invoice(6, { to: null }),
+    invoice(7, { kind: 'Credit note', total: '-5' }),
+  ], { total: 700 }));
+  open();
+  const states = [];
+  for (let n = 1; n <= 7; n++) {
+    const box = await check(`Send INV-${n}`);
+    states.push(`${box.checked} ${box.disabled}`);
+  }
+  expect(states).toEqual(['true false', 'false true', 'false true', 'false true', 'false true', 'false true', 'true false']);
+  expect(row('INV-1').textContent).toContain('Not sent: 550 no such user');
+  expect(within(row('INV-2')).getByRole('link', { name: 'add Invoice Email' }).getAttribute('href')).toBe('/o/account/A1');
+  expect(row('INV-3').textContent).toContain('Not known whether an earlier letter was sent');
+  expect(row('INV-4').textContent).toContain('is being sent right now');
+  expect(row('INV-5').textContent).toContain('You may not send this invoice.');
+  expect(row('INV-6').textContent).toContain('You do not see the address');
+  expect(row('INV-7').textContent).toContain('Credit note');
+  expect(screen.getByRole('link', { name: 'See the letter about INV-2' }).getAttribute('href')).toBe('/o/invoice/I2#email');
+  expect(screen.queryByRole('link', { name: 'See the letter about INV-5' })).toBeNull();
+  expect(screen.getByText(/7 oldest invoices out of 700/)).toBeTruthy();
+  // Всё или ничего.
+  fireEvent.click(await check('Send every invoice that can be sent'));
+  expect(button('Send letters (0)').disabled).toBe(true);
+  fireEvent.click(await check('Send every invoice that can be sent'));
+  expect(button('Send letters (2)').disabled).toBe(false);
+});
+
+test('letters go one by one to the address of the row, after a question', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1, { last: { id: 5, status: 'failed', error: 'x' } }), invoice(2, { account: { id: 'A2', name: 'Globex' } }), invoice(3), invoice(4)]));
+  open();
+  fireEvent.click(await check('Send INV-4'));
+  fireEvent.click(button('Send letters (3)'));
+  expect(screen.getByRole('alertdialog').textContent).toContain('3 letters to 2 customers will be sent. A letter that is sent cannot be taken back.');
+  // Удержанный Enter попадёт в Cancel.
+  expect(document.activeElement).toBe(button('Cancel'));
+  fireEvent.click(button('Cancel'));
+  expect(document.activeElement).toBe(button('Send letters (3)'));
+  expect(mocks.invoiceEmail).not.toHaveBeenCalled();
+
+  const answers = [later(), later(), later()];
+  answers.forEach((answer) => mocks.sendInvoice.mockReturnValueOnce(answer.promise));
+  fireEvent.click(button('Send letters (3)'));
+  const yes = button('Send 3 letters');
+  fireEvent.click(yes);
+  fireEvent.click(yes);
+  await waitFor(() => expect(mocks.sendInvoice).toHaveBeenCalledTimes(1));
+  // `after` — из списка, а не из письма: письмо коллеги, ушедшее с тех пор, остановит это.
+  expect(mocks.sendInvoice).toHaveBeenLastCalledWith('I1', { to: 'pay1@acme.test', subject: 'About I1', body: 'Hello', after: 5 });
+  expect(document.activeElement).toBe(button('Stop'));
+  expect(screen.getByText('Sent 0 of 3.').getAttribute('role')).toBe('status');
+  expect((await check('Send INV-4')).disabled).toBe(true);
+  expect(closingWarns()).toBe(true);
+  await answers[0]!.give(null);
+  await waitFor(() => expect(mocks.sendInvoice).toHaveBeenCalledTimes(2));
+  expect(mocks.sendInvoice.mock.lastCall![1].after).toBeNull();
+  expect(row('INV-1').textContent).toContain('Sent');
+  expect(screen.getByText('Sent 1 of 3.')).toBeTruthy();
+  await answers[1]!.refuse(new ApiError(409, 'already_emailed', 'this invoice has been emailed', null));
+  await waitFor(() => expect(mocks.sendInvoice).toHaveBeenCalledTimes(3));
+  // Ушедших счетов в списке больше нет; почему не ушло письмо о пропавшем, говорит итог.
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(4)]));
+  await answers[2]!.give(null);
+  const said = await screen.findByText('Sent 2 of 3. 1 letter was not sent.');
+  expect(document.activeElement).toBe(said);
+  await waitFor(() => expect(screen.queryByRole('link', { name: 'INV-1' })).toBeNull());
+  expect(screen.getByRole('listitem').textContent).toMatch(/^INV-2: Another letter has been sent since/);
+  expect((await check('Send INV-4')).checked).toBe(false);
+  expect(mocks.unsentInvoices).toHaveBeenCalledTimes(2);
+  expect(closingWarns()).toBe(false);
+});
+
+test('a queue that is running does not start again', async () => {
+  const send = vi.fn(async () => {});
+  const { result } = renderHook(() => useSendQueue(async () => send, vi.fn()));
+  await act(async () => {
+    result.current.start([{ id: '1' }]);
+    result.current.start([{ id: '1' }]);
+  });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+test('Stop lets the letter in hand go and starts no other', async () => {
+  const answer = later();
+  mocks.sendInvoice.mockReturnValueOnce(answer.promise);
+  open();
+  await send(3);
+  await waitFor(() => expect(mocks.sendInvoice).toHaveBeenCalled());
+  fireEvent.click(button('Stop'));
+  expect(button('Stopping after this letter…')).toBeTruthy();
+  await answer.give(null);
+  await screen.findByText('Sent 1 of 3. 2 letters were not started.');
+  expect(mocks.invoiceEmail).toHaveBeenCalledTimes(1);
+});
+
+test('leaving is asked about, and then nothing more is sent', async () => {
+  const answer = later();
+  mocks.sendInvoice.mockReturnValueOnce(answer.promise);
+  const router = open();
+  await send(3);
+  await waitFor(() => expect(mocks.sendInvoice).toHaveBeenCalled());
+  await act(async () => router.navigate('/elsewhere'));
+  const question = screen.getByRole('alertdialog', { name: 'Letters are being sent' });
+  fireEvent.click(within(question).getByRole('button', { name: 'Leave' }));
+  await screen.findByText('elsewhere');
+  await answer.give(null);
+  await act(async () => {});
+  expect(mocks.invoiceEmail).toHaveBeenCalledTimes(1);
+});
+
+test('a letter whose answer was lost is not offered again', async () => {
+  mocks.sendInvoice.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  open();
+  await send(3);
+  await screen.findByText('Sent 0 of 3. It is not known whether 1 letter was sent. 2 letters were not started.');
+  expect(screen.getByText(/^Sending has stopped: The answer did not arrive/)).toBeTruthy();
+  const box = await check('Send INV-1');
+  expect([box.checked, box.disabled]).toEqual([false, true]);
+  expect(row('INV-1').textContent).toContain('Not known whether it was sent');
+  // И после следующей отправки: список о том письме мог ничего не узнать.
+  await send(2);
+  await screen.findByText('Sent 2 of 2.');
+  expect((await check('Send INV-1')).disabled).toBe(true);
+  expect(mocks.sendInvoice.mock.calls.map(([id]) => id)).toEqual(['I1', 'I2', 'I3']);
+});
+
+test('an invoice marked since then is not sent', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1)]));
+  mocks.invoiceEmail.mockResolvedValue({ subject: 'S', body: 'B', skip_email: true });
+  open();
+  await send(1);
+  await screen.findByText('Sent 0 of 1. 1 letter was not sent.');
+  expect(mocks.sendInvoice).not.toHaveBeenCalled();
+  expect(row('INV-1').textContent).toContain('marked Do Not Email since this page was loaded');
+});
+
+test('invoices that are not emailed leave the list and come back', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1), invoice(2), invoice(3, { to: '' })]));
+  mocks.saveRecords.mockResolvedValueOnce([{ id: 'I1', action: 'updated' }, { error: { code: 'validation_failed', message: 'a rule forbids it', field: null } }]);
+  open();
+  fireEvent.click(await screen.findByRole('button', { name: 'Do not email (2)' }));
+  const said = await screen.findByText('1 invoice is marked Do Not Email and is no longer here.');
+  expect(mocks.saveRecords).toHaveBeenCalledWith('invoice', { records: [{ id: 'I1', skip_email: true }, { id: 'I2', skip_email: true }] });
+  expect(screen.getByRole('alert').textContent).toBe('1 invoice was not changed: a rule forbids it');
+  expect(document.activeElement).toBe(said);
+  await waitFor(() => expect(mocks.unsentInvoices).toHaveBeenCalledTimes(2));
+  mocks.saveRecords.mockResolvedValue([{ id: 'I1', action: 'updated' }]);
+  fireEvent.click(button('Undo'));
+  await screen.findByText('1 invoice is back in the list.');
+  expect(mocks.saveRecords).toHaveBeenLastCalledWith('invoice', { records: [{ id: 'I1', skip_email: false }] });
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  // Адреса нет — на бумаге отдают как раз такие.
+  fireEvent.click(button('Do not email INV-3'));
+  await waitFor(() => expect(mocks.saveRecords).toHaveBeenLastCalledWith('invoice', { records: [{ id: 'I3', skip_email: true }] }));
+});
+
+test('more than one batch is marked part by part', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list(Array.from({ length: 201 }, (_, n) => invoice(n))));
+  mocks.saveRecords.mockImplementation(async (_: string, { records }: { records: { id: string }[] }) => records.map(({ id }) => ({ id, action: 'updated' })));
+  open();
+  await screen.findByText('INV-1');
+  fireEvent.click(screen.getByText('Do not email (201)'));
+  await screen.findByText('201 invoices are marked Do Not Email and are no longer here.');
+  expect(mocks.saveRecords.mock.calls.map(([, { records }]) => records.length)).toEqual([200, 1]);
+});
+
+test('without mail or a part of the invoice there is nothing to press', async () => {
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1)], { from: null, may_skip: false }));
+  open();
+  await screen.findByText(/Email is not set up yet/);
+  expect(button('Send letters (1)').disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: /^Do not email/ })).toBeNull();
+  cleanup();
+  mocks.unsentInvoices.mockResolvedValue(list([invoice(1, { may_send: false })], { is_partial: true }));
+  open();
+  await screen.findByText(/do not show you all of an invoice/);
+  cleanup();
+  mocks.unsentInvoices.mockResolvedValue(list([]));
+  open();
+  await screen.findByText('Every issued invoice is emailed or marked Do Not Email.');
+  expect(screen.queryByRole('table')).toBeNull();
+});

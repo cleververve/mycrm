@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use tracing::Instrument;
 
-use crate::access::{Access, Action};
+use crate::access::{Access, Action, Saving};
 use crate::auth::CurrentUser;
-use crate::billing::{INVOICE_LINE_OBJECT, INVOICE_OBJECT, require_invoice};
+use crate::billing::{ACCOUNT_OBJECT, INVOICE_LINE_OBJECT, INVOICE_OBJECT, require_invoice};
 use crate::error::{ApiError, ApiJson, internal};
 use crate::language::{self, Cache};
 use crate::mail::{Failure, Letter, addresses, foreign};
@@ -23,6 +23,10 @@ use crate::{AppState, INVOICE_TABLES, begin_as, begin_snapshot, system_update};
 
 const CONTACT_OBJECT: &str = "contact";
 pub(crate) const MAX_RECIPIENTS: usize = 20;
+/// Сколько строк на странице, откуда отправляют нескольким.
+pub(crate) const MAX_LISTED: i64 = 500;
+/// Чем кончилось письмо. Начатое и за пять минут не конченное осталось без сервера: чем оно кончилось, неизвестно.
+pub(crate) const STATUS: &str = "CASE WHEN status = 'sending' AND created_date < now() - interval '5 minutes' THEN 'unknown' ELSE status END";
 
 /// Письма счёта, новые впереди. Отправка, которая началась и за пять минут не кончилась, осталась без сервера: чем она
 /// кончилась, неизвестно.
@@ -38,10 +42,14 @@ const TOLD: [&str; 6] = ["account_id", "currency", "total", "balance", "due_date
 const NEEDED: [(&str, &[&str]); 2] =
     [("invoice", &["account_id", "currency", "total", "issue_date", "due_date"]), ("invoice_line", &["description", "quantity", "unit_price", "amount"])];
 
-/// Закрыта ли пользователю часть счёта: в документ, который собирают его правами, она не попадёт.
+/// Закрыта ли ролям пользователя часть любого счёта.
+pub(crate) fn hides_part(access: &Access) -> bool {
+    NEEDED.iter().any(|(object, fields)| !access.can(object, Action::Read) || fields.iter().any(|field| access.field_hidden(object, field)))
+}
+
+/// Закрыта ли пользователю часть этого счёта: в документ, который собирают его правами, она не попадёт.
 pub(crate) fn is_partial(access: &Access, data: &Value) -> bool {
-    !data["invoice"]["account"]["id"].is_string()
-        || NEEDED.iter().any(|(object, fields)| !access.can(object, Action::Read) || fields.iter().any(|field| access.field_hidden(object, field)))
+    !data["invoice"]["account"]["id"].is_string() || hides_part(access)
 }
 
 pub(crate) fn partial() -> ApiError {
@@ -55,6 +63,66 @@ async fn require_issued(conn: &mut PgConnection, id: &str) -> Result<(), ApiErro
         return Err(ApiError::bad_request("validation_failed", "issue the invoice first: a draft is not sent to the customer"));
     }
     Ok(())
+}
+
+/// `GET /api/unsent-invoices` → `{"from", "is_partial", "may_skip", "invoices", "total"}`: выставленные счета и кредит-ноты, которые клиенту ещё не
+/// отправляли, давние впереди. `may_skip` — вправе ли пользователь отметить счёт как не отправляемый.
+pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_snapshot(&state.db, &user.id, INVOICE_TABLES).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    access.require(INVOICE_OBJECT, Action::Read)?;
+    // Письмо могло уйти, а отметка на счёте — не записаться: смотрим и сами письма.
+    let sql = format!(
+        "WITH unsent AS MATERIALIZED (
+             SELECT t.id, t.issue_date FROM crm.invoice t
+              WHERE t.emailed_date IS NULL AND t.skip_email IS NOT TRUE AND t.status <> 'Draft' AND NOT t.is_deleted
+                AND NOT EXISTS (SELECT 1 FROM crm.invoice_email e WHERE e.invoice_id = t.id AND e.status = 'sent') AND {})
+         SELECT t.id::text, coalesce({}, false), (SELECT count(*) FROM unsent),
+                (SELECT jsonb_build_object('id', id, 'status', {STATUS}, 'error', error, 'sent_by_id', sent_by_id)
+                   FROM crm.invoice_email WHERE invoice_id = t.id ORDER BY id DESC LIMIT 1)
+           FROM (SELECT * FROM unsent ORDER BY issue_date, id LIMIT {MAX_LISTED}) u JOIN crm.invoice t ON t.id = u.id
+          ORDER BY u.issue_date, u.id",
+        access.condition(INVOICE_OBJECT, Action::Read),
+        access.row_condition(INVOICE_OBJECT, Action::Edit)
+    );
+    let found: Vec<(String, bool, i64, Option<Value>)> = sqlx::query_as(AssertSqlSafe(sql)).persistent(false).fetch_all(&mut *tx).await?;
+    let total = found.first().map_or(0, |(_, _, total, _)| *total);
+    let ids: Vec<String> = found.iter().map(|(id, ..)| id.clone()).collect();
+    // Счёт и клиент — какими их видит пользователь, как и в самом письме.
+    let invoices = quote_templates::visible(&mut tx, &access, INVOICE_OBJECT, &ids).await?;
+    let ids: Vec<String> = invoices.values().filter_map(|one| one["account_id"].as_str()).map(str::to_string).collect();
+    let accounts = quote_templates::visible(&mut tx, &access, ACCOUNT_OBJECT, &ids).await?;
+    let is_partial = hides_part(&access);
+    let hides_address = access.field_hidden(ACCOUNT_OBJECT, "invoice_email");
+    let listed = found.into_iter().filter_map(|(id, may_edit, _, last)| {
+        let invoice = invoices.get(&id)?;
+        let account = invoice["account_id"].as_str().and_then(|id| accounts.get(id));
+        let sees_address = account.is_some() && !hides_address;
+        let last = last.map(|mut last| {
+            without_hidden(&mut last, &access, &user, true, sees_address);
+            json!({ "id": last["id"], "status": last["status"], "error": last["error"] })
+        });
+        Some(json!({
+            "id": id,
+            "name": invoice["name"],
+            "kind": invoice["kind"],
+            "account": account.map(|account| json!({ "id": account["id"], "name": account["name"] })),
+            "to": account.filter(|_| sees_address).map(|account| account["invoice_email"].as_str().unwrap_or_default().trim()),
+            "total": invoice["total"],
+            "currency": invoice["currency"],
+            "issue_date": invoice["issue_date"],
+            "due_date": invoice["due_date"],
+            "last": last,
+            "may_send": may_edit && !is_partial && account.is_some(),
+        }))
+    });
+    Ok(Json(json!({
+        "from": state.mail.from(),
+        "is_partial": is_partial,
+        "may_skip": access.can(INVOICE_OBJECT, Action::Edit) && access.field_writable(INVOICE_OBJECT, "skip_email", Saving::Existing),
+        "invoices": listed.collect::<Vec<_>>(),
+        "total": total,
+    })))
 }
 
 /// `GET /api/invoices/{id}/email` → `{"from", "to", "subject", "body", "file", "contacts", "emails"}`: письмо, готовое к
@@ -91,6 +159,7 @@ pub async fn draft(
         "subject": subject,
         "body": body,
         "file": quote_templates::file_name(Document::Invoice, &data),
+        "skip_email": data["invoice"]["skip_email"] == true,
         "contacts": contacts,
         "emails": emails,
     })))

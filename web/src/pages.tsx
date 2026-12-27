@@ -70,6 +70,7 @@ const SalesPlansPage = onDemand(() => import('./pages/SalesPlansPage'), 'SalesPl
 const Setup = onDemand(() => import('./pages/Setup'), 'Setup');
 const SetupObject = onDemand(() => import('./pages/SetupObject'), 'SetupObject');
 const SetUserPassword = onDemand(() => import('./pages/SetUserPassword'), 'SetUserPassword');
+const UnsentPage = onDemand(() => import('./pages/UnsentPage'), 'UnsentPage');
 const TriggerPage = onDemand(() => import('./pages/TriggerPage'), 'default');
 
 // Роутер с данными: только он умеет `useBlocker` — список с несохранёнными правками в ячейках
@@ -92,6 +93,7 @@ const router = createBrowserRouter(
         <Route path="price-procedures" element={<PriceProcedures />} />
         <Route path="price-procedures/:id" element={<PriceProcedurePage />} />
       </Route>
+      <Route path="unsent" element={<UnsentPage />} />
       <Route path="overdue" element={<OverduePage />} />
       <Route path="overdue/:id" element={<ReminderPage />} />
       <Route path="accounting-export" element={<AccountingExportPage />} />

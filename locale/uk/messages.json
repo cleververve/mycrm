@@ -1176,5 +1176,6 @@
  "the reminder was not sent: {problem}": "нагадування не надіслано: {problem}",
  "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "ці рахунки змінилися, відколи ви відкрили сторінку: якийсь оплачено, поставлено на паузу або він має інший залишок. Перегляньте лист ще раз, перш ніж надсилати",
  "this account has been reminded since you opened this page: see the letters below before you send another one": "цьому клієнту вже нагадали, відколи ви відкрили сторінку: перегляньте листи нижче, перш ніж надсилати ще один",
- "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "щоб бачити, хто прострочив оплату, вам мають бути видні клієнт, суми й термін оплати рахунків"
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "щоб бачити, хто прострочив оплату, вам мають бути видні клієнт, суми й термін оплати рахунків",
+ "enter three numbers of days from 1 to 365, each greater than the one before": "введіть три числа днів від 1 до 365, кожне більше за попереднє"
 }

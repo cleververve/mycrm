@@ -53,6 +53,9 @@ export function useUnsaved(what: string, dirty: boolean): UnsavedPanels | null {
 
 interface Props {
   question?: string;
+  /** Что под угрозой, если не набранное, и как остаться. */
+  title?: string;
+  stay?: string;
   /** Свой переход — после сохранения или отмены — не переспрашивает. */
   leaving?: RefObject<boolean>;
 }
@@ -62,7 +65,7 @@ interface Props {
  * Ставится, только пока несохранённое есть: роутер слушает одного такого сторожа на страницу — последнего,
  * и сторож, которому нечего беречь, отпустил бы переход за всех.
  */
-export function LeaveGuard({ question = t('Leave without saving?'), leaving }: Props) {
+export function LeaveGuard({ question = t('Leave without saving?'), title = t('Unsaved changes'), stay = t('Keep editing'), leaving }: Props) {
   useUnloadWarning(true);
   /** Откуда уходили: остались — фокус возвращается туда. */
   const from = useRef<Element | null>(null);
@@ -73,7 +76,7 @@ export function LeaveGuard({ question = t('Leave without saving?'), leaving }: P
   });
   if (blocker.state !== 'blocked') return null;
   return (
-    <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+    <div className="card leave-question" role="alertdialog" aria-label={title}>
       <span>{question}</span>
       <button type="button" className="danger" onClick={() => blocker.proceed()}>
         {t('Leave')}
@@ -86,7 +89,7 @@ export function LeaveGuard({ question = t('Leave without saving?'), leaving }: P
           blocker.reset();
         }}
       >
-        {t('Keep editing')}
+        {stay}
       </button>
     </div>
   );

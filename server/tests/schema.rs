@@ -877,6 +877,33 @@ async fn migration_0096_indexes_the_names_that_were_there(db: PgPool) {
     assert!(known);
 }
 
+/// 0100: вкладка встаёт перед Overdue; из приложения, где Overdue убрали, — не навязывается. Прежние счета ждут отправки.
+#[sqlx::test(migrations = false)]
+async fn migration_0100_adds_the_tab_next_to_overdue(db: PgPool) {
+    migrate(&db, 1..=99).await;
+    run(&db, r#"UPDATE crm.app SET tabs = '[{"type": "page", "name": "home"}, {"type": "page", "name": "overdue"}, {"type": "object", "name": "invoice"}]' WHERE label = 'Revenue';
+                INSERT INTO crm.app (label, position, audience, tabs) VALUES ('Mine', 9, 'everyone', '[{"type": "page", "name": "overdue"}]')"#).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/0100_send_many.sql")).execute(&mut *tx).await.unwrap();
+    let tabs = "SELECT string_agg(tab ->> 'name', ' ' ORDER BY n) FROM crm.app, jsonb_array_elements(tabs) WITH ORDINALITY AS e (tab, n) WHERE label = $1";
+    for (app, wanted) in [("Revenue", "home unsent overdue invoice"), ("Mine", "overdue")] {
+        assert_eq!(sqlx::query_scalar::<_, String>(tabs).bind(app).fetch_one(&mut *tx).await.unwrap(), wanted);
+    }
+    // Право — как у срока оплаты.
+    let differ: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT role_id, can_edit FROM crm.field_permission WHERE object_rel = 'crm.invoice'::regclass AND column_name = 'due_date') a
+           FULL JOIN (SELECT role_id, can_edit FROM crm.field_permission WHERE object_rel = 'crm.invoice'::regclass AND column_name = 'skip_email') b USING (role_id, can_edit)
+          WHERE a IS NULL OR b IS NULL",
+    ).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(differ, 0);
+    tx.rollback().await.unwrap();
+
+    run(&db, r#"UPDATE crm.app SET tabs = '[{"type": "object", "name": "invoice"}]' WHERE label = 'Revenue'"#).await;
+    migrate(&db, 100..=100).await;
+    let shown: bool = sqlx::query_scalar(r#"SELECT bool_or(tabs @> '[{"type": "page", "name": "unsent"}]') FROM crm.app"#).fetch_one(&db).await.unwrap();
+    assert!(!shown);
+}
+
 /// Каждое название из поставки есть в `locale/setup.json`: оттуда его берут переводчики (docs/translations.md). Названия новой миграции
 /// добавить в файл и перевести.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

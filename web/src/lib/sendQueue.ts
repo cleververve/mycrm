@@ -1,0 +1,157 @@
+// Письма нескольким клиентам: по одному, пока не кончатся или не случится то, после чего продолжать нельзя (docs/invoice-email.md).
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import { ApiError } from '../api';
+import { t } from './i18n';
+import { isUncertain } from './uncertain';
+
+/** Чем кончилось письмо; `unknown` — ушло ли оно, неизвестно. */
+export type Outcome = { state: 'sent' } | { state: 'refused' | 'unknown'; reason: string };
+
+/** Готовит письмо и отдаёт то, что его отправит: пока этого не вызвали, ничего не ушло. */
+export type Prepare<T> = (item: T) => Promise<() => Promise<unknown>>;
+
+/** Письмо уже не то, на которое согласились: не отправлять его, а остальные — можно. */
+export class Outdated extends Error {}
+
+/** Столько отказов почтового сервера без единого принятого письма между ними — дело не в адресах. */
+const MAX_REFUSALS = 3;
+
+/** Дальше будет то же самое: сервер не отвечает, сеанса или почты нет. */
+const isHopeless = (e: unknown) =>
+  !(e instanceof Outdated) && (!(e instanceof ApiError) || e.status >= 500 || e.status === 401 || e.code === 'mail_not_configured');
+
+/** Ответ сервера об обогнавшем письме отсылает к списку писем формы — здесь его нет. */
+const OVERTAKEN = ['already_emailed', 'already_reminded'];
+
+const refusalOf = (e: Error) => {
+  if (e instanceof ApiError && OVERTAKEN.includes(e.code)) return t('Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.');
+  return e instanceof ApiError || e instanceof Outdated ? e.message : t('The server did not answer, and the letter was not sent.');
+};
+
+/** Отправляет по одному; ответ — почему остановилась сама, `null` — дошла до конца или её остановили. */
+export async function sendEach<T>(items: readonly T[], prepare: Prepare<T>, isStopped: () => boolean, onStart: (item: T) => void, onOutcome: (item: T, outcome: Outcome) => void): Promise<string | null> {
+  let refusals = 0;
+  for (const item of items) {
+    if (isStopped()) return null;
+    onStart(item);
+    let send: (() => Promise<unknown>) | null = null;
+    try {
+      send = await prepare(item);
+      await send();
+      refusals = 0;
+      onOutcome(item, { state: 'sent' });
+    } catch (e) {
+      const failed = e instanceof Error ? e : new Error(String(e));
+      if (send !== null && isUncertain(failed)) {
+        const reason = failed instanceof ApiError ? failed.message : t('The answer did not arrive, so the letter may have been sent. Ask the customer or look in your mailbox before you send it again.');
+        onOutcome(item, { state: 'unknown', reason });
+        return reason;
+      }
+      const reason = refusalOf(failed);
+      onOutcome(item, { state: 'refused', reason });
+      if (failed instanceof ApiError && failed.code === 'mail_failed') refusals += 1;
+      if (isHopeless(failed) || refusals === MAX_REFUSALS) return reason;
+    }
+  }
+  return null;
+}
+
+/** Одна отправка: что в ней было и чем она кончается. */
+export interface SendRun<T> {
+  items: readonly T[];
+  /** Какое письмо отправляется сейчас. */
+  current: string | null;
+  isRunning: boolean;
+  isStopping: boolean;
+  /** Почему остановилась сама. */
+  halted: string | null;
+}
+
+export interface SendQueue<T> {
+  run: SendRun<T> | null;
+  /** Итоги этой отправки и письма с неизвестным исходом из прежних: их не повторяют. */
+  outcomes: ReadonlyMap<string, Outcome>;
+  start: (items: readonly T[]) => void;
+  /** Текущее письмо дойдёт, следующих не будет. */
+  stop: () => void;
+}
+
+/** Очередь страницы: ушли с неё — следующих писем нет. `onDone` — отправка кончилась: Id отправленного; список пора перечитать. */
+export function useSendQueue<T extends { id: string }>(prepare: Prepare<T>, onDone: (sent: string[]) => void): SendQueue<T> {
+  const [run, setRun] = useState<SendRun<T> | null>(null);
+  const [outcomes, setOutcomes] = useState<ReadonlyMap<string, Outcome>>(new Map());
+  const busy = useRef(false);
+  const stopped = useRef(false);
+  const latest = useRef({ prepare, onDone });
+  latest.current = { prepare, onDone };
+  const isOpen = useRef(true);
+  useEffect(() => {
+    isOpen.current = true;
+    return () => {
+      isOpen.current = false;
+    };
+  }, []);
+
+  const start = useCallback((items: readonly T[]) => {
+    // Второе нажатие придёт раньше, чем кнопка исчезнет.
+    if (busy.current || items.length === 0) return;
+    busy.current = true;
+    stopped.current = false;
+    const patch = (change: Partial<SendRun<T>>) => setRun((now) => now && { ...now, ...change });
+    const sent: string[] = [];
+    setRun({ items, current: null, isRunning: true, isStopping: false, halted: null });
+    setOutcomes((now) => new Map([...now].filter(([, outcome]) => outcome.state === 'unknown')));
+    void sendEach(
+      items,
+      (item) => latest.current.prepare(item),
+      () => stopped.current || !isOpen.current,
+      (item) => patch({ current: item.id }),
+      (item, outcome) => {
+        if (outcome.state === 'sent') sent.push(item.id);
+        setOutcomes((now) => new Map(now).set(item.id, outcome));
+      },
+    ).then((halted) => {
+      busy.current = false;
+      patch({ current: null, isRunning: false, halted });
+      if (isOpen.current) latest.current.onDone(sent);
+    });
+  }, []);
+  const stop = useCallback(() => {
+    stopped.current = true;
+    setRun((now) => now && { ...now, isStopping: true });
+  }, []);
+  return { run, outcomes, start, stop };
+}
+
+/** Можно ли выбрать строку: `yes` — выбрана сразу, `no` — только сам пользователь, `never` — нельзя. */
+export type Offer = 'yes' | 'no' | 'never';
+
+export interface Choice<T> {
+  chosen: T[];
+  offer: (row: T) => Offer;
+  isChosen: (row: T) => boolean;
+  toggle: (row: T, on: boolean) => void;
+  /** Выбрать всё, что предложено, или ничего. */
+  toggleAll: (on: boolean) => void;
+  /** Забыть, что отметил пользователь: письмо ушло, и второе по прежней отметке уходить не должно. */
+  forget: (ids: readonly string[]) => void;
+}
+
+/** Строки, отмеченные для отправки. Что пользователь отметил или снял сам, остаётся и после обновления списка. */
+export function useChoice<T extends { id: string }>(rows: readonly T[], offer: (row: T) => Offer): Choice<T> {
+  const [own, setOwn] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const isChosen = (row: T) => {
+    const offered = offer(row);
+    return offered !== 'never' && (own.get(row.id) ?? offered === 'yes');
+  };
+  return {
+    chosen: rows.filter(isChosen),
+    offer,
+    isChosen,
+    toggle: (row, on) => setOwn((now) => new Map(now).set(row.id, on)),
+    forget: (ids) => setOwn((now) => new Map([...now].filter(([id]) => !ids.includes(id)))),
+    toggleAll: (on) => setOwn(new Map(rows.map((row) => [row.id, on && offer(row) === 'yes']))),
+  };
+}

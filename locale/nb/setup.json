@@ -424,5 +424,6 @@
  "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Betalingen er allerede eksportert til regnskapet. Spør en administrator om hvordan den rettes, slik at CRM og regnskapet stemmer overens.",
  "Do Not Remind Until": "Ikke påminn før",
  "Reason Not to Remind": "Grunn til ikke å påminne",
- "Reminded On": "Påminnet"
+ "Reminded On": "Påminnet",
+ "Do Not Email": "Ikke send på e-post"
 }

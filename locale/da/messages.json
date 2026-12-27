@@ -1176,5 +1176,6 @@
  "the reminder was not sent: {problem}": "påmindelsen blev ikke sendt: {problem}",
  "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "disse fakturaer er ændret, siden du åbnede siden: en er betalt, sat på pause eller har en anden restsaldo. Se mailen igennem igen, før du sender den",
  "this account has been reminded since you opened this page: see the letters below before you send another one": "denne kunde er blevet påmindet, siden du åbnede siden: se mailene nedenfor, før du sender en til",
- "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "for at se, hvem der er bagud med betalingen, skal du kunne se kunden, beløbene og forfaldsdatoen på fakturaer"
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "for at se, hvem der er bagud med betalingen, skal du kunne se kunden, beløbene og forfaldsdatoen på fakturaer",
+ "enter three numbers of days from 1 to 365, each greater than the one before": "angiv tre antal dage fra 1 til 365, hvert større end det forrige"
 }

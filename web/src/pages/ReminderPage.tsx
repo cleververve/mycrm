@@ -9,11 +9,8 @@ import { LoadError } from '../components/LoadError';
 import { useAsync } from '../hooks';
 import { formatDate, formatDateTime } from '../lib/fields';
 import { t } from '../lib/i18n';
-import { INVOICE_OBJECT, OVERDUE_PATH, reminderSteps } from '../lib/invoices';
+import { INVOICE_OBJECT, OVERDUE_PATH, REMINDER_INVOICES, reminderDue, reminderSteps } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
-
-/** Столько счетов сервер берёт в одно письмо. */
-const MAX_INVOICES = 20;
 
 /** Напомнить клиенту о долге: счета, ступень, письмо (docs/reminders.md). */
 export function ReminderPage() {
@@ -129,7 +126,7 @@ function Reminder({ id }: { id: string }) {
             </table>
           </section>
           {chosen.length === 0 && <p className="notice">{t('Choose at least one invoice. An invoice on pause can be reminded of again once you clear Do Not Remind Until in it.')}</p>}
-          {chosen.length > MAX_INVOICES && <p className="notice">{t('A letter reminds of at most {count} invoices: send another one about the rest.', { count: MAX_INVOICES })}</p>}
+          {chosen.length > REMINDER_INVOICES && <p className="notice">{t('A letter reminds of at most {count} invoices: send another one about the rest.', { count: REMINDER_INVOICES })}</p>}
           {draft.credit.length > 0 && (
             <p className="notice">
               {t('This customer has {amount} left on credit notes: apply them to the invoices first, or the letter asks for more than is owed.', { amount: draft.credit.map((c) => money(c.amount, c.currency)).join(' + ') })}
@@ -154,6 +151,7 @@ function Reminder({ id }: { id: string }) {
                 </option>
               ))}
             </select>
+            {chosen.length > 0 && <div className="hint">{reminderDue(draft.remind_on === null ? null : draft.next_step, draft.remind_on, draft.is_due)}</div>}
           </div>
           {isStale && (
             <p className="notice">
@@ -177,7 +175,7 @@ function Reminder({ id }: { id: string }) {
             <button
               type="submit"
               className="primary"
-              disabled={busy || loaded.loading || loaded.error !== null || isSending || draft.is_partial || draft.from === null || chosen.length === 0 || chosen.length > MAX_INVOICES}
+              disabled={busy || loaded.loading || loaded.error !== null || isSending || draft.is_partial || draft.from === null || chosen.length === 0 || chosen.length > REMINDER_INVOICES}
             >
               {busy ? t('Sending…') : t('Send the reminder')}
             </button>

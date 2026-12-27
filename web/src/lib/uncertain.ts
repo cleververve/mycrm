@@ -2,8 +2,8 @@ import { ApiError } from '../api';
 import { withCode } from './errorCode';
 import { t } from './i18n';
 
-/** Отказы до записи: флоу до сохранения заняты; соединения с базой не досталось. Обрыв посреди работы — другой код, `connection_lost`. */
-const NOT_STARTED = ['flows_busy', 'unavailable'];
+/** Отказы до записи: флоу до сохранения заняты; соединения с базой не досталось; документов печатается слишком много. Обрыв посреди работы — другой код, `connection_lost`. */
+const NOT_STARTED = ['flows_busy', 'unavailable', 'busy'];
 
 /** Неизвестно, выполнил ли сервер запрос: ответ не дошёл. */
 export function isUncertain(error: Error): boolean {

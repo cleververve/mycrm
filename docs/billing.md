@@ -104,7 +104,7 @@ Payment. Суммы сначала видит роль, которая види�
 - `GET /api/accounts/{id}/billing` → `{"on_hold", "balances": [{"currency", "due", "overdue", "credit"}], "upcoming":
   [{"date", "currency", "amount"}], "awaiting": [{"currency", "amount"}]}`. Чего пользователь не видит — нет и здесь, в том числе сумм по чужим заказам.
 - `GET`, `PUT /api/billing-settings` — администратор: `invoice_format`, `credit_format` (`INV-{000000}`), `next_invoice`,
-  `next_credit` (только вперёд), `payment_days`, `time_zone`.
+  `next_credit` (только вперёд), `payment_days`, `time_zone`, `reminder_days` (`docs/reminders.md`; поля нет в `PUT` — остаются прежние).
 
 ## Мелочи расчёта
 

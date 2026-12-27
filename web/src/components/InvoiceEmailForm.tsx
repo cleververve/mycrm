@@ -79,6 +79,7 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
             : t('Already sent on {date}.', { date: formatDateTime(sentBefore.created_date) })}
         </p>
       )}
+      {draft.skip_email && <p className="notice">{t('This invoice is marked Do Not Email.')}</p>}
       {isSending && <BeingSent loading={loaded.loading} onCheck={loaded.reload} />}
       <LetterFields letter={{ to, subject, body }} draft={draft} field={field} onChange={change}>
         {draft.from === null ? t('Attached: {file}.', { file: draft.file }) : t('Attached: {file}. The letter goes from {from}.', { file: draft.file, from: draft.from })}

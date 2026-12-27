@@ -395,6 +395,9 @@ pub struct SettingsBody {
     payment_days: i32,
     #[serde(default)]
     time_zone: Option<String>,
+    /// На какой день просрочки пора каждая ступень напоминания (`docs/reminders.md`); нет — остаются прежние.
+    #[serde(default)]
+    reminder_days: Option<Vec<i32>>,
 }
 
 /// Образец номера: что до скобок, нули в них и что после.
@@ -428,13 +431,19 @@ pub async fn save_settings(State(state): State<AppState>, user: CurrentUser, Api
     if !(0..=365).contains(&body.payment_days) {
         return Err(wrong("payment_days", "enter from 0 to 365 days".to_string()));
     }
+    if let Some(days) = &body.reminder_days {
+        if days.len() != 3 || !days.is_sorted_by(|a, b| a < b) || days.iter().any(|days| !(1..=365).contains(days)) {
+            return Err(wrong("reminder_days", "enter three numbers of days from 1 to 365, each greater than the one before".to_string()));
+        }
+    }
     if let Some(zone) = &body.time_zone {
         if crate::rules::known_zone(&mut tx, zone).await? != zone {
             return Err(wrong("time_zone", format!("unknown time zone \"{zone}\"")));
         }
     }
     sqlx::query(
-        "UPDATE crm.billing_settings SET invoice_format = $1, credit_format = $2, next_invoice = $3, next_credit = $4, payment_days = $5, time_zone = $6",
+        "UPDATE crm.billing_settings SET invoice_format = $1, credit_format = $2, next_invoice = $3, next_credit = $4, payment_days = $5, time_zone = $6,
+                reminder_days = coalesce($7, reminder_days)",
     )
     .bind(body.invoice_format.trim())
     .bind(body.credit_format.trim())
@@ -442,6 +451,7 @@ pub async fn save_settings(State(state): State<AppState>, user: CurrentUser, Api
     .bind(body.next_credit)
     .bind(body.payment_days)
     .bind(&body.time_zone)
+    .bind(&body.reminder_days)
     .execute(&mut *tx)
     .await?;
     let saved = sqlx::query_scalar(SETTINGS).fetch_one(&mut *tx).await?;

@@ -17,7 +17,7 @@ const reminder = (extra: Partial<PaymentReminder> = {}): PaymentReminder => ({
   id: 7, step: 1, status: 'sent', sent_by: 'Ann', created_date: '2026-12-10T10:00:00Z', recipients: ['pay@acme.test'], subject: 'S', body: 'B', error: null, invoices: ['INV-1'], ...extra,
 });
 const draft = (extra: Partial<ReminderDraft> = {}): ReminderDraft => ({
-  account: { id: 'A1', name: 'Acme' }, from: 'Us <billing@us.test>', to: 'pay@acme.test', is_partial: false, step: 1, next_step: 1, subject: 'Reminder', body: 'Please pay', contacts: [], credit: [], emails: [],
+  account: { id: 'A1', name: 'Acme' }, from: 'Us <billing@us.test>', to: 'pay@acme.test', is_partial: false, step: 1, next_step: 1, remind_on: '2026-12-04', is_due: true, subject: 'Reminder', body: 'Please pay', contacts: [], credit: [], emails: [],
   chosen: ['INV-1', 'INV-2'], invoices: [invoice('INV-1'), invoice('INV-2'), invoice('INV-3', { is_paused: true, remind_after: '2027-02-01', remind_note: 'Disputes it' })], ...extra,
 });
 const open = (path = '/overdue/A1') => {
@@ -68,6 +68,16 @@ test('own words outlive another step until the prepared text is taken', async ()
   await waitFor(() => expect(mocks.sendReminder).toHaveBeenCalledWith('A1', expect.objectContaining({ step: 3, subject: 'Final', body: 'The last one', after: 7 })));
 });
 
+test('the letter says when it is due', async () => {
+  open();
+  await check('INV-1');
+  expect(screen.getByText('First reminder: due since 12/4/2026')).toBeTruthy();
+  mocks.reminder.mockResolvedValue(draft({ step: 3, next_step: 3, remind_on: null, is_due: false }));
+  cleanup();
+  open();
+  await screen.findByText('Final reminder sent');
+});
+
 test('a paid invoice sends the reader back to the letter', async () => {
   mocks.sendReminder.mockRejectedValue(new ApiError(409, 'reminder_changed', 'these invoices have changed', null));
   open();
@@ -92,10 +102,10 @@ test('it says why the reminder cannot be sent', async () => {
 
 test('debtors are listed, those on pause apart', async () => {
   const account = (name: string, extra: Partial<OverdueAccount> = {}): OverdueAccount => ({
-    id: name, name, debts: [{ currency: 'EUR', amount: '10' }, { currency: 'USD', amount: '5' }], since: '2026-12-01', days: 26, invoices: 2, paused: 0, paused_until: null, last: null, ...extra,
+    id: name, name, debts: [{ currency: 'EUR', amount: '10' }, { currency: 'USD', amount: '5' }], since: '2026-12-01', days: 26, invoices: 2, paused: 0, paused_until: null, last: null, to: 'pay@acme.test', has_credit: false, remindable: 2, next_step: 1, remind_on: '2026-12-04', is_due: true, ...extra,
   });
   mocks.overdue.mockResolvedValue({
-    accounts: [account('Acme', { paused: 1, paused_until: '2027-02-01', last: { step: 1, created_date: '2026-12-10T10:00:00Z' } }), account('Globex', { paused: 2, paused_until: '2027-03-01' })], total: 700, may_remind: true,
+    from: 'Us <billing@us.test>', is_partial: false, accounts: [account('Acme', { paused: 1, paused_until: '2027-02-01', last: { id: 7, status: 'sent', step: 1, created_date: '2026-12-10T10:00:00Z' } }), account('Globex', { paused: 2, paused_until: '2027-03-01' })], total: 700, may_remind: true,
   });
   open('/overdue');
   const paused = await screen.findByRole('region', { name: 'On pause' });
@@ -105,9 +115,12 @@ test('debtors are listed, those on pause apart', async () => {
   expect(screen.getByText(/^First reminder · /)).toBeTruthy();
   expect(screen.getByText(/out of 700/)).toBeTruthy();
   expect(screen.getByRole('link', { name: 'Remind Acme…' }).getAttribute('href')).toBe('/overdue/Acme');
-  mocks.overdue.mockResolvedValue({ accounts: [account('Acme')], total: 1, may_remind: false });
+  mocks.overdue.mockResolvedValue({ from: null, is_partial: false, accounts: [account('Acme', { remindable: 0, next_step: null, remind_on: null, is_due: false })], total: 1, may_remind: false });
   cleanup();
   open('/overdue');
   await screen.findByText('Acme');
   expect(screen.queryByRole('link', { name: 'Remind Acme…' })).toBeNull();
+  // Кому писать нельзя, тому и отправлять нечего.
+  for (const role of ['button', 'checkbox']) expect(screen.queryAllByRole(role)).toEqual([]);
+  expect(screen.queryByText('Next reminder')).toBeNull();
 });

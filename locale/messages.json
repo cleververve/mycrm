@@ -392,6 +392,7 @@
 "enter the text of the letter: at most 20,000 characters",
 "enter the value",
 "enter the values, one per line",
+"enter three numbers of days from 1 to 365, each greater than the one before",
 "enter who gets the invoice",
 "event \"{event}\" is listed twice",
 "fail() needs a message",

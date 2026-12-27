@@ -602,6 +602,8 @@ export interface BillingSettings {
   next_credit: number;
   payment_days: number;
   time_zone: string | null;
+  /** На какой день просрочки пора каждая ступень напоминания. */
+  reminder_days: [number, number, number];
 }
 
 /** Письмо со счётом (docs/invoice-email.md). */
@@ -629,9 +631,38 @@ export interface InvoiceEmailDraft {
   subject: string;
   body: string;
   file: string;
+  /** Счёт отмечен как не отправляемый по почте. */
+  skip_email: boolean;
   contacts: { name: string; email: string }[];
   /** Новые впереди. */
   emails: InvoiceEmail[];
+}
+
+/** Выставленный счёт, который клиенту ещё не отправляли; `null` — пользователю не видно. */
+export interface UnsentInvoice {
+  id: string;
+  name: string;
+  kind: string | null;
+  account: { id: string; name: string | null } | null;
+  /** Пусто — у клиента нет адреса для счетов. */
+  to: string | null;
+  total: string | null;
+  currency: string | null;
+  issue_date: string | null;
+  due_date: string | null;
+  last: Pick<InvoiceEmail, 'id' | 'status' | 'error'> | null;
+  may_send: boolean;
+}
+
+export interface UnsentList {
+  from: string | null;
+  /** Часть любого счёта пользователю закрыта: отправить он не может ни одного. */
+  is_partial: boolean;
+  /** Вправе ли пользователь отметить счёт как не отправляемый. */
+  may_skip: boolean;
+  invoices: UnsentInvoice[];
+  /** Всего, вместе с непоказанными. */
+  total: number;
 }
 
 /** Просроченный счёт клиента. */
@@ -666,6 +697,9 @@ export interface ReminderDraft extends Pick<InvoiceEmailDraft, 'from' | 'to' | '
   step: ReminderStep;
   /** Какая ступень следующая после прежних писем. */
   next_step: ReminderStep;
+  /** С какого дня она пора; `null` — последняя уже была или писать не о чем. */
+  remind_on: string | null;
+  is_due: boolean;
   /** Id счетов, о которых письмо. */
   chosen: string[];
   /** Все просроченные, самые давние впереди. */
@@ -684,10 +718,24 @@ export interface OverdueAccount {
   invoices: number;
   paused: number;
   paused_until: string | null;
-  last: { step: ReminderStep; created_date: string } | null;
+  /** Последнее письмо, в том числе неудавшееся. */
+  last: { id: number; step: ReminderStep; status: InvoiceEmail['status']; created_date: string } | null;
+  /** Пусто — у клиента нет адреса для счетов, `null` — пользователю он не виден. */
+  to: string | null;
+  /** Остались ли у клиента кредит-ноты. */
+  has_credit: boolean;
+  /** О скольких счетах можно написать: в одно письмо войдёт не больше `REMINDER_INVOICES`. */
+  remindable: number;
+  /** `null` — последнее напоминание уже было. */
+  next_step: ReminderStep | null;
+  /** С какого дня пора. */
+  remind_on: string | null;
+  is_due: boolean;
 }
 
 export interface OverdueList {
+  from: string | null;
+  is_partial: boolean;
   accounts: OverdueAccount[];
   /** Всего, вместе с непоказанными. */
   total: number;
@@ -3193,6 +3241,8 @@ export const api = {
   /** `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. */
   sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null }) =>
     request<InvoiceEmail>('POST', `/invoices/${enc(id)}/email`, body),
+
+  unsentInvoices: (signal?: AbortSignal) => request<UnsentList>('GET', '/unsent-invoices', undefined, signal),
 
   overdue: (signal?: AbortSignal) => request<OverdueList>('GET', '/overdue', undefined, signal),
 

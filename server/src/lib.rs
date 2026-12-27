@@ -248,6 +248,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/invoices/{id}/email", get(invoice_email::draft).post(invoice_email::send))
         .route("/api/mail", get(mail::settings))
         .route("/api/mail/check", post(mail::check))
+        .route("/api/unsent-invoices", get(invoice_email::unsent))
         .route("/api/overdue", get(reminders::list))
         .route("/api/accounts/{id}/reminder", get(reminders::draft).post(reminders::send))
         .route("/api/accounting-exports", get(accounting::list).post(accounting::create))

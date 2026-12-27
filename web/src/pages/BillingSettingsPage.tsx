@@ -5,8 +5,9 @@ import { api, ApiError, type BillingSettings } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
 import { t } from '../lib/i18n';
+import { reminderSteps } from '../lib/invoices';
 
-/** Номера счетов, срок оплаты и часовой пояс (`docs/billing.md`). */
+/** Номера счетов, срок оплаты, часовой пояс и сроки напоминаний (`docs/billing.md`). */
 export function BillingSettingsPage() {
   const loaded = useAsync((signal) => api.billingSettings(signal), []);
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
@@ -113,7 +114,7 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
       setBusy(false);
     }
   };
-  const input = (name: keyof BillingSettings, label: string, hint: string, type: 'text' | 'number' = 'text') => (
+  const input = (name: Exclude<keyof BillingSettings, 'reminder_days'>, label: string, hint: string, type: 'text' | 'number' = 'text') => (
     <div className="field">
       <label htmlFor={`billing-${name}`}>{label}</label>
       <input
@@ -159,6 +160,28 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
         {input('next_credit', t('Next credit note'), t('It only goes up: earlier numbers are already used.'), 'number')}
         {input('payment_days', t('Days to pay'), t('From the issue date to the due date. An account can have its own.'), 'number')}
         {input('time_zone', t('Time zone'), t('When a new day starts for invoices, for example Europe/Kyiv. Empty means UTC.'))}
+        <fieldset className="plain-fieldset wide reminder-days" aria-describedby="reminder-days-hint">
+          <legend>{t('When it is time to remind of an overdue invoice')}</legend>
+          {reminderSteps().map((step, n) => (
+            <div key={step} className="field">
+              <label htmlFor={`billing-reminder-${n}`}>{step}</label>
+              <input
+                id={`billing-reminder-${n}`}
+                type="number"
+                min={1}
+                max={365}
+                required
+                disabled={busy}
+                value={draft.reminder_days[n]}
+                aria-invalid={wrong === 'reminder_days'}
+                onChange={(e) => patch({ reminder_days: draft.reminder_days.map((days, at) => (at === n ? Number(e.target.value) : days)) as BillingSettings['reminder_days'] })}
+              />
+            </div>
+          ))}
+          <div className="hint" id="reminder-days-hint">
+            {t('Days after the due date. CRM only shows who is due: you send the reminders yourself.')}
+          </div>
+        </fieldset>
       </section>
     </form>
   );

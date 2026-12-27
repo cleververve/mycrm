@@ -6,7 +6,7 @@ import { CURRENCIES_PATH } from './currencies';
 import { FLOWMAN_PATH, FLOWS_PATH } from './flows';
 import { FORECAST_PATH, SALES_PLANS_PATH } from './forecast';
 import { t } from './i18n';
-import { INVOICE_OBJECT, OVERDUE_PATH } from './invoices';
+import { INVOICE_OBJECT, OVERDUE_PATH, UNSENT_PATH } from './invoices';
 import { LABELS_PATH, LANGUAGES_PATH } from './translations';
 
 export const APPS_PATH = '/apps';
@@ -39,6 +39,7 @@ export const APP_PAGES: AppPage[] = [
   { name: 'reports', label: t('Reports'), path: '/reports', open: everyone },
   { name: 'price_rules', label: t('Price Rules'), path: '/price-rules', open: pricing },
   { name: 'price_procedures', label: t('Price Procedures'), path: '/price-procedures', open: pricing },
+  { name: 'unsent', label: t('Ready to send'), path: UNSENT_PATH, open: (_, objects) => objects.some((o) => o.name === INVOICE_OBJECT) },
   { name: 'overdue', label: t('Overdue'), path: OVERDUE_PATH, open: (_, objects) => objects.some((o) => o.name === INVOICE_OBJECT) },
   { name: 'accounting_export', label: t('Accounting Export'), path: '/accounting-export', open: accounting },
   { name: 'config_rules', label: t('Configuration Rules'), path: '/config-rules', open: admin },

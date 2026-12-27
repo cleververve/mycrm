@@ -16,7 +16,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::billing::{ACCOUNT_OBJECT, INVOICE_LINE_OBJECT, INVOICE_OBJECT};
 use crate::error::{ApiError, ApiJson, internal};
-use crate::invoice_email::{contacts, day, failed, filled, is_partial, money, outcome, partial, recipients, unrecorded, without_hidden, words};
+use crate::invoice_email::{MAX_LISTED, STATUS, contacts, day, failed, filled, hides_part, is_partial, money, outcome, partial, recipients, unrecorded, without_hidden, words};
 use crate::language::Cache;
 use crate::mail::Letter;
 use crate::meta::load_object;
@@ -28,13 +28,14 @@ use crate::{AppState, INVOICE_TABLES, begin_as, begin_snapshot, system_update};
 const MAX_INVOICES: usize = 20;
 /// Почтовые ящики обычно не берут письма больше 20–25 МБ, а вложение в письме на треть длиннее.
 const MAX_BYTES: usize = 15 << 20;
-const MAX_ACCOUNTS: i64 = 500;
 
 /// Просроченный счёт `t` на день `d.today` — по часам биллинга, как и срок оплаты: у смотрящего издалека день уже может быть другой.
 const LATE: &str = "NOT t.is_deleted AND t.status = 'Issued' AND t.balance > 0 AND t.due_date < d.today";
-pub const TODAY: &str = "(SELECT (now() AT TIME ZONE coalesce((SELECT time_zone FROM crm.billing_settings), 'UTC'))::date AS today) d";
+pub const TODAY: &str = "(SELECT zone, (now() AT TIME ZONE zone)::date AS today FROM (SELECT coalesce((SELECT time_zone FROM crm.billing_settings), 'UTC') AS zone) z) d";
 /// На паузе: до назначенного дня о счёте не напоминают.
 const PAUSED: &str = "coalesce(t.remind_after > d.today, false)";
+/// Кредит-нота `t`, на которой ещё что-то осталось.
+const CREDIT: &str = "NOT t.is_deleted AND t.status = 'Issued' AND t.balance < 0";
 
 /// Напоминания клиента `$1`, новые впереди. Начатое и за пять минут не конченное осталось без сервера: чем оно кончилось, неизвестно.
 /// `is_whole` — видит ли читатель все счета, о которых в нём сказано.
@@ -70,10 +71,38 @@ pub fn may_remind(access: &Access) -> bool {
     require_debts(access, Action::Edit).is_ok() && access.can(INVOICE_LINE_OBJECT, Action::Read)
 }
 
-/// `GET /api/overdue` → `{"accounts": [...], "total", "may_remind"}`: клиенты, которые просрочили, самые давние впереди. У клиента — долг по валютам,
-/// с какого дня, сколько счетов и сколько из них на паузе, последнее напоминание.
+/// Когда пора писать клиентам: Id → `{"next_step", "remind_on", "is_due", "remindable"}`. Ступень — следующая после самой высокой, до которой дошли
+/// по счетам письма; пусто — последняя уже была. Пора — на заданный день просрочки самого давнего счёта, но не раньше, чем после прошлого напоминания
+/// пройдёт столько же, сколько между ступенями. `chosen` — счета письма; нет — те же, что предложит черновик. Кому писать не о чем, того в ответе нет.
+/// `remindable` — о скольких счетах можно написать, вместе с теми, что в письмо не поместились.
+async fn schedule(conn: &mut PgConnection, access: &Access, accounts: &[String], chosen: Option<&[String]>) -> Result<Value, ApiError> {
+    let sql = format!(
+        "WITH letter AS (
+             SELECT x.account_id, min(x.zone) AS zone, min(x.today) AS today, min(x.due_date) AS since, min(x.remindable) AS remindable, coalesce(max(r.step), 0) AS step
+               FROM (SELECT t.id, t.account_id, t.due_date, d.zone, d.today, count(*) OVER (PARTITION BY t.account_id) AS remindable,
+                            row_number() OVER (PARTITION BY t.account_id ORDER BY t.due_date, t.id) AS place
+                       FROM crm.invoice t CROSS JOIN {TODAY}
+                      WHERE t.account_id = ANY ($1) AND ($2::text[] IS NULL OR t.id = ANY ($2)) AND {LATE} AND NOT {PAUSED} AND {} AND {}) x
+               LEFT JOIN crm.payment_reminder_invoice i ON i.invoice_id = x.id
+               LEFT JOIN crm.payment_reminder r ON r.id = i.reminder_id AND r.status <> 'failed'
+              WHERE x.place <= {MAX_INVOICES} GROUP BY x.account_id)
+         SELECT coalesce(jsonb_object_agg(l.account_id, jsonb_build_object('next_step', n.step, 'remind_on', o.day, 'is_due', coalesce(o.day <= l.today, false),
+                                                                          'remindable', l.remindable)), '{{}}')
+           FROM letter l CROSS JOIN (SELECT reminder_days AS days FROM crm.billing_settings) s
+          CROSS JOIN LATERAL (SELECT CASE WHEN l.step < 3 THEN l.step + 1 END AS step) n
+          CROSS JOIN LATERAL (SELECT max((r.created_date AT TIME ZONE l.zone)::date) AS day FROM crm.payment_reminder r
+                               WHERE r.account_id = l.account_id AND r.status <> 'failed') r
+          CROSS JOIN LATERAL (SELECT greatest(l.since + s.days[n.step], r.day + s.days[n.step] - s.days[n.step - 1]) AS day) o",
+        access.row_condition(INVOICE_OBJECT, Action::Read),
+        access.row_condition(INVOICE_OBJECT, Action::Edit)
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(accounts).bind(chosen).fetch_one(conn).await?)
+}
+
+/// `GET /api/overdue` → `{"from", "is_partial", "accounts": [...], "total", "may_remind"}`: клиенты, которые просрочили, самые давние впереди. У клиента —
+/// долг по валютам, с какого дня, сколько счетов и сколько из них на паузе, последнее напоминание, адрес, есть ли кредит-ноты и когда пора писать.
 pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
-    let mut tx = begin_as(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id, INVOICE_TABLES).await?;
     let access = Access::load(&mut tx, &user).await?;
     require_debts(&access, Action::Read)?;
     let shown = !access.field_hidden(INVOICE_OBJECT, "remind_after");
@@ -82,23 +111,38 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
              SELECT t.account_id, t.currency, t.balance, t.due_date, d.today, t.remind_after, {PAUSED} AS is_paused
                FROM crm.invoice t CROSS JOIN {TODAY} WHERE {LATE} AND {}),
          debtor AS (
-             SELECT t.id::text, t.name::text, l.*,
-                    (SELECT jsonb_build_object('step', r.step, 'created_date', r.created_date) FROM crm.payment_reminder r
-                      WHERE r.account_id = t.id AND r.status <> 'failed' ORDER BY r.id DESC LIMIT 1) AS last
+             SELECT t.id::text, t.name::text, l.*, CASE WHEN $2 THEN coalesce(btrim(t.invoice_email), '') END AS \"to\"
                FROM (SELECT account_id, min(due_date) AS since, max(today - due_date) AS days, count(*) AS invoices, count(*) FILTER (WHERE is_paused) AS paused,
                             CASE WHEN $1 THEN min(remind_after) FILTER (WHERE is_paused) END AS paused_until
                        FROM late GROUP BY account_id) l
                JOIN crm.account t ON t.id = l.account_id AND NOT t.is_deleted AND {})
          SELECT jsonb_build_object('total', (SELECT count(*) FROM debtor), 'accounts', coalesce(jsonb_agg(
-                    to_jsonb(x) - 'account_id' || jsonb_build_object('debts',
-                        (SELECT jsonb_agg(jsonb_build_object('currency', c.currency, 'amount', c.amount::text) ORDER BY c.currency)
-                           FROM (SELECT currency, sum(balance) AS amount FROM late WHERE account_id = x.account_id GROUP BY currency) c))
+                    to_jsonb(x) - 'account_id' || jsonb_build_object(
+                        'debts', (SELECT jsonb_agg(jsonb_build_object('currency', c.currency, 'amount', c.amount::text) ORDER BY c.currency)
+                                    FROM (SELECT currency, sum(balance) AS amount FROM late WHERE account_id = x.account_id GROUP BY currency) c),
+                        'last', (SELECT jsonb_build_object('id', id, 'step', step, 'status', {STATUS}, 'created_date', created_date)
+                                   FROM crm.payment_reminder WHERE account_id = x.account_id ORDER BY id DESC LIMIT 1),
+                        'has_credit', EXISTS (SELECT 1 FROM crm.invoice t WHERE t.account_id = x.account_id AND {CREDIT} AND {}))
                     ORDER BY x.since, lower(x.name), x.id), '[]'))
-           FROM (SELECT * FROM debtor ORDER BY since, lower(name), id LIMIT {MAX_ACCOUNTS}) x",
+           FROM (SELECT * FROM debtor ORDER BY since, lower(name), id LIMIT {MAX_LISTED}) x",
         access.row_condition(INVOICE_OBJECT, Action::Read),
-        access.row_condition(ACCOUNT_OBJECT, Action::Read)
+        access.row_condition(ACCOUNT_OBJECT, Action::Read),
+        access.row_condition(INVOICE_OBJECT, Action::Read)
     );
-    let mut found: Value = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(shown).fetch_one(&mut *tx).await?;
+    let sees_address = !access.field_hidden(ACCOUNT_OBJECT, "invoice_email");
+    let mut found: Value = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(shown).bind(sees_address).fetch_one(&mut *tx).await?;
+    let accounts = found["accounts"].as_array_mut().expect("a list");
+    let ids: Vec<String> = accounts.iter().filter_map(|one| one["id"].as_str()).map(str::to_string).collect();
+    let due = schedule(&mut tx, &access, &ids, None).await?;
+    for account in accounts {
+        let due = &due[account["id"].as_str().unwrap_or_default()];
+        account["next_step"] = due["next_step"].clone();
+        account["remind_on"] = due["remind_on"].clone();
+        account["is_due"] = json!(due["is_due"] == true);
+        account["remindable"] = json!(due["remindable"].as_i64().unwrap_or(0));
+    }
+    found["from"] = json!(state.mail.from());
+    found["is_partial"] = json!(hides_part(&access));
     found["may_remind"] = json!(may_remind(&access));
     Ok(Json(found))
 }
@@ -116,10 +160,8 @@ struct Late {
     is_paused: bool,
     remind_after: Option<String>,
     remind_note: Option<String>,
-    /// Сколько раз о нём уже писали и до какой ступени дошли.
+    /// Сколько раз о нём уже писали.
     reminders: i64,
-    #[serde(skip)]
-    step: i16,
     /// Напоминает тот, кто может менять счёт.
     may_remind: bool,
 }
@@ -129,10 +171,10 @@ async fn late(conn: &mut PgConnection, access: &Access, account: &str) -> Result
     let sql = format!(
         "SELECT t.id::text, t.name::text, t.currency, t.total::text, t.balance::text, t.due_date::text, d.today - t.due_date AS days, {PAUSED} AS is_paused,
                 {} AS remind_after, {} AS remind_note,
-                r.reminders, r.step,
+                r.reminders,
                 coalesce({}, false) AS may_remind
            FROM crm.invoice t CROSS JOIN {TODAY}
-          CROSS JOIN LATERAL (SELECT count(*) AS reminders, coalesce(max(r.step), 0::smallint) AS step FROM crm.payment_reminder_invoice x
+          CROSS JOIN LATERAL (SELECT count(*) AS reminders FROM crm.payment_reminder_invoice x
                                 JOIN crm.payment_reminder r ON r.id = x.reminder_id WHERE x.invoice_id = t.id AND r.status <> 'failed') r
           WHERE t.account_id = $1 AND {LATE} AND {} ORDER BY t.due_date, t.id",
         open("remind_after"),
@@ -177,7 +219,10 @@ pub async fn draft(
     let named: Option<HashSet<&str>> = params.invoices.as_deref().map(|ids| ids.split(',').collect());
     let chosen: Vec<&Late> =
         late.iter().filter(|one| one.may_remind && !one.is_paused && named.as_ref().is_none_or(|ids| ids.contains(one.id.as_str()))).take(MAX_INVOICES).collect();
-    let next = chosen.iter().map(|one| one.step).max().unwrap_or(0).clamp(0, 2) as u8 + 1;
+    let ids: Vec<String> = chosen.iter().map(|one| one.id.clone()).collect();
+    let due = &schedule(&mut tx, &access, std::slice::from_ref(&id), Some(&ids)).await?[id.as_str()];
+    // Последняя уже была — предлагают её же.
+    let next = if chosen.is_empty() { 1 } else { due["next_step"].as_u64().unwrap_or(3) as u8 };
     let step = params.step.unwrap_or(next).clamp(1, 3);
 
     let sees_address = !access.field_hidden(ACCOUNT_OBJECT, "invoice_email");
@@ -191,7 +236,7 @@ pub async fn draft(
     let credit = format!(
         "SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.currency), '[]') FROM (
              SELECT t.currency, (-sum(t.balance))::text AS amount FROM crm.invoice t
-              WHERE t.account_id = $1 AND NOT t.is_deleted AND t.status = 'Issued' AND t.balance < 0 AND {} GROUP BY t.currency) x",
+              WHERE t.account_id = $1 AND {CREDIT} AND {} GROUP BY t.currency) x",
         access.row_condition(INVOICE_OBJECT, Action::Read)
     );
     let credit: Value = sqlx::query_scalar(AssertSqlSafe(credit)).persistent(false).bind(&id).fetch_one(&mut *tx).await?;
@@ -211,9 +256,11 @@ pub async fn draft(
         "is_partial": hidden,
         "step": step,
         "next_step": next,
+        "remind_on": due["remind_on"],
+        "is_due": due["is_due"] == true,
         "subject": subject,
         "body": body,
-        "chosen": chosen.iter().map(|one| &one.id).collect::<Vec<_>>(),
+        "chosen": ids,
         "invoices": late,
         "credit": credit,
         "contacts": contacts,
@@ -444,7 +491,6 @@ mod tests {
             remind_after: None,
             remind_note: None,
             reminders: 0,
-            step: 0,
             may_remind: true,
         };
         let (a, b, c) = (late("INV-1", "1000", "EUR"), late("INV-2", "0.5", "EUR"), late("INV-3", "7", "USD"));

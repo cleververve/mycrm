@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 
 import { api, ApiError, type RecordData } from '../api';
 import { useAsync } from '../hooks';
-import { INVOICE_OBJECT, PAYMENT_OBJECT, isCreditNote, isDraft, localToday, openBalance } from '../lib/invoices';
+import { EMAIL_HASH, INVOICE_OBJECT, PAYMENT_OBJECT, isCreditNote, isDraft, localToday, openBalance } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
 import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
@@ -23,7 +23,9 @@ interface Props {
 /** Что делают со счётом: выставить, отметить оплату, выписать кредит-ноту, зачесть её. */
 export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
   const navigate = useNavigate();
-  const [step, setStep] = useState<Step | null>(null);
+  // Ссылка со страницы «Ready to send» ведёт сразу к письму.
+  const { hash } = useLocation();
+  const [step, setStep] = useState<Step | null>(hash === EMAIL_HASH && !isDraft(invoice) ? 'email' : null);
   /** В открытой форме что-то набрали. */
   const [touched, setTouched] = useState(false);
   const page = useUnsaved(step === 'payment' ? t('the payment') : step === 'email' ? t('the letter') : t('the credit note'), step !== null && touched);

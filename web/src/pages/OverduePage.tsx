@@ -2,30 +2,70 @@ import { Link } from 'react-router-dom';
 
 import { api, type OverdueAccount } from '../api';
 import { LoadError } from '../components/LoadError';
+import { Check, CheckAll, SendMany, SendResult } from '../components/SendMany';
 import { useAsync } from '../hooks';
 import { formatDate, formatDateTime } from '../lib/fields';
-import { t } from '../lib/i18n';
-import { reminderPath, reminderSteps } from '../lib/invoices';
+import { rich, t } from '../lib/i18n';
+import { REMINDER_INVOICES, reminderDue, reminderPath, reminderSteps } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
+import { Outdated, useChoice, useSendQueue, type Choice, type Offer, type SendQueue } from '../lib/sendQueue';
+
+/** Письмо, которое подготовила CRM, на показанный в строке адрес. */
+async function prepare(account: OverdueAccount) {
+  const { step, chosen, credit, invoices, subject, body } = await api.reminder(account.id, { step: null, invoices: null });
+  if (chosen.length === 0) throw new Outdated(t('There is nothing left to remind this customer of.'));
+  // Соглашались на другое: ступень сменилась или есть что зачесть.
+  if (step !== (account.next_step ?? 3) || (credit.length > 0 && !account.has_credit)) {
+    throw new Outdated(t('What this customer owes has changed since this page was loaded: look at the row again.'));
+  }
+  const named = invoices.filter((one) => chosen.includes(one.id)).map(({ id, balance }) => ({ id, balance }));
+  return () => api.sendReminder(account.id, { to: account.to ?? '', subject, body, step, invoices: named, after: account.last?.id ?? null });
+}
+
+const isUnclear = (account: OverdueAccount) => account.last?.status === 'unknown' || account.last?.status === 'sending';
 
 /** Кто просрочил оплату (docs/reminders.md). */
 export function OverduePage() {
-  const { data, error, loading, reload } = useAsync((signal) => api.overdue(signal), []);
+  const { data, error, loading, reload } = useAsync((signal) => api.overdue(signal), [], { keep: true });
   const isPaused = (account: OverdueAccount) => account.paused === account.invoices;
   const open = data?.accounts.filter((account) => !isPaused(account)) ?? [];
   const paused = data?.accounts.filter(isPaused) ?? [];
+  const queue = useSendQueue(prepare, (sent) => {
+    choice.forget(sent);
+    reload();
+  });
+  const choice = useChoice(open, (account): Offer => {
+    const outcome = queue.outcomes.get(account.id)?.state;
+    if (!account.to || account.remindable === 0 || isUnclear(account) || outcome === 'sent' || outcome === 'unknown') return 'never';
+    return account.is_due && !account.has_credit ? 'yes' : 'no';
+  });
   return (
     <div className="page overdue-list">
       <header className="page-header">
         <h1>{t('Overdue')}</h1>
       </header>
-      <p className="hint">{t('Accounts with invoices past their due date. Nothing is sent by itself: you see the letter first and send it yourself.')}</p>
-      {error && <LoadError error={error} loading={loading} onRetry={reload} />}
+      <p className="hint">{t('Accounts with invoices past their due date. Nothing is sent by itself: send the letters to several customers at once, or open one to see and change it first.')}</p>
+      {error && <LoadError error={error} loading={loading} onRetry={reload} stale={data !== null} />}
       {!data && !error && <p className="empty">{t('Loading…')}</p>}
       {data?.accounts.length === 0 && <p className="empty">{t('Nobody is late with payment.')}</p>}
+      {data?.may_remind && data.from === null && <p className="notice">{t('Email is not set up yet. An administrator sees how to do it in Billing Settings.')}</p>}
+      {data?.may_remind && data.is_partial && (
+        <p className="notice">{t('Your roles do not show you all of an invoice, and the customer would get it without what is hidden. Ask a colleague who sees all of it to send these letters.')}</p>
+      )}
+      {data?.may_remind && (open.length > 0 || queue.run) && (
+        <SendMany
+          queue={queue}
+          chosen={choice.chosen}
+          customers={choice.chosen.length}
+          label={t('Send reminders ({count})', { count: choice.chosen.length })}
+          disabled={data.from === null || data.is_partial}
+          listed={data.accounts}
+          nameOf={(account) => account.name}
+        />
+      )}
       {data && open.length > 0 && (
         <section className="card">
-          <Accounts accounts={open} mayRemind={data.may_remind} />
+          <Accounts accounts={open} mayRemind={data.may_remind} sending={data.may_remind ? { choice, queue } : undefined} />
         </section>
       )}
       {data && paused.length > 0 && (
@@ -44,16 +84,26 @@ export function OverduePage() {
 
 const pausedUntil = (date: string | null) => (date === null ? t('On pause') : t('On pause until {date}', { date: formatDate(date) }));
 
-function Accounts({ accounts, mayRemind }: { accounts: OverdueAccount[]; mayRemind: boolean }) {
+interface AccountsProps {
+  accounts: OverdueAccount[];
+  mayRemind: boolean;
+  /** Отправка нескольким; у клиентов на паузе её нет. */
+  sending?: { choice: Choice<OverdueAccount>; queue: SendQueue<OverdueAccount> };
+}
+
+function Accounts({ accounts, mayRemind, sending }: AccountsProps) {
+  const isSending = sending?.queue.run?.isRunning === true;
   return (
     <table className="plain">
       <thead>
         <tr>
+          {sending && <CheckAll choice={sending.choice} rows={accounts} disabled={isSending} label={t('Remind everybody who is due')} />}
           <th>{t('Account')}</th>
           <th className="number">{t('Overdue')}</th>
           <th>{t('Since')}</th>
           <th>{t('Invoices')}</th>
           <th>{t('Last reminder')}</th>
+          {sending && <th>{t('Next reminder')}</th>}
           {mayRemind && (
             <th>
               <span className="visually-hidden">{t('Actions')}</span>
@@ -64,6 +114,7 @@ function Accounts({ accounts, mayRemind }: { accounts: OverdueAccount[]; mayRemi
       <tbody>
         {accounts.map((account) => (
           <tr key={account.id}>
+            {sending && <Check choice={sending.choice} row={account} disabled={isSending} label={t('Send a reminder to {account}', { account: account.name })} />}
             <td>
               <Link to={`/o/account/${account.id}`}>{account.name}</Link>
             </td>
@@ -88,7 +139,18 @@ function Accounts({ accounts, mayRemind }: { accounts: OverdueAccount[]; mayRemi
                 </span>
               )}
             </td>
-            <td>{account.last ? `${reminderSteps()[account.last.step - 1]} · ${formatDateTime(account.last.created_date)}` : '—'}</td>
+            <td>
+              {account.last ? `${reminderSteps()[account.last.step - 1]} · ${formatDateTime(account.last.created_date)}` : '—'}
+              {account.last?.status === 'failed' && <div className="email-problem">{t('Not sent')}</div>}
+              {account.last?.status === 'sending' && <div className="hint">{t('Being sent')}</div>}
+              {account.last?.status === 'unknown' && <div className="email-problem">{t('Not known whether it was sent')}</div>}
+            </td>
+            {sending && (
+              <td>
+                <NextReminder account={account} />
+                <SendResult queue={sending.queue} id={account.id} />
+              </td>
+            )}
             {mayRemind && (
               <td>
                 <Link className="button" to={reminderPath(account.id)} aria-label={t('Remind {account}…', { account: account.name })}>
@@ -100,5 +162,24 @@ function Accounts({ accounts, mayRemind }: { accounts: OverdueAccount[]; mayRemi
         ))}
       </tbody>
     </table>
+  );
+}
+
+/** Какое напоминание следующее, когда ему срок и что ему мешает. */
+function NextReminder({ account }: { account: OverdueAccount }) {
+  if (account.remindable === 0) return <span className="hint">{t('You may not change these invoices, so you cannot remind of them.')}</span>;
+  const notes = [
+    isUnclear(account) && t('First find out how the last letter ended, then send the next one from its own page.'),
+    account.to === null && t('You do not see the address of this customer.'),
+    account.to === '' &&
+      rich('No address: <link>add Invoice Email</link> to the account.', { link: (inside) => <Link to={`/o/account/${account.id}`}>{inside}</Link> }),
+    account.has_credit && t('Credit notes are left: apply them to the invoices first, or the letter asks for more than is owed.'),
+    account.remindable > REMINDER_INVOICES && t('The letter is about the {count} oldest invoices out of {total}.', { count: REMINDER_INVOICES, total: account.remindable }),
+  ];
+  return (
+    <>
+      <span className={account.is_due ? undefined : 'hint'}>{reminderDue(account.next_step, account.remind_on, account.is_due)}</span>
+      {notes.map((note, n) => note && <div key={n} className="hint">{note}</div>)}
+    </>
   );
 }

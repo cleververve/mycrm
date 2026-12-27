@@ -523,7 +523,7 @@ code {
   cursor: default;
 }
 
-:is(.page-header, .form-actions, .inline-form) button.primary,
+:is(.page-header, .form-actions, .inline-form, .leave-question) button.primary,
 .button.primary {
   border-color: var(--accent);
   background: var(--accent);
@@ -2592,13 +2592,63 @@ fieldset.events > label {
   font-weight: 600;
 }
 
+/* `relative`: иначе скрытый заголовок (absolute) прокручивал бы вбок всю страницу, а не таблицу. */
 :is(.overdue-list, .reminder) .card {
+  position: relative;
   overflow-x: auto;
 }
 
 :is(.overdue-list, .reminder) :is(td, th).number {
   text-align: end;
   font-variant-numeric: tabular-nums;
+}
+
+.send-many {
+  margin-bottom: 14px;
+}
+
+.send-many > :is(p, .leave-question) {
+  margin: 0 0 8px;
+}
+
+/* Фокус сюда ставит сама страница: итог уже на виду. */
+.overdue-list p[role='status']:focus {
+  outline: none;
+}
+
+.overdue-list .form-actions > p {
+  margin: 0;
+}
+
+/* Причина отказа не сжимается в столбик по слову: на узком экране таблица прокручивается. */
+.overdue-list td > :is(div.hint, .email-problem) {
+  min-width: 14em;
+  overflow-wrap: anywhere;
+}
+
+.row-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.reminder-days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+}
+
+.reminder-days > legend {
+  margin-bottom: 6px;
+  padding: 0;
+}
+
+.reminder-days > .field {
+  width: 9em;
+}
+
+.reminder-days > .hint {
+  flex-basis: 100%;
 }
 
 .reminder tr.not-chosen {

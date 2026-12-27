@@ -36,12 +36,12 @@ const invoice = (extra = {}): RecordData => ({
 });
 const line = (id: string, extra = {}) => ({ id, name: id, description: id, quantity: 2, unit_price: 5, amount: 10, is_generated: true, ...extra });
 const onChanged = vi.fn(async () => {});
-const show = (element: ReactNode) => {
-  const router = createMemoryRouter([{ path: '/', element: <UnsavedPage>{element}</UnsavedPage> }, { path: '*', element: <p>elsewhere</p> }]);
+const show = (element: ReactNode, at = '/') => {
+  const router = createMemoryRouter([{ path: '/', element: <UnsavedPage>{element}</UnsavedPage> }, { path: '*', element: <p>elsewhere</p> }], { initialEntries: [at] });
   render(<RouterProvider router={router} />);
   return router;
 };
-const actions = (extra = {}) => show(<InvoiceActions invoice={invoice(extra)} canCreate onChanged={onChanged} />);
+const actions = (extra = {}, at = '/') => show(<InvoiceActions invoice={invoice(extra)} canCreate onChanged={onChanged} />, at);
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 
@@ -196,7 +196,7 @@ it('says what the account owes, and nothing when invoices are closed', async () 
 });
 
 it('saves the settings and shows which one is wrong', async () => {
-  const settings = { invoice_format: 'INV-{0000}', credit_format: 'CN-{0000}', next_invoice: 5, next_credit: 1, payment_days: 30, time_zone: null };
+  const settings = { invoice_format: 'INV-{0000}', credit_format: 'CN-{0000}', next_invoice: 5, next_credit: 1, payment_days: 30, time_zone: null, reminder_days: [3, 14, 30] };
   mocks.billingSettings.mockResolvedValue(settings);
   show(<BillingSettingsPage />);
   fireEvent.change(await screen.findByLabelText('Next invoice'), { target: { value: '3' } });
@@ -212,7 +212,7 @@ it('saves the settings and shows which one is wrong', async () => {
 });
 
 it('says how invoices are emailed and checks the mail server', async () => {
-  mocks.billingSettings.mockResolvedValue({ invoice_format: '', credit_format: '', next_invoice: 1, next_credit: 1, payment_days: 30, time_zone: null });
+  mocks.billingSettings.mockResolvedValue({ invoice_format: '', credit_format: '', next_invoice: 1, next_credit: 1, payment_days: 30, time_zone: null, reminder_days: [3, 14, 30] });
   show(<BillingSettingsPage />);
   await screen.findByText(/^CRM_SMTP_HOST=/);
   expect(screen.queryByRole('button', { name: 'Check the connection' })).toBeNull();
@@ -242,6 +242,15 @@ it('sends an issued invoice by email, and a draft not', async () => {
   click('Send');
   await screen.findByText('The invoice is on its way to the customer.');
   expect(onChanged).toHaveBeenCalled();
+});
+
+it('opens the letter by a link, unless the invoice is a draft', async () => {
+  mocks.invoiceEmail.mockResolvedValue({ from: 'us@us.test', to: 'pay@acme.test', subject: 'S', body: 'B', file: 'INV-1.pdf', contacts: [], emails: [] });
+  actions({ status: 'Draft', balance: 0 }, '/#email');
+  await screen.findByRole('button', { name: 'Issue…' });
+  cleanup();
+  actions({}, '/#email');
+  await screen.findByLabelText('To');
 });
 
 it('still asks about the other panels when a credit note is issued', async () => {

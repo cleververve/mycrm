@@ -191,9 +191,14 @@ mycrm api POST /api/approvals/<запрос>/reassign --body '{"level": 1, "user
 `mycrm accounting export --from … --to … --dir …` (`docs/accounting-export.md`). Сначала `--dry-run`: `earlier` — забытое до периода, спросить,
 включать ли его. Второй раз то же не выгрузится. `take-back` — только когда пользователь подтвердил, что файлы в бухгалтерию не загружали.
 
+## Что ещё не отправлено клиентам
+
+`mycrm api GET /api/unsent-invoices` (`docs/invoice-email.md`). Счета, выставленные до CRM или отданные на бумаге, — отметить `skip_email` пакетом:
+`mycrm api POST /api/records/invoice/batch`. Письма пачкой отправляет человек на странице **Revenue → Ready to send**, не скрипт.
+
 ## Кто просрочил оплату
 
-`mycrm api GET /api/overdue`, письмо клиенту до отправки — `GET /api/accounts/<Id>/reminder` (`docs/reminders.md`). `POST` туда же отправляет письмо
+`mycrm api GET /api/overdue` (`is_due` — пора по срокам из `reminder_days`), письмо клиенту до отправки — `GET /api/accounts/<Id>/reminder` (`docs/reminders.md`). `POST` туда же отправляет письмо
 клиенту: только когда пользователь одобрил текст и адресатов. Молчать о счёте до срока — `remind_after` и `remind_note` счёта.
 
 ## Остальное — `mycrm api`
