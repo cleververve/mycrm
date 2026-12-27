@@ -26530,7 +26530,6 @@ async fn readers_do_not_wait_for_a_save(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     let (s, account) = subscriber(&u).await;
     let subscription = sell(&u, &s.deal, year(&s.seat, 9)).await;
-    let quote = new_quote(&u, &s.deal, false).await;
     let lead = u.create("root", "lead", json!({ "last_name": "Lee", "company": "Globex" })).await;
     let product_of = async |entry: &str| u.ok("root", "GET", &format!("records/pricebook_entry/{entry}"), None).await["product_id"].as_str().unwrap().to_string();
     let product = product_of(&s.seat).await;
@@ -26538,7 +26537,7 @@ async fn readers_do_not_wait_for_a_save(db: PgPool) {
     let part = u.create("root", "bundle_component", part).await;
 
     let mut saving = db.begin().await.unwrap();
-    for object in ["account", "subscription", "quote", "lead", "product", "bundle_component"] {
+    for object in ["account", "subscription", "lead", "product", "bundle_component"] {
         sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM crm.{object} FOR NO KEY UPDATE"))).execute(&mut *saving).await.unwrap();
     }
     let paths = [
@@ -26546,7 +26545,6 @@ async fn readers_do_not_wait_for_a_save(db: PgPool) {
         format!("accounts/{account}/usage"),
         format!("subscriptions/{subscription}/usage"),
         format!("subscriptions/{subscription}/changes"),
-        format!("quotes/{quote}/lines"),
         format!("leads/{lead}/conversion"),
         format!("products/{product}/attributes"),
         format!("products/{product}/bundle"),
@@ -26576,6 +26574,22 @@ async fn readers_do_not_wait_for_a_save(db: PgPool) {
 
 /// Сколько раз база прочла индекс: счёт она пополняет, когда соединение закрыто.
 async fn index_reads(db: &PgPool, index: &str) -> i64 {
+/// А страницу квоты собирают восемь запросов: она ждёт, чтобы не смешать прежние строки с новым итогом.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_page_of_a_quote_shows_one_save(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let mut saving = lock_record(&db, &u, "root", "quote", &quote).await;
+    let (app, cookie, uri) = (u.app.clone(), u.cookies["root"].clone(), format!("/api/quotes/{quote}/lines"));
+    let read = tokio::spawn(async move { call_with(&app, "GET", &uri, None, &[("cookie", &cookie)]).await });
+    wait_for_lock(&db, &read).await;
+    sqlx::query("UPDATE crm.quote SET description = 'Saved' WHERE id = $1").bind(&quote).execute(&mut *saving).await.unwrap();
+    saving.commit().await.unwrap();
+    let (status, _, answer) = read.await.unwrap();
+    assert_eq!((status, &answer["quote"]["description"]), (StatusCode::OK, &json!("Saved")), "{answer}");
+}
+
     sqlx::query_scalar("SELECT coalesce(sum(idx_scan), 0)::bigint FROM pg_stat_user_indexes WHERE schemaname = 'crm' AND indexrelname = $1")
         .bind(index)
         .fetch_one(db)

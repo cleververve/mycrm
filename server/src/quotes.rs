@@ -29,7 +29,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::price_procedures::{self, Action as StepAction, PriceSource, Procedure};
 use crate::price_rules;
 use crate::pricing::{self, Amount, Applied, Base, Effect, LineFields, Rule, RuleValue};
-use crate::records::{raw_record, require_record, require_visible};
+use crate::records::{raw_record, require_record};
 use crate::rules::{self, ClientTimeZone, Saved};
 use crate::subscriptions::SUBSCRIPTION_OBJECT;
 use crate::triggers::Run;
@@ -2155,7 +2155,8 @@ pub async fn lines(
     let access = Access::load(&mut tx, &user).await?;
     let quote = load_object(&mut tx, QUOTE_OBJECT).await?;
     access.require(LINE_OBJECT, Action::Read)?;
-    require_visible(&mut tx, &access, &quote, &id, Action::Read).await?;
+    // С блокировкой, хотя только читает: ответ собирают восемь запросов, и двух сохранений он смешать не должен.
+    require_record(&mut tx, &access, &quote, &id, Action::Read, false).await?;
     Ok(Json(read_quote(&mut tx, &access, &quote, &id).await?))
 }
 

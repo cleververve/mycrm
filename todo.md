@@ -1081,7 +1081,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-17] Stop read-only endpoints from locking the record they show [RESOLVED as of 2026-12-27]
-- Status: done, MC-77: `require_visible` у запросов, которые только показывают запись. PDF, черновик письма и напоминания записи по-прежнему ждут: суммы документа должны быть одного сохранения
+- Status: done, MC-77: `require_visible` у запросов, которые только показывают запись. Страница квоты, PDF, черновик письма и напоминания записи по-прежнему ждут: ответ из многих запросов должен быть об одном сохранении
 - Severity: P3
 - Area: performance
 - Location: server/src/records.rs:129-147; callers billing.rs:205, usage.rs:66, subscriptions.rs:275, quotes.rs:2130, orders.rs:47, bundles.rs:581, attributes.rs:298
