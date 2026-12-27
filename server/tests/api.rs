@@ -22441,6 +22441,8 @@ async fn quote_templates_are_kept_by_administrators(db: PgPool) {
         ("#import \"@preview/cetz:0.3.0\"", "access denied"),
         ("#import \"/crm.typ\": *\n\n#day(\"abc\")", "line 3: "),
         ("#range(200000000).len()", "needs too much time or memory"),
+        // О таком размере говорит уже паника.
+        ("#(range(1000) * 9000000000000000).len()", "needs too much time or memory"),
     ] {
         let (status, answer) = preview(json!({ "body": body })).await;
         let message = answer["error"]["message"].as_str().unwrap_or_default();

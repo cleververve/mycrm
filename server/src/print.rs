@@ -44,6 +44,10 @@ const MEMORY_LIMIT: u64 = 2 << 30;
 const LOGGED: u64 = 4 << 10;
 /// Код выхода печати, когда не удался сам шаблон: на stdout — [`Fault`].
 const TEMPLATE_FAILED: u8 = 3;
+/// Код выхода паники.
+const PANICKED: i32 = 101;
+/// Что говорит паника, когда память кончилась; `WouldBlock` — ею отвечает система, не дав потоку стека.
+const OUT_OF_MEMORY: [&str; 5] = ["capacity overflow", "allocation error", "out of memory", "MemError", "WouldBlock"];
 
 /// Печатать сразу больше двух документов — отнять машину у остальных запросов.
 static PRINTERS: Semaphore = Semaphore::const_new(2);
@@ -101,14 +105,24 @@ pub async fn print(server: &Path, text: &str, data: &Value, logo: Option<&[u8]>)
                 None => fault.message,
             }))
         }
-        // Сигнал — исчерпаны время или память; своим кодом печать выходит, только если сломалась сама.
         code => {
             tracing::error!("printing ended with {}: {said}", done.status);
-            Err(match code {
-                None => broken("the document needs too much time or memory: make the template simpler".to_string()),
-                Some(_) => failed(),
+            Err(if ran_out(code, &said) {
+                broken("the document needs too much time or memory: make the template simpler".to_string())
+            } else {
+                failed()
             })
         }
+    }
+}
+
+/// Печати не хватило времени или памяти. Обычно её убивает сигнал, но о памяти библиотеки кончают и паникой: свой размер вектору,
+/// свой запас вёрстке, стек новому потоку. Прочие паники — поломка самой печати.
+fn ran_out(code: Option<i32>, said: &str) -> bool {
+    match code {
+        None => true,
+        Some(PANICKED) => OUT_OF_MEMORY.iter().any(|words| said.contains(words)),
+        Some(_) => false,
     }
 }
 
@@ -238,5 +252,21 @@ mod tests {
     async fn a_broken_printer_is_not_the_fault_of_the_template() {
         let error = print("/bin/false".as_ref(), "= Hi", &Value::Null, None).await.unwrap_err();
         assert_eq!((error.status, error.code.as_ref()), (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+    }
+
+    /// Слова паник — настоящие, снятые у предела памяти.
+    #[test]
+    fn a_panic_about_memory_is_the_fault_of_the_template() {
+        for said in [
+            "thread 'main' panicked at ecow-0.2.6/src/vec.rs:1227:5:\ncapacity overflow",
+            "thread 'main' panicked at bumpalo-3.20.4/src/alloc.rs:30:5:\nencountered allocation error: Layout { size: 67108864, align: 1 (1 << 0) }",
+            "thread 'main' panicked at rayon-core-1.13.0/src/registry.rs:171:10:\nThe global thread pool has not been initialized.: ThreadPoolBuildError { kind: IOError(Os { code: 11, kind: WouldBlock, message: \"Resource temporarily unavailable\" }) }",
+            "thread '<unnamed>' panicked at zlib-rs-0.6.10/src/stable.rs:353:9:\nassertion `left == right` failed\n  left: MemError\n right: Ok",
+        ] {
+            assert!(ran_out(Some(PANICKED), said), "{said}");
+        }
+        assert!(ran_out(None, ""));
+        assert!(!ran_out(Some(PANICKED), "thread 'main' panicked at print.rs:1:1:\nindex out of bounds: the len is 1 but the index is 2"));
+        assert!(!ran_out(Some(1), "capacity overflow"));
     }
 }

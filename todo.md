@@ -1387,7 +1387,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-53] Log printer crashes instead of blaming the template [RESOLVED as of 2026-12-27]
-- Status: done, MC-77: чем кончилась печать и начало её stderr — в журнале; «время или память» — только при сигнале, иначе 500
+- Status: done, MC-77: чем кончилась печать и начало её stderr — в журнале; «время или память» — при сигнале и панике о памяти или потоках, иначе 500
 - Severity: P4
 - Area: reliability
 - Location: server/src/print.rs:67, 94
