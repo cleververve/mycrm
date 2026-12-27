@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 
 import { api, ApiError, type FieldMeta, type ObjectDescribe, type PlanAssignee, type PlanDates, type PlanTask, type PlanTemplate, type PlanTemplateInput } from '../api';
+import { AddSelect } from '../components/AddSelect';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { NumberInput } from '../components/NumberInput';
@@ -322,6 +323,7 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
               object="app_user"
               value={task.assignee.id}
               displayName={users[task.assignee.id]}
+              fieldLabel={t('Person')}
               invalid={invalid === 'assignee'}
               onChange={(chosen, name) => {
                 onUser(chosen, name);
@@ -381,21 +383,18 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
           </span>
         ))}
         {selectable.length > 0 && task.after.length < MAX_AFTER && (
-          <select
-            aria-label={t('Task that task {number} waits for', { number: index + 1 })}
-            aria-invalid={invalid === 'after'}
-            value=""
-            onChange={(e) => onChange(withAfter(task, [...task.after, e.target.value]))}
+          <AddSelect
+            label={t('Task that task {number} waits for', { number: index + 1 })}
+            invalid={invalid === 'after'}
+            onAdd={(other) => onChange(withAfter(task, [...task.after, other]))}
           >
-            <option value="" disabled>
-              {t('— Add a task —')}
-            </option>
+            <option value="">{t('— Add a task —')}</option>
             {selectable.map((other) => (
               <option key={other.id} value={other.id}>
                 {nameOf(other)}
               </option>
             ))}
-          </select>
+          </AddSelect>
         )}
       </div>
       <p className="hint">

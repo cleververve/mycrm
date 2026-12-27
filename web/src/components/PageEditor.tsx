@@ -1,7 +1,7 @@
 // Редактор настраиваемой страницы — формы записи и домашней (docs/layout-drag.md): шаблон, области, секции, вкладки,
 // перетаскивание и палитра того, чего на странице нет. Что стоит в секциях и какие ещё есть блоки, решает страница.
 
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link, useBlocker } from 'react-router-dom';
 
 import type {
@@ -68,9 +68,10 @@ import {
   type Container,
   type PageWords,
 } from '../lib/page';
-import { ConditionsEditor } from './ConditionsEditor';
+import { AddSelect } from './AddSelect';
 import { ErrorBanner } from './ErrorBanner';
 import { DragHandle, LayoutDrag, dragMark, type DragItem, type Drop } from './LayoutDrag';
+import { UnfinishedVisibility, VisibilityConditions } from './VisibilityConditions';
 
 /** То, что стоит в секциях: поле формы или график. */
 export interface PageItem {
@@ -236,6 +237,13 @@ export function PageEditor({
   const [open, setOpen] = useState<string | null>(null);
   /** Секция, в которую встают поля, добавляемые на форму. */
   const [targetKey, setTargetKey] = useState<number | null>(null);
+  /** Недописанные условия видимости: редактор → номер условия. */
+  const [unfinished, setUnfinished] = useState<Record<string, number | null>>({});
+  const reportUnfinished = useCallback(
+    (id: string, row: number | null) => setUnfinished((current) => ((current[id] ?? null) === row ? current : { ...current, [id]: row })),
+    [],
+  );
+  const unfinishedRow = Object.values(unfinished).find((row) => row !== null) ?? null;
   const [busy, setBusy] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -247,7 +255,7 @@ export function PageEditor({
   const sections = pageSections(page);
   const layout = { sections };
   const sectionIndex = new Map(sections.map((s, i) => [keyOf(s), i]));
-  const dirty = !samePage(page, base) || extra?.changed(page) === true;
+  const dirty = !samePage(page, base) || extra?.changed(page) === true || unfinishedRow !== null;
   const problem = pageProblem(page, words) ?? extra?.problem?.(page) ?? null;
   const placed = placedNames(layout);
   const unplaced = items.filter((item) => item.offered && !placed.has(item.name));
@@ -316,6 +324,10 @@ export function PageEditor({
       setError(new Error(problem));
       return;
     }
+    if (unfinishedRow !== null) {
+      setError(new Error(t('Visibility condition {number} has no usable value: finish it or remove it.', { number: unfinishedRow })));
+      return;
+    }
     void run(async () => {
       restart(await onSave(savedPage(page)));
       setNotice(home ? t('The page is saved.') : t('The form is saved.'));
@@ -372,7 +384,7 @@ export function PageEditor({
         {describeVisibility(filter, conditions.fields, conditions.names)}
       </button>
       {open === id && (
-        <ConditionsEditor
+        <VisibilityConditions
           id={`visibility-${id}`}
           fields={conditions.fields}
           value={filter}
@@ -720,11 +732,11 @@ export function PageEditor({
             {block.type === 'section' ? t('Section') : block.type === 'tabs' ? t('Tab set') : blocks?.kind(block)}
           </span>
           {targets.length > 0 && (
-            <select
-              aria-label={phrases.moveTo}
-              value=""
-              onChange={(e) => {
-                const to = parseContainerKey(e.target.value);
+            <AddSelect
+              label={phrases.moveTo}
+              action={t('Move')}
+              onAdd={(value) => {
+                const to = parseContainerKey(value);
                 if (to) change(moveBlockTo(page, container, index, to));
               }}
             >
@@ -734,7 +746,7 @@ export function PageEditor({
                   {c.label}
                 </option>
               ))}
-            </select>
+            </AddSelect>
           )}
           <span className="layout-moves">
             <button
@@ -846,6 +858,7 @@ export function PageEditor({
       {dirty && problem && <p className="hint warning">{t('Cannot be saved yet: {problem}.', { problem })}</p>}
       <p className="hint">{texts.intro}</p>
 
+      <UnfinishedVisibility value={reportUnfinished}>
       <fieldset className="report-settings" disabled={busy}>
         <section className="card layout-templates" aria-label={t('Layout')}>
           <h2>{t('Layout')}</h2>
@@ -953,6 +966,7 @@ export function PageEditor({
           </section>
         </LayoutDrag>
       </fieldset>
+      </UnfinishedVisibility>
     </div>
   );
 }

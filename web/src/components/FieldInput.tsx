@@ -193,6 +193,7 @@ export function FieldControl({ id, field, values, fields, names, invalid, onChan
           displayName={names[text]?.name}
           invalid={invalid}
           label={label}
+          fieldLabel={field.label}
           describedBy={describedBy}
           onChange={(recordId, name) => onChange(recordId, name)}
           typed={typed}

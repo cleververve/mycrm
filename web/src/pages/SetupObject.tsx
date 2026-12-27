@@ -6,6 +6,8 @@ import {
   type FieldMeta,
   type ObjectDescribe,
   type SavedLayout,
+  type Sharing,
+  type SharingSettings,
   type Trigger,
   type ValidationRule,
 } from '../api';
@@ -17,7 +19,7 @@ import { FlowList } from '../components/FlowList';
 import { ObjectSettings } from '../components/ObjectSettings';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { SharedRecords } from '../components/SharedRecords';
-import { useAsync } from '../hooks';
+import { useAsync, useUnloadWarning } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
 import { formatDateTime } from '../lib/fields';
 import { inSentence, rich, t } from '../lib/i18n';
@@ -79,7 +81,7 @@ export function SetupObject() {
       {!isAdminObject(data.name) && <ActionPlanTemplateList key={`action-plans-${data.name}`} object={data.name} />}
       {!isAdminObject(data.name) && <FlowList key={`flows-${data.name}`} object={data.name} />}
 
-      {!isAdminObject(data.name) && <SharingForm describe={data} onSaved={describe.setData} />}
+      {!isAdminObject(data.name) && <SharingForm key={`sharing-${data.name}`} describe={data} onSaved={describe.setData} />}
       {!isAdminObject(data.name) && hasObjectShares(data) && (
         // Другой объект — другие страницы обзора.
         <SharedRecords
@@ -377,13 +379,30 @@ function RuleList({ describe }: { describe: ObjectDescribe }) {
   );
 }
 
-/** Что доступно в записях, которыми владеет другой пользователь. Сохраняется сразу при выборе. */
+/** Каждый следующий выбор открывает записи шире прежнего; `WIDER` — что именно изменится. */
+const WIDTH: Sharing[] = ['private', 'related', 'read', 'read_write'];
+const WIDER: Partial<Record<Sharing, (object: string) => string>> = {
+  related: (object) => t('After saving, whoever sees a related record will also see its {object} records.', { object }),
+  read: (object) => t('After saving, everyone will see all {object} records.', { object }),
+  read_write: (object) => t('After saving, everyone will see and change all {object} records.', { object }),
+};
+
+/** Что доступно в записях, которыми владеет другой пользователь. */
 function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved: (describe: ObjectDescribe) => void }) {
   const { reload } = useObjects();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  /** Выбранное, но не сохранённое: стрелки меняют переключатель сразу, и до записей оно доходит только по кнопке. */
+  const [draft, setDraft] = useState<SharingSettings>({});
   const hasOwner = describe.fields.some(isOwnerField);
-  const managerAccess = describe.manager_access !== false;
+  const stored = { sharing: describe.sharing, manager_access: describe.manager_access !== false, record_visibility: describe.record_visibility === true };
+  const shown = { ...stored, ...draft };
+  const changes = Object.fromEntries(
+    Object.entries(draft).filter(([name, value]) => value !== stored[name as keyof SharingSettings]),
+  ) as SharingSettings;
+  const changed = Object.keys(changes).length > 0;
+  useUnloadWarning(changed);
+  const wider = changes.sharing && describe.sharing !== 'master' && WIDTH.indexOf(changes.sharing) > WIDTH.indexOf(describe.sharing) ? WIDER[changes.sharing]?.(describe.label) : null;
 
   const apply = async (request: Promise<ObjectDescribe>) => {
     setSaving(true);
@@ -414,9 +433,9 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
                 type="radio"
                 name="sharing"
                 id={`sharing-${option.value}`}
-                checked={describe.sharing === option.value}
+                checked={shown.sharing === option.value}
                 disabled={(option.value === 'private' || option.value === 'related') && !hasOwner}
-                onChange={() => apply(api.setSharing(describe.name, { sharing: option.value }))}
+                onChange={() => setDraft({ ...draft, sharing: option.value })}
               />
               <span>
                 {option.label} <span className="hint">— {option.hint}</span>
@@ -430,8 +449,8 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
           <label className="choice">
             <input
               type="checkbox"
-              checked={managerAccess}
-              onChange={(e) => apply(api.setSharing(describe.name, { manager_access: e.target.checked }))}
+              checked={shown.manager_access}
+              onChange={(e) => setDraft({ ...draft, manager_access: e.target.checked })}
             />
             <span>
               {rich("Managers <hint>— have the owner's access to records of their subordinates.</hint>", {
@@ -442,8 +461,8 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
           <label className="choice">
             <input
               type="checkbox"
-              checked={describe.record_visibility === true}
-              onChange={(e) => apply(api.setSharing(describe.name, { record_visibility: e.target.checked }))}
+              checked={shown.record_visibility}
+              onChange={(e) => setDraft({ ...draft, record_visibility: e.target.checked })}
             />
             <span>
               {rich('Visibility of each record <hint>— adds the Visibility field: the owner can leave a record to themselves or to themselves and their managers, whatever is chosen above.</hint>', {
@@ -452,6 +471,16 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
             </span>
           </label>
         </fieldset>
+      )}
+      {describe.sharing !== 'master' && (
+        <div className="form-actions">
+          <button type="button" className="primary" disabled={saving || !changed} onClick={() => apply(api.setSharing(describe.name, changes))}>
+            {t('Save access')}
+          </button>
+          <span className="hint warning" role="status">
+            {wider}
+          </span>
+        </div>
       )}
       {describe.sharing !== 'master' && !hasOwner && (
         <p className="hint">

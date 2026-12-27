@@ -3,6 +3,7 @@ import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 
 import { api, type Dashboard, type Report } from '../api';
 import { useObjects } from '../App';
+import { AddSelect } from '../components/AddSelect';
 import { DashboardTile, useTileSource } from '../components/DashboardTile';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { CurrencySelect, inCurrency, useAskedCurrency } from '../components/ReportCurrency';
@@ -251,14 +252,14 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
         </div>
         <div className="field">
           <label htmlFor="dashboard-add">{t('Add a report')}</label>
-          <select id="dashboard-add" value="" disabled={!reports || full} onChange={(e) => add(offered.find((r) => r.id === e.target.value))}>
+          <AddSelect id="dashboard-add" disabled={!reports || full} onAdd={(id) => add(offered.find((r) => r.id === id))}>
             <option value="">{t('— Report —')}</option>
             {offered.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.shared ? r.label : t('{name} (personal)', { name: r.label })}
               </option>
             ))}
-          </select>
+          </AddSelect>
           {full && <p className="hint">{t('A dashboard has at most {count, plural, one {# report} other {# reports}}.', { count: MAX_ITEMS })}</p>}
           {reports && offered.length === 0 && (
             <p className="hint">

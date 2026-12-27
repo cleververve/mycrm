@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApprovalProcess, ApprovalProcessInput } from '../api';
 import { ApprovalProcessList } from '../components/ApprovalProcessList';
 import { testField, testInvoice } from '../test/describe';
-import { closingWarns } from '../test/dom';
+import { addFrom, closingWarns } from '../test/dom';
 import { ApprovalProcessPage } from './ApprovalProcessPage';
 
 const mocks = vi.hoisted(() => ({
@@ -94,7 +94,7 @@ describe('approval processes', () => {
     click('Add a level');
     choose(level(3).getByLabelText('Level name'), 'Owner');
     choose(level(3).getByLabelText('Who approves'), 'field');
-    choose(level(3).getByLabelText('Watch a field on level 3'), 'discount');
+    addFrom(level(3).getByLabelText('Watch a field on level 3', { selector: 'select' }), 'discount');
     click('Save');
     // Поле с согласующим не выбрали: на сервер такое не уходит.
     await screen.findByText('Level 3: choose who approves.');
@@ -130,9 +130,9 @@ describe('approval processes', () => {
     choose(await screen.findByLabelText('Name'), 'Any change');
     choose(level(1).getByLabelText('Level name'), 'Head');
     // Согласование ставит состояние само: ни следить за ним, ни менять его нельзя.
-    const watch = level(1).getByLabelText('Watch a field on level 1');
+    const watch = level(1).getByLabelText('Watch a field on level 1', { selector: 'select' });
     expect(within(watch).queryByText('Approval Status')).toBeNull();
-    choose(watch, 'discount');
+    addFrom(watch, 'discount');
     const rejected = within(screen.getByRole('group', { name: 'When rejected' }));
     fireEvent.click(rejected.getByRole('button', { name: 'Set a field' }));
     const target = rejected.getByLabelText('Field to set');

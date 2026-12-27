@@ -6,8 +6,8 @@ import { known, t } from '../lib/i18n';
 import { describeVisibility } from '../lib/layouts';
 import { listTitle } from '../lib/relatedLists';
 import { TIMELINE_TITLE, childKey, chosenChildren, timelineTitle, toggleChild } from '../lib/timeline';
-import { ConditionsEditor } from './ConditionsEditor';
 import { ErrorBanner } from './ErrorBanner';
+import { VisibilityConditions } from './VisibilityConditions';
 
 /** Что в блоке ленты можно поменять. */
 export type TimelineChange = Partial<Pick<TimelineBlock, 'label' | 'rollup' | 'visibility'>>;
@@ -82,7 +82,7 @@ export function TimelineEditor({ block, describe, childObjects, fields, names, o
           {visibility}
         </button>
         {open && (
-          <ConditionsEditor
+          <VisibilityConditions
             id="visibility-timeline"
             fields={fields}
             value={block.visibility}

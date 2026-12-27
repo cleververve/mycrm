@@ -481,7 +481,7 @@ describe('RecordSharing: the search follows the list and the kind', () => {
     const search = screen.getByRole('combobox', { name: 'Role to share with' });
     fireEvent.focus(search);
     expect(screen.queryByRole('option', { name: 'Mike' })).toBeNull();
-    expect(screen.getByText('Searching…')).toBeTruthy();
+    expect(within(screen.getByRole('listbox')).getByText('Searching…')).toBeTruthy();
     fireEvent.keyDown(search, { key: 'Enter' });
     expect(screen.queryByRole('group', { name: 'Role to share with' })).toBeNull();
     expect(button('Share').matches(':disabled')).toBe(true);

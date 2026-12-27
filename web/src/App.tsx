@@ -6,7 +6,7 @@ import { AppSwitch } from './components/AppSwitch';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
 import { LoadError } from './components/LoadError';
-import { retryAfterSignIn, useAsync } from './hooks';
+import { retryAfterSignIn, useAsync, usePageTitle } from './hooks';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
 import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
 import { backupWarning } from './lib/backups';
@@ -142,6 +142,19 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
   const menu = current?.menu ?? full;
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const navigate = useNavigate();
+  const main = useRef<HTMLElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  usePageTitle(body);
+  // Перешли на другую страницу: дальше Tab и чтение идут с неё, а не с нажатой ссылки. Фокус, который новая страница
+  // поставила сама, остаётся: он уже не там, где был перед переходом.
+  const before = useRef<{ pathname: string; focus?: Element | null }>({ pathname });
+  if (before.current.pathname !== pathname) before.current = { pathname, focus: document.activeElement };
+  useEffect(() => {
+    const { focus } = before.current;
+    if (focus === undefined) return;
+    const now = document.activeElement;
+    if (now === focus || !body.current?.contains(now)) main.current?.focus();
+  }, [pathname]);
   // На узком экране меню спрятано за кнопкой; выбрали в нём страницу — закрывается.
   const [menuAt, setMenuAt] = useState<string | null>(null);
   const menuOpen = menuAt === key;
@@ -221,7 +234,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
             </button>
           </div>
         </nav>
-        <main className="content">
+        <main className="content" ref={main} tabIndex={-1}>
           <header className="topbar">
             <GlobalSearch />
           </header>
@@ -231,7 +244,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
               {warning}
             </div>
           )}
-          <div className="content-body">
+          <div className="content-body" ref={body}>
             {/* Не в меню: на узком экране оно уже закрыто. */}
             <ErrorBanner error={signOutError} />
             <ApprovalsChanged.Provider value={recount}>

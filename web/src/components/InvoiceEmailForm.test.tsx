@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { ApiError, type InvoiceEmail, type InvoiceEmailDraft } from '../api';
+import { addFrom } from '../test/dom';
 import { InvoiceEmailForm } from './InvoiceEmailForm';
 
 const mocks = vi.hoisted(() => ({ invoiceEmail: vi.fn(), sendInvoice: vi.fn() }));
@@ -31,9 +32,9 @@ afterEach(() => {
 test('the letter CRM prepared is sent as it was corrected', async () => {
   open();
   fireEvent.change(await to(), { target: { value: 'pay@acme.test,' } });
-  const contacts = screen.getByLabelText('Add a contact');
-  fireEvent.change(contacts, { target: { value: 'bob@acme.test' } });
-  fireEvent.change(contacts, { target: { value: 'bob@acme.test' } });
+  const contacts = screen.getByLabelText('Add a contact', { selector: 'select' });
+  addFrom(contacts, 'bob@acme.test');
+  addFrom(contacts, 'bob@acme.test');
   expect((await to()).value).toBe('pay@acme.test, bob@acme.test');
   fireEvent.change(screen.getByLabelText('Text'), { target: { value: 'Dear Bob' } });
   expect(onTouched).toHaveBeenLastCalledWith(true);

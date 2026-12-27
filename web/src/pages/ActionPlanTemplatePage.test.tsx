@@ -8,7 +8,7 @@ import { ApiError, type PlanTemplate, type PlanTemplateInput } from '../api';
 import { ActionPlanTemplateList } from '../components/ActionPlanTemplateList';
 import { planDay } from '../lib/actionPlans';
 import { testField, testInvoice } from '../test/describe';
-import { closingWarns } from '../test/dom';
+import { addFrom, closingWarns } from '../test/dom';
 import { ActionPlanTemplatePage } from './ActionPlanTemplatePage';
 
 const mocks = vi.hoisted(() => ({
@@ -92,7 +92,7 @@ describe('action plan templates', () => {
     await waitFor(() => expect(document.activeElement).toBe(card(2).getByLabelText('Subject')));
     choose(card(2).getByLabelText('Subject'), 'Report');
     expect(within(card(2).getByLabelText('Counted from')).queryByText('the day the tasks before it are done')).toBeNull();
-    choose(card(2).getByRole('combobox', { name: 'Task that task 2 waits for' }), 't1');
+    addFrom(card(2).getByRole('combobox', { name: 'Task that task 2 waits for' }), 't1');
     card(2).getByText(/Repeats together with “Call”/);
     card(2).getByText('the due date of “Call”');
     expect(card(2).queryByLabelText('Repeats')).toBeNull();

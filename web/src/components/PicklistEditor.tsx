@@ -113,18 +113,22 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, index) => (
+            {rows.map((row, index) => {
+              // Строку называет её подпись; у новой, ещё пустой, — номер.
+              const name = row.label.trim() || row.value.trim() || String(index + 1);
+              const about = (column: string) => t('{name}: {value}', { name: column, value: name });
+              return (
               <tr key={row.key}>
                 <td>
                   <input
-                    aria-label={t('Value')}
+                    aria-label={t('{column}, row {number}', { column: t('Value'), number: index + 1 })}
                     value={row.value}
                     onChange={(e) => patch(row.key, { value: e.target.value })}
                   />
                 </td>
                 <td>
                   <input
-                    aria-label={t('Label')}
+                    aria-label={t('{column}, row {number}', { column: t('Label'), number: index + 1 })}
                     value={row.label}
                     placeholder={row.value}
                     onChange={(e) => patch(row.key, { label: e.target.value })}
@@ -133,7 +137,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                 <td>
                   <input
                     type="checkbox"
-                    aria-label={t('Active')}
+                    aria-label={about(t('Active'))}
                     checked={row.active}
                     onChange={(e) => patch(row.key, { active: e.target.checked })}
                   />
@@ -141,7 +145,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                 <td>
                   <input
                     type="checkbox"
-                    aria-label={t('Default')}
+                    aria-label={about(t('Default'))}
                     checked={row.default}
                     onChange={(e) =>
                       // У обычного пиклиста значение по умолчанию одно.
@@ -161,20 +165,20 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                   <td>
                     <input
                       type="checkbox"
-                      aria-label={t('Accepted')}
+                      aria-label={about(t('Accepted'))}
                       checked={row.accepted ?? false}
                       onChange={(e) => patch(row.key, { accepted: e.target.checked })}
                     />
                   </td>
                 )}
-                {row.stage && <StageCells stage={row.stage} onChange={(stage) => patch(row.key, { stage })} />}
+                {row.stage && <StageCells stage={row.stage} about={about} onChange={(stage) => patch(row.key, { stage })} />}
                 <td className="row-actions">
-                  <button type="button" aria-label={t('Move up')} disabled={index === 0} onClick={() => move(index, -1)}>
+                  <button type="button" aria-label={t('Move {name} up', { name })} disabled={index === 0} onClick={() => move(index, -1)}>
                     ↑
                   </button>
                   <button
                     type="button"
-                    aria-label={t('Move down')}
+                    aria-label={t('Move {name} down', { name })}
                     disabled={index === rows.length - 1}
                     onClick={() => move(index, 1)}
                   >
@@ -182,14 +186,15 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                   </button>
                   <button
                     type="button"
-                    aria-label={t('Remove')}
+                    aria-label={t('Remove {name}', { name })}
                     onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
                   >
                     ×
                   </button>
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
         <div className="form-actions">
@@ -217,13 +222,13 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
 }
 
 /** Что стадия значит для прогноза; у закрытой вероятность и категория — следствие типа. */
-function StageCells({ stage, onChange }: { stage: StageOutcome; onChange: (stage: StageOutcome) => void }) {
+function StageCells({ stage, about, onChange }: { stage: StageOutcome; about: (column: string) => string; onChange: (stage: StageOutcome) => void }) {
   const open = stage.type === 'open';
   return (
     <>
       <td>
         <select
-          aria-label={t('Type')}
+          aria-label={about(t('Type'))}
           value={stage.type}
           onChange={(e) => onChange(stageOfType(STAGE_TYPES.find((type) => type.value === e.target.value)!.value))}
         >
@@ -237,7 +242,7 @@ function StageCells({ stage, onChange }: { stage: StageOutcome; onChange: (stage
       <td>
         <input
           type="number"
-          aria-label={t('Probability')}
+          aria-label={about(t('Probability'))}
           min={0}
           max={100}
           step={1}
@@ -247,7 +252,7 @@ function StageCells({ stage, onChange }: { stage: StageOutcome; onChange: (stage
         />
       </td>
       <td>
-        <select aria-label={t('Forecast category')} disabled={!open} value={stage.category} onChange={(e) => onChange({ ...stage, category: e.target.value })}>
+        <select aria-label={about(t('Forecast category'))} disabled={!open} value={stage.category} onChange={(e) => onChange({ ...stage, category: e.target.value })}>
           {(open ? OPEN_CATEGORIES : [stage.category]).map((category) => (
             <option key={category} value={category}>
               {CATEGORY_LABELS[category] ?? category}

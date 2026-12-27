@@ -177,6 +177,7 @@ function ActionForm({ action, busy, question, onKeep, onDone, onCancel }: FormPr
             object="app_user"
             value={text}
             displayName={name}
+            fieldLabel={t('Who decides instead')}
             invalid={false}
             onChange={(id, chosen) => {
               setText(id);

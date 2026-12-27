@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { LayoutInput, ObjectDescribe, RecordPageLayout, SavedLayout } from '../api';
 import { testField, testInvoice } from '../test/describe';
+import { addFrom } from '../test/dom';
 import { LayoutPage } from './LayoutPage';
 
 const mocks = vi.hoisted(() => ({
@@ -17,7 +18,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
-const LINE: ObjectDescribe = { ...testInvoice([testField('name', 'text', { label: 'Name' })]), name: 'line', label: 'Line' };
+const LINE: ObjectDescribe = { ...testInvoice([testField('name', 'text', { label: 'Name' }), testField('total', 'decimal', { label: 'Total' })]), name: 'line', label: 'Line' };
 const INVOICE: ObjectDescribe = {
   ...testInvoice([
     testField('id', 'id', { label: 'Record id', system: true, read_only: true }),
@@ -80,8 +81,8 @@ describe('LayoutPage', () => {
     click('Add Stage to the form');
     choose('Section of Stage', '1');
     expect(palette().getByText(/Related lists not on the form/).textContent).toContain('History');
-    choose('Add a related list to Main', 'line.invoice_id');
-    choose('Add a related list to Main', 'history');
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'line.invoice_id');
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'history');
     choose('Title of related list History', 'Changes');
     expect(palette().getByText(/Every related list is on the form/)).toBeTruthy();
     click('Save');
@@ -100,6 +101,43 @@ describe('LayoutPage', () => {
       },
     });
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled).toBe(true);
+  });
+
+  it('moves a block to another region with a button', async () => {
+    await open();
+    fireEvent.click(screen.getByRole('radio', { name: 'Main and side' }));
+    addFrom(screen.getByLabelText('Move section More to', { selector: 'select' }), 'side');
+    expect(within(screen.getByRole('region', { name: 'Side region' })).getByRole('group', { name: 'section More' })).toBeTruthy();
+  });
+
+  it('adds a column to a related list with a button', async () => {
+    await open();
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'line.invoice_id');
+    click('Remove column Total from Line');
+    addFrom(screen.getByLabelText('Add a column to Line', { selector: 'select' }), 'total');
+    expect(screen.getByRole('button', { name: 'Remove column Total from Line' })).toBeTruthy();
+  });
+
+  it('is not saved while a visibility condition has no value', async () => {
+    await open();
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'line.invoice_id');
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'history');
+    click('Save');
+    await waitFor(() => expect(mocks.replaceLayout).toHaveBeenCalledTimes(1));
+    await screen.findByText('The form is saved.');
+    for (const block of ['section Main facts', 'Code', 'related list Line', 'related list History']) {
+      const toggle = `Visibility of ${block}: Always shown`;
+      click(toggle);
+      const condition = () => within(screen.getByRole('group', { name: 'Condition 1' }));
+      fireEvent.change(condition().getByLabelText('Field'), { target: { value: 'stage' } });
+      expect(screen.getByText('There are unsaved changes.')).toBeTruthy();
+      click('Save');
+      expect(screen.getByText('Visibility condition 1 has no usable value: finish it or remove it.')).toBeTruthy();
+      // Закрытый редактор недописанного не помнит.
+      click(toggle);
+      expect(screen.getByText(/Customized form, last changed/)).toBeTruthy();
+    }
+    expect(mocks.replaceLayout).toHaveBeenCalledTimes(1);
   });
 
   it('asks before unsaved changes are lost', async () => {

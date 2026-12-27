@@ -208,6 +208,7 @@ export function AccountSubscriptions() {
                   object="opportunity"
                   value={deal.id}
                   displayName={deal.name || undefined}
+                  fieldLabel={t('Opportunity')}
                   invalid={false}
                   filter={{ conditions: [{ field: 'account_id', op: 'eq', value: id }] }}
                   onChange={(chosenId, name) => setDeal({ id: chosenId, name })}

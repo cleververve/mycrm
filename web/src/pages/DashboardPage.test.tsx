@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type Dashboard, type DashboardInput, type Report, type ReportChart, type ReportResult } from '../api';
 import { parseGoal, patiently, queue } from '../lib/dashboards';
 import { testField, testInvoice } from '../test/describe';
-import { closingWarns, installDomStubs, restoreDomStubs } from '../test/dom';
+import { addFrom, closingWarns, installDomStubs, restoreDomStubs } from '../test/dom';
 import { DashboardPage } from './DashboardPage';
 import { Dashboards } from './Dashboards';
 
@@ -217,7 +217,7 @@ describe('DashboardPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
     expect(closingWarns()).toBe(false);
     await screen.findByRole('option', { name: 'Mine (personal)' });
-    change('Add a report', 'R3');
+    addFrom(screen.getByLabelText('Add a report'), 'R3');
     click('Move Plan up');
     change('Width of Stages', '3');
     change('Goal of Plan', '1 000,5');
@@ -265,7 +265,7 @@ describe('DashboardPage', () => {
     void router.navigate('/dashboards');
     fireEvent.click(await screen.findByRole('button', { name: 'Stay' }));
     await screen.findByRole('option', { name: 'Stages' });
-    change('Add a report', 'R1');
+    addFrom(screen.getByLabelText('Add a report'), 'R1');
     mocks.dashboard.mockResolvedValue(saved({ id: 'D2' }));
     click('Save');
     await waitFor(() => expect(router.state.location.pathname).toBe('/dashboards/D2'));
@@ -298,7 +298,7 @@ describe('DashboardPage', () => {
     user.is_admin = true;
     open('/dashboards/new');
     await screen.findByRole('option', { name: 'Mine (personal)' });
-    change('Add a report', 'R3');
+    addFrom(screen.getByLabelText('Add a report'), 'R3');
     fireEvent.click(screen.getByLabelText('Everyone sees this dashboard'));
     expect(screen.queryByRole('option', { name: 'Mine (personal)' })).toBeNull();
     expect(screen.getByText(/Personal reports cannot be on it: Mine/)).toBeTruthy();

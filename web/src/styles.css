@@ -307,6 +307,11 @@ code {
   min-height: 0;
 }
 
+/* Фокус сюда ставит сам переход на страницу: рамка вокруг неё ничего не скажет. */
+.content:focus {
+  outline: none;
+}
+
 /* Шапка над страницей: поле глобального поиска. Прокручивается только страница под ней. */
 .topbar {
   position: relative;
@@ -463,8 +468,35 @@ code {
 
 /* --- Элементы управления ------------------------------------------------- */
 
+/* Список «выбрать и добавить» с кнопкой. */
+.add-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.add-select select {
+  min-width: 0;
+}
+
+.add-select button {
+  flex: none;
+}
+
+.field .add-select {
+  display: flex;
+}
+
+/* В редакторе страницы кнопки мелкие. */
+.layout-editor .add-select button {
+  padding: 2px 8px;
+  font-size: 13px;
+}
+
 /* Стили привязаны к своим контейнерам, чтобы не задевать кнопки и поля таблицы datagrid. */
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods, .leave-question) button,
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods, .leave-question, .add-select) button,
 .button {
   display: inline-flex;
   align-items: center;
@@ -481,12 +513,12 @@ code {
   text-decoration: none;
 }
 
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods, .leave-question) button:hover:not(:disabled),
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods, .leave-question, .add-select) button:hover:not(:disabled),
 .button:hover {
   border-color: var(--accent);
 }
 
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods) button:disabled {
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods, .add-select) button:disabled {
   opacity: 0.55;
   cursor: default;
 }
@@ -2957,7 +2989,7 @@ fieldset.events > label {
   padding: 1px 7px;
   border-radius: 10px;
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
   font-size: 12px;
 }
 

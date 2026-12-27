@@ -4,6 +4,7 @@ import type { GridFilterInputValueProps } from '@cleververve/datagrid';
 
 import { api } from '../api';
 import { useAsync } from '../hooks';
+import { t } from '../lib/i18n';
 import { LookupInput } from './LookupInput';
 
 type InputComponent = (props: GridFilterInputValueProps) => JSX.Element;
@@ -37,6 +38,7 @@ function RecordFilterInput({ item, applyValue, object }: GridFilterInputValuePro
       value={value}
       displayName={known ? picked.name : names.data?.[value]?.name}
       invalid={false}
+      fieldLabel={t('Value')}
       onChange={(id, name) => {
         setPicked({ id, name });
         applyValue({ ...item, value: id === '' ? undefined : id });

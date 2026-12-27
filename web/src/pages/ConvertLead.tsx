@@ -134,6 +134,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           object={kind}
           value={idValue}
           displayName={names[idValue]}
+          fieldLabel={kind === 'account' ? t('Account') : t('Contact')}
           invalid={error?.field === kind}
           onChange={(value, name) => {
             setId(value);

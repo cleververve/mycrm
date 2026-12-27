@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ConfigRule, FieldMeta, FieldType, ObjectDescribe } from '../api';
+import { addFrom } from '../test/dom';
 import { ConfigRulePage } from './ConfigRulePage';
 import { ConfigRules } from './ConfigRules';
 
@@ -121,7 +122,7 @@ describe('ConfigRulePage', () => {
     fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Usual color' } });
     type('Action', 'set');
     type('Value from', 'table');
-    type('Add a column', 'product_id');
+    addFrom(screen.getByLabelText('Add a column'), 'product_id');
     click('Add row');
     type('Quantity, row 1', '5');
     // Значения были о количестве.

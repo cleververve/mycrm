@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout, type TimelineFilter } from '../api';
 import { useObjects } from '../App';
@@ -31,7 +31,7 @@ import { SubscriptionChanges } from '../components/SubscriptionChanges';
 import { AccountUsage, SubscriptionUsage } from '../components/Usage';
 import { SharedRecords } from '../components/SharedRecords';
 import { UserRights } from '../components/UserRights';
-import { useAsync } from '../hooks';
+import { useAsync, useFocusAfter } from '../hooks';
 import { GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT, isAdminObject, isOwnUser, newRecordPreset, withoutOwnAccess } from '../lib/access';
 import { APPROVALS_PATH } from '../lib/approvals';
 import { ignoreKeyRepeat } from '../lib/assignments';
@@ -179,6 +179,9 @@ const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSPrope
 
 function RecordView({ describe, page, record, names: loadedNames, preset, onSaved }: ViewProps) {
   const navigate = useNavigate();
+  const arrived = useLocation().state as { from?: string } | null;
+  /** Карточка, со списка которой создают эту запись: Cancel ведёт на неё. Переключение вкладки состояние адреса стирает. */
+  const [from] = useState(arrived?.from);
   const [searchParams, setSearchParams] = useSearchParams();
   const { me, objects } = useObjects();
   const object = describe.name;
@@ -230,6 +233,18 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   useEffect(() => {
     if (failures > 0) showFailure(form.current, root.current);
   }, [failures]);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  const saveButton = useRef<HTMLButtonElement>(null);
+  useFocusAfter(editing, () => {
+    // Права на правку после сохранения могло уже не быть.
+    if (!editing) return editButton.current ?? root.current?.closest('main');
+    // Только поля: кнопка у выбранной записи её сбрасывает. Закрытые вкладки спрятаны.
+    const inputs = form.current?.querySelectorAll<HTMLElement>(':is(input, select, textarea):enabled') ?? [];
+    return [...inputs].find((input) => input.closest('[hidden]') === null) ?? saveButton.current;
+  });
+  useFocusAfter(accepting, () => saveButton.current);
+  useFocusAfter(confirmingDelete, () => deleteButton.current);
   // Вкладки, которые уже открывали на этой странице записи: их панели остаются
   // смонтированными (скрытыми), и списки на них не грузятся заново при каждом
   // переключении. Другая запись — новый `RecordView` (ключ) и пустой набор.
@@ -307,7 +322,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const cancel = () => {
     if (record === null) {
       leaving.current = true;
-      navigate(`/o/${object}`);
+      navigate(from ?? `/o/${object}`);
       return;
     }
     setError(null);
@@ -590,14 +605,14 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 <button type="button" className="danger" disabled={saving || unsaved.length > 0} title={unsavedHint} onClick={remove}>
                   {t('Delete')}
                 </button>
-                <button type="button" disabled={saving} onClick={() => setConfirmingDelete(false)}>
+                <button type="button" autoFocus disabled={saving} onClick={() => setConfirmingDelete(false)}>
                   {t('Cancel')}
                 </button>
               </>
             ) : (
               <>
                 {canEdit && (
-                  <button type="button" className="primary" disabled={unsaved.length > 0} title={unsavedHint} onClick={startEdit}>
+                  <button type="button" ref={editButton} className="primary" disabled={unsaved.length > 0} title={unsavedHint} onClick={startEdit}>
                     {t('Edit')}
                   </button>
                 )}
@@ -645,6 +660,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 {canDelete && (
                   <button
                     type="button"
+                    ref={deleteButton}
                     disabled={unsaved.length > 0}
                     title={unsavedHint}
                     onClick={() => {
@@ -691,7 +707,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               </Fragment>
             ) : (
               <Fragment key="editing">
-                <button type="submit" className="primary" disabled={saving}>
+                <button type="submit" ref={saveButton} className="primary" disabled={saving}>
                   {saving ? t('Saving…') : t('Save')}
                 </button>
                 <button type="button" disabled={saving} onClick={cancel}>

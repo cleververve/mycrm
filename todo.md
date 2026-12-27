@@ -1181,7 +1181,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: On blur with leftover text, clear it or mark the field invalid with "Choose a record from the list", and let Save stop on it.
 - Effort: S
 
-### [R20261224-28] Make the lookup field usable with a screen reader
+### [R20261224-28] Make the lookup field usable with a screen reader [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: `LookupInput` points to the active option, scrolls to it, says its status, keeps its `id` on the chip and names the button “Clear <field>”; the lookups in conditions (`ConditionsEditor`) and flows (`FlowPage`) do not pass `fieldLabel` yet, so there it is still “Clear”
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/components/LookupInput.tsx:77-101, 116-180
@@ -1190,7 +1191,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Port those parts from `GlobalSearch`, keep the `id` on the chip, and name the button "Clear <field label>".
 - Effort: S
 
-### [R20261224-29] Refuse to save a validation rule with an unfinished condition
+### [R20261224-29] Refuse to save a validation rule with an unfinished condition [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: an unfinished condition stops the save of a validation rule, and an unfinished visibility condition stops the save of a record form or home page (`VisibilityConditions`)
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/pages/RulePage.tsx:182-191; web/src/components/PageEditor.tsx:291; HistoryEditor.tsx:76; RelatedListEditor.tsx:179
@@ -1199,7 +1201,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Keep `unfinished` in the form state and throw the same error in `save`, as `ApprovalProcessPage.tsx:138` does; apply it to the visibility editors too.
 - Effort: S
 
-### [R20261224-30] Set page titles and move focus on navigation
+### [R20261224-30] Set page titles and move focus on navigation [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: the browser tab is named after the `h1` and the section above it, for every page at once (`usePageTitle` in `App`), and the focus moves to `main` when the pathname changes
 - Severity: P3
 - Area: ui-ux
 - Location: web/index.html:6; web/src/App.tsx:148-157; otherwise architectural: router and all pages
@@ -1217,7 +1220,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Store the search text, page and page size in the URL with `replace: true`, next to the existing parameters.
 - Effort: S
 
-### [R20261224-32] Ask before changing who sees all records of an object
+### [R20261224-32] Ask before changing who sees all records of an object [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: “Records of other users” is a draft with a “Save access” button, and the effect is stated when access gets wider
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/pages/SetupObject.tsx:354-398
@@ -1430,7 +1434,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Pass the browser locale in `money` and export the date branch of `formatValue` as `formatDate`.
 - Effort: S
 
-### [R20261224-59] Fix the contrast of the approvals counter in dark mode
+### [R20261224-59] Fix the contrast of the approvals counter in dark mode [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: the counter uses `--accent-text`
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/styles.css:2624-2631
@@ -1766,7 +1771,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Compare `bought` with the ids of `whole` and refuse with "a part of this bundle is not available to you".
 - Effort: S
 
-### [R20261224-86] Apply picklist dependencies to defaults in the new-record form
+### [R20261224-86] Apply picklist dependencies to defaults in the new-record form [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: `initialFormValues` sets defaults by the rule of `server/src/picklists.rs`; the cases are in the client tests only, not in a shared file
 - Severity: P4
 - Area: architecture
 - Location: web/src/lib/fields.ts:190-218; server/src/picklists.rs:89-153
@@ -1785,7 +1791,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Keep drafts per object in the parent, as `PriceRulePage.tsx:111` does for value kinds.
 - Effort: S
 
-### [R20261224-88] Let keyboard users reach every option in "add by select" lists
+### [R20261224-88] Let keyboard users reach every option in "add by select" lists [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: the lists choose, and an “Add” button next to them adds (`AddSelect`)
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/pages/AppPage.tsx:218-242; DashboardPage.tsx:233; LayoutPage.tsx:109-120; ApprovalProcessPage.tsx:452-456; ActionPlanTemplatePage.tsx:383-387; web/src/components/PageEditor.tsx:600-614; KeyColumns.tsx:43
@@ -1794,7 +1801,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Add an "Add" button next to the select, starting with the app and dashboard editors.
 - Effort: S
 
-### [R20261224-89] Return to the parent record when a new related record is cancelled
+### [R20261224-89] Return to the parent record when a new related record is cancelled [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: the New link passes the parent page, and Cancel returns to it
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/pages/RecordPage.tsx:293-298; web/src/components/RelatedLists.tsx:64
@@ -1803,7 +1811,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Pass the parent path in the `state` of the link and use it in `cancel`.
 - Effort: S
 
-### [R20261224-90] Keep keyboard focus when a button replaces itself
+### [R20261224-90] Keep keyboard focus when a button replaces itself [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: the focus goes to what replaced the button: on a record, in the app editor and in `LeaveGuard` (`useFocusAfter`)
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/pages/RecordPage.tsx:554-650; web/src/pages/AppPage.tsx:208, 248-267; web/src/components/LeaveGuard.tsx:36
@@ -1822,7 +1831,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Ask "Mark N lines as fulfilled?" in place of the button, as invoices do for Issue.
 - Effort: S
 
-### [R20261224-92] Name the row in the picklist values editor
+### [R20261224-92] Name the row in the picklist values editor [RESOLVED as of 2026-12-27]
+- Status: done, MC-76: every control of a row is named with the label of the row, or its number while it is empty
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/components/PicklistEditor.tsx:117-190, 223-251

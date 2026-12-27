@@ -3,9 +3,10 @@ import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 
 import { api, ApiError, type AppAudience, type AppInput, type AppSetup, type AppTab } from '../api';
 import { useObjects } from '../App';
+import { AddSelect } from '../components/AddSelect';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
-import { useAsync, useUnloadWarning } from '../hooks';
+import { useAsync, useFocusAfter, useUnloadWarning } from '../hooks';
 import { ROLE_OBJECT } from '../lib/access';
 import { APP_PAGES, APPS_PATH, tabKey } from '../lib/apps';
 import { homeSetupPath } from '../lib/home';
@@ -98,6 +99,16 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
       leaving.current = true;
       navigate(APPS_PATH);
     });
+
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  useFocusAfter(confirmingDelete, () => deleteButton.current);
+  /** Строка убранной вкладки: фокус — на ту, что встала на её место, а после последней — на список вкладок. */
+  const removedAt = useRef(0);
+  const tabRows = useRef<HTMLTableSectionElement>(null);
+  useFocusAfter(draft.tabs.length, () => {
+    const buttons = tabRows.current?.querySelectorAll<HTMLElement>('.row-actions button');
+    return buttons?.[Math.min(removedAt.current, buttons.length - 1)] ?? document.getElementById('app-add');
+  });
 
   const labelOf = (tab: AppTab) =>
     (tab.type === 'page' ? APP_PAGES.find((p) => p.name === tab.name)?.label : objects.find((o) => o.name === tab.name)?.label) ?? tab.name;
@@ -193,7 +204,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
         <section className="card">
           <h2>{t('Tabs')}</h2>
           <table className="plain app-tabs" aria-label={t('Tabs')}>
-            <tbody>
+            <tbody ref={tabRows}>
               {draft.tabs.map((tab, index) => (
                 <tr key={tabKey(tab)}>
                   <td className="rule-order">
@@ -206,7 +217,14 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
                   </td>
                   <td>{labelOf(tab)}</td>
                   <td className="row-actions">
-                    <button type="button" aria-label={t('Remove {name}', { name: labelOf(tab) })} onClick={() => patch({ tabs: draft.tabs.filter((t) => t !== tab) })}>
+                    <button
+                      type="button"
+                      aria-label={t('Remove {name}', { name: labelOf(tab) })}
+                      onClick={() => {
+                        removedAt.current = index;
+                        patch({ tabs: draft.tabs.filter((t) => t !== tab) });
+                      }}
+                    >
                       ×
                     </button>
                   </td>
@@ -216,12 +234,11 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
           </table>
           <div className="field">
             <label htmlFor="app-add">{t('Add a tab')}</label>
-            <select
+            <AddSelect
               id="app-add"
-              value=""
-              aria-invalid={field === 'tabs'}
-              onChange={(e) => {
-                const tab = [...pages, ...others].find((t) => tabKey(t) === e.target.value);
+              invalid={field === 'tabs'}
+              onAdd={(value) => {
+                const tab = [...pages, ...others].find((t) => tabKey(t) === value);
                 if (tab) patch({ tabs: [...draft.tabs, tab] });
               }}
             >
@@ -240,7 +257,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
                   </option>
                 ))}
               </optgroup>
-            </select>
+            </AddSelect>
             <div className="hint">{t('Switching to the app opens its first tab. For a home page of its own, add the tab Home and save.')}</div>
           </div>
         </section>
@@ -251,7 +268,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
             {confirmingDelete ? (
               <div className="form-actions">
                 <span>{t('Delete the app {name} and its home page? Records are not touched.', { name: saved.label })}</span>
-                <button type="button" onClick={() => setConfirmingDelete(false)}>
+                <button type="button" autoFocus onClick={() => setConfirmingDelete(false)}>
                   {t('Cancel')}
                 </button>
                 <button type="button" className="danger" disabled={busy} onClick={() => void remove()}>
@@ -260,7 +277,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
               </div>
             ) : (
               <div className="form-actions">
-              <button type="button" onClick={() => setConfirmingDelete(true)}>
+              <button type="button" ref={deleteButton} onClick={() => setConfirmingDelete(true)}>
                 {t('Delete the app…')}
               </button>
             </div>

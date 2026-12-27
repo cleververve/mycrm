@@ -17,6 +17,8 @@ interface Props {
   onChange: (id: string, name: string) => void;
   /** Подпись для скринридера, когда у поля нет своего `<label>` (редактор в ячейке списка). */
   label?: string;
+  /** Подпись поля, у которого `<label>` свой: выбранную запись и её кнопку он не называет. */
+  fieldLabel?: string;
   /** Id элемента с сообщением об ошибке. */
   describedBy?: string;
   /** Id записей, которых не предлагать: выбрать их нельзя (уже в перечне, владелец и т. п.). */
@@ -65,7 +67,7 @@ function useListPlace(input: RefObject<HTMLInputElement | null>, list: RefObject
 }
 
 /** Выбор записи для lookup-поля: поиск по названию с выпадающим списком. */
-export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy, exclude, filter, typed: before = '', onTyped }: Props) {
+export function LookupInput({ id, object, value, displayName, invalid, onChange, label, fieldLabel, describedBy, exclude, filter, typed: before = '', onTyped }: Props) {
   const [query, setQuery] = useState(before);
   const [open, setOpen] = useState(false);
   const [results, setResults] = useState<RecordData[]>([]);
@@ -80,6 +82,14 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const [unchosen, setUnchosen] = useState(before.trim() !== '');
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  /** Строку выбрали стрелками: тогда её прокручивают в видимую часть списка. */
+  const keyboardMove = useRef(false);
+  const optionId = (index: number) => `${id}-option-${index}`;
+  useEffect(() => {
+    if (!keyboardMove.current) return;
+    keyboardMove.current = false;
+    document.getElementById(`${id}-option-${active}`)?.scrollIntoView?.({ block: 'nearest' });
+  }, [id, active]);
   useListPlace(inputRef, listRef, open);
   const limit = fetchLimit(exclude);
   // Условия сравниваются по содержанию: объект у родителя новый на каждый рендер.
@@ -149,17 +159,19 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   }, [typed]);
 
   if (value !== '') {
+    const caption = label ?? fieldLabel;
     return (
       <div
+        id={id}
         className={`lookup-chip${invalid ? ' invalid' : ''}`}
-        role={label === undefined ? undefined : 'group'}
-        aria-label={label}
+        role={caption === undefined ? undefined : 'group'}
+        aria-label={caption}
         aria-describedby={describedBy}
       >
         <span>{displayName ?? value}</span>
         <button
           type="button"
-          aria-label={t('Clear')}
+          aria-label={caption === undefined ? t('Clear') : t('Clear {field}', { field: caption })}
           onClick={() => {
             onChange('', '');
             type('');
@@ -185,6 +197,8 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
     setUnchosen(false);
     type('');
   };
+  /** Что вместо подсказок; `null` — они есть. */
+  const status = failed ?? (!fresh ? t('Searching…') : shown.length === 0 ? emptyText(results, limit) : null);
   const complaint = unchosen && !invalid && label === undefined ? `${id}-unchosen` : undefined;
 
   return (
@@ -199,6 +213,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
         aria-expanded={open}
         aria-controls={`${id}-list`}
         aria-autocomplete="list"
+        aria-activedescendant={open && !failed && shown[active] ? optionId(active) : undefined}
         aria-invalid={invalid || unchosen}
         autoComplete="off"
         placeholder={t('Search…')}
@@ -221,9 +236,11 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
           if (e.key === 'ArrowDown') {
             e.preventDefault();
             setOpen(true);
-            setActive((i) => Math.min(i + 1, shown.length - 1));
+            keyboardMove.current = true;
+            setActive((i) => Math.max(Math.min(i + 1, shown.length - 1), 0));
           } else if (e.key === 'ArrowUp') {
             e.preventDefault();
+            keyboardMove.current = true;
             setActive((i) => Math.max(i - 1, 0));
           } else if (e.key === 'Enter') {
             // Enter в поиске выбирает запись и никогда не отправляет форму.
@@ -239,15 +256,17 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
           }
         }}
       />
+      <div className="visually-hidden" role="status">
+        {open ? status : ''}
+      </div>
       {open && (
         <ul ref={listRef} className="lookup-list" id={`${id}-list`} role="listbox">
-          {failed && <li className="lookup-empty">{failed}</li>}
-          {!failed && !fresh && <li className="lookup-empty">{t('Searching…')}</li>}
-          {!failed && fresh && shown.length === 0 && <li className="lookup-empty">{emptyText(results, limit)}</li>}
+          {status !== null && <li className="lookup-empty">{status}</li>}
           {!failed &&
             shown.map((record, index) => (
               <li
                 key={record.id}
+                id={optionId(index)}
                 role="option"
                 aria-selected={index === active}
                 className={index === active ? 'active' : undefined}
@@ -256,7 +275,8 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
                   e.preventDefault();
                   choose(record);
                 }}
-                onMouseEnter={() => setActive(index)}
+                // Не mouseenter: прокрутка стрелками сдвигает строки под неподвижным указателем.
+                onMouseMove={() => setActive(index)}
               >
                 {record._shown_name ?? record.name}
               </li>

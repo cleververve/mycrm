@@ -13,6 +13,7 @@ import {
   type ObjectDescribe,
 } from '../api';
 import { useObjects } from '../App';
+import { AddSelect } from '../components/AddSelect';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FieldControl } from '../components/FieldInput';
@@ -379,6 +380,7 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
               object={RECIPIENT_OBJECT[approver.kind]}
               value={approver.id}
               displayName={approver.name ?? undefined}
+              fieldLabel={APPROVER_KINDS.find((k) => k.value === approver.kind)?.label}
               invalid={false}
               onChange={(chosen, name) => onChange((old) => ({ ...old, approver: { kind: approver.kind, id: chosen, name } }))}
             />
@@ -449,14 +451,11 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
             </button>
           </span>
         ))}
-        <select
-          aria-label={t('Watch a field on level {number}', { number: index + 1 })}
-          value=""
-          onChange={(e) => onChange((old) => ({ ...old, watch: [...old.watch, e.target.value] }))}
+        <AddSelect
+          label={t('Watch a field on level {number}', { number: index + 1 })}
+          onAdd={(name) => onChange((old) => ({ ...old, watch: [...old.watch, name] }))}
         >
-          <option value="" disabled>
-            {t('— Add a field —')}
-          </option>
+          <option value="">{t('— Add a field —')}</option>
           {fields
             .filter((f) => !level.watch.includes(f.name))
             .map((f) => (
@@ -464,7 +463,7 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
                 {f.label}
               </option>
             ))}
-        </select>
+        </AddSelect>
       </div>
       <p className="hint">{t('Fields in the conditions are watched already. A level needs at least one field in either place.')}</p>
     </section>

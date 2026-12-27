@@ -78,6 +78,43 @@ describe('LookupInput: text without a record', () => {
   });
 });
 
+describe('LookupInput: with a screen reader', () => {
+  it('says which record Enter will choose, and what is going on', async () => {
+    mocks.listRecords.mockResolvedValue(list([1, 2].map(user)));
+    const scrolled = vi.fn();
+    HTMLElement.prototype.scrollIntoView = function () { scrolled(this.textContent); };
+    show();
+    const input = screen.getByRole('combobox');
+    const pointed = () => document.getElementById(input.getAttribute('aria-activedescendant') ?? '')?.textContent;
+    expect(screen.getByRole('status').textContent).toBe('');
+    fireEvent.focus(input);
+    expect([screen.getByRole('status').textContent, pointed()]).toEqual(['Searching…', undefined]);
+    await suggestions();
+    expect([screen.getByRole('status').textContent, pointed()]).toEqual(['', 'User 1']);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect([pointed(), scrolled.mock.calls]).toEqual(['User 2', [['User 2']]]);
+    // Мышь по списку его не прокручивает.
+    fireEvent.mouseMove(screen.getByRole('option', { name: 'User 1' }));
+    expect([pointed(), scrolled.mock.calls.length]).toEqual(['User 1', 1]);
+    mocks.listRecords.mockResolvedValue(list([]));
+    fireEvent.change(input, { target: { value: 'zz' } });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('No matches'));
+    expect(pointed()).toBeUndefined();
+    delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+  });
+
+  it('names the chosen record and its button after the field', () => {
+    render(
+      <>
+        <label htmlFor="owner">Owner</label>
+        <LookupInput id="owner" object="app_user" value="U1" displayName="Ann" fieldLabel="Owner" invalid={false} onChange={() => {}} />
+      </>,
+    );
+    expect(screen.getByRole('group', { name: 'Owner' }).id).toBe('owner');
+    expect(screen.getByRole('button', { name: 'Clear Owner' })).toBeTruthy();
+  });
+});
+
 describe('LookupInput: excluded records', () => {
   it('asks for the usual number of rows without exclude', async () => {
     mocks.listRecords.mockResolvedValue(list([1, 2, 3].map(user)));
@@ -104,7 +141,7 @@ describe('LookupInput: nothing left to suggest', () => {
     mocks.listRecords.mockResolvedValue(list(excluded.slice(0, 50)));
     show(excluded.map((u) => u.id));
     fireEvent.focus(screen.getByRole('combobox'));
-    expect(await screen.findByText('Keep typing to narrow the search')).toBeTruthy();
+    expect(await within(screen.getByRole('listbox')).findByText('Keep typing to narrow the search')).toBeTruthy();
     expect(screen.queryByText('No matches')).toBeNull();
   });
 
@@ -112,7 +149,7 @@ describe('LookupInput: nothing left to suggest', () => {
     mocks.listRecords.mockResolvedValue(list(excluded.slice(0, 49)));
     show(excluded.map((u) => u.id));
     fireEvent.focus(screen.getByRole('combobox'));
-    expect(await screen.findByText('No matches')).toBeTruthy();
+    expect(await within(screen.getByRole('listbox')).findByText('No matches')).toBeTruthy();
   });
 });
 
@@ -163,7 +200,7 @@ describe('LookupInput: the object changes under the field', () => {
     change('role');
 
     expect(screen.queryByRole('option', { name: 'User 1' })).toBeNull();
-    expect(screen.getByText('Searching…')).toBeTruthy();
+    expect(within(screen.getByRole('listbox')).getByText('Searching…')).toBeTruthy();
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onChange).not.toHaveBeenCalled();
 
@@ -192,7 +229,7 @@ describe('LookupInput: the object changes under the field', () => {
 
     await act(async () => first.resolve(list([user(1)])));
     expect(screen.queryByRole('option', { name: 'User 1' })).toBeNull();
-    expect(screen.getByText('Searching…')).toBeTruthy();
+    expect(within(screen.getByRole('listbox')).getByText('Searching…')).toBeTruthy();
     await act(async () => second.resolve(list([role(1)])));
     expect(within(screen.getByRole('listbox')).getAllByRole('option').map((o) => o.textContent)).toEqual(['Role 1']);
   });

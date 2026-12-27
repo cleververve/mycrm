@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
-import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { createMemoryRouter, Link, RouterProvider, useParams } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type AppInfo, type AppSetup, type AppTab } from './api';
@@ -10,6 +10,7 @@ import { LeaveGuard } from './components/LeaveGuard';
 import { useAsync } from './hooks';
 import { AppPage } from './pages/AppPage';
 import { Apps } from './pages/Apps';
+import { addFrom } from './test/dom';
 
 const mocks = vi.hoisted(() => ({
   me: vi.fn(),
@@ -208,6 +209,68 @@ describe('the menu', () => {
   });
 });
 
+describe('going to a page', () => {
+  const Page = ({ name }: { name: string }) => (
+    <>
+      <header>
+        <a className="crumb" href="/x">Leads</a>
+        <h1>{name}</h1>
+      </header>
+      <Link to="/record/2">Next</Link>
+    </>
+  );
+  /** Страница одна на все записи, как карточка: переход её не размонтирует. */
+  const Record = () => <Page name={`Lead ${useParams().id}`} />;
+  const start = async () => {
+    const router = createMemoryRouter(
+      [{ element: <App />, children: [
+        { path: '/record/:id', element: <Record /> },
+        { path: '/form', element: <input aria-label="Name" autoFocus /> },
+        { path: '*', element: <p>A page</p> },
+      ] }],
+      { initialEntries: ['/record/1'] },
+    );
+    render(<StrictMode><RouterProvider router={router} /></StrictMode>);
+    await screen.findByRole('heading', { name: 'Lead 1' });
+    return router;
+  };
+  const press = (element: HTMLElement) => {
+    element.focus();
+    fireEvent.click(element);
+  };
+
+  it('names the browser tab after it', async () => {
+    const router = await start();
+    await waitFor(() => expect(document.title).toBe('Lead 1 · Leads · mycrm'));
+    await act(() => router.navigate('/record/2'));
+    await waitFor(() => expect(document.title).toBe('Lead 2 · Leads · mycrm'));
+    // Заголовка нет — остаётся название программы.
+    await act(() => router.navigate('/o/lead'));
+    await waitFor(() => expect(document.title).toBe('mycrm'));
+    await act(() => router.navigate('/record/2'));
+    await waitFor(() => expect(document.title).toBe('Lead 2 · Leads · mycrm'));
+    cleanup();
+    expect(document.title).toBe('mycrm');
+  });
+
+  it('moves the focus to it, unless the page has taken it', async () => {
+    const router = await start();
+    expect(document.activeElement).toBe(document.body);
+    press(screen.getByRole('link', { name: 'Next' }));
+    await screen.findByRole('heading', { name: 'Lead 2' });
+    expect(document.activeElement).toBe(screen.getByRole('main'));
+    press(screen.getByRole('link', { name: 'Account' }));
+    await screen.findByText('A page');
+    expect(document.activeElement).toBe(screen.getByRole('main'));
+    screen.getByRole('link', { name: 'Account' }).focus();
+    // Тот же адрес с другими параметрами — та же страница.
+    await act(() => router.navigate('/o/account?q=1'));
+    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Account' }));
+    await act(() => router.navigate('/form'));
+    expect(document.activeElement).toBe(screen.getByLabelText('Name'));
+  });
+});
+
 describe('the session that has ended', () => {
   const Draft = () => <input aria-label="Draft" />;
   /** Ответ «сессии нет» на любой запрос. */
@@ -279,6 +342,7 @@ describe('Sign out', () => {
     await screen.findByText(at === '/form' ? 'A form' : 'A page');
     // Сторож встаёт следом за страницей.
     await act(async () => {});
+    screen.getByRole('button', { name: 'Sign out' }).focus();
     click('Sign out');
     return router;
   };
@@ -293,6 +357,8 @@ describe('Sign out', () => {
     const router = await start('/form');
     fireEvent.click(await screen.findByRole('button', { name: 'Keep editing' }));
     expect([mocks.logout.mock.calls.length, router.state.location.pathname]).toEqual([0, '/form']);
+    // Вопрос ушёл вместе с нажатой кнопкой: фокус там, откуда уходили.
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Sign out' }));
     click('Sign out');
     fireEvent.click(await screen.findByRole('button', { name: 'Leave' }));
     await screen.findByRole('heading', { name: 'mycrm' });
@@ -336,8 +402,8 @@ describe('Apps', () => {
     const router = open('/apps/new');
     await screen.findByRole('heading', { name: 'New app' });
     change('Name', 'Desk');
-    change('Add a tab', 'object:lead');
-    change('Add a tab', 'page:reports');
+    addFrom(screen.getByLabelText('Add a tab'), 'object:lead');
+    addFrom(screen.getByLabelText('Add a tab'), 'page:reports');
     expect(screen.queryByRole('option', { name: 'Reports' })).toBeNull();
     click('Move Reports up');
     click('Remove Home');
@@ -379,6 +445,28 @@ describe('Apps', () => {
     click('Delete');
     await waitFor(() => expect(router.state.location.pathname).toBe('/apps'));
     expect(mocks.deleteApp).toHaveBeenCalledWith('A1');
+  });
+
+  it('keeps the focus when a tab is removed and when it asks about deleting', async () => {
+    mocks.app.mockResolvedValue(setup(CATALOG));
+    open('/apps/A2');
+    await screen.findByRole('heading', { name: 'Catalog' });
+    const press = (name: string) => {
+      screen.getByRole('button', { name }).focus();
+      click(name);
+    };
+    const focused = () => document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent;
+    addFrom(screen.getByLabelText('Add a tab'), 'object:lead');
+    press('Remove Price Rules');
+    expect(focused()).toBe('Remove Lead');
+    press('Remove Lead');
+    expect(focused()).toBe('Remove Product');
+    press('Remove Product');
+    expect(document.activeElement).toBe(screen.getByLabelText('Add a tab'));
+    press('Delete the app…');
+    expect(focused()).toBe('Cancel');
+    press('Cancel');
+    expect(focused()).toBe('Delete the app…');
   });
 
   it('stays in its app with unsaved changes, and asks about leaving once', async () => {

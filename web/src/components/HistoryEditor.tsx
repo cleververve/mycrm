@@ -5,7 +5,7 @@ import { HISTORY_TITLE, historyTitle } from '../lib/history';
 import { known, t } from '../lib/i18n';
 import { describeVisibility } from '../lib/layouts';
 import { ROW_CHOICES } from '../lib/relatedLists';
-import { ConditionsEditor } from './ConditionsEditor';
+import { VisibilityConditions } from './VisibilityConditions';
 
 /** Что в блоке History можно поменять. */
 export type HistoryChange = Partial<Pick<HistoryBlock, 'label' | 'rows' | 'visibility'>>;
@@ -75,7 +75,7 @@ export function HistoryEditor({ block, tracked, fields, names, onNames, onChange
           {visibility}
         </button>
         {open && (
-          <ConditionsEditor
+          <VisibilityConditions
             id="visibility-history"
             fields={fields}
             value={block.visibility}

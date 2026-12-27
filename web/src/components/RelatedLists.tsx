@@ -1,4 +1,4 @@
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 
 import { api, type ObjectDescribe, type RecordData, type RelatedListItem } from '../api';
 import { useObjects } from '../App';
@@ -25,6 +25,7 @@ export function RelatedList({ item, describe, record, version = 0 }: Props) {
   const parentEditable = record._access?.edit === true;
   const { object, field } = item;
   const { objects } = useObjects();
+  const { pathname, search } = useLocation();
   const loaded = useAsync(
     async (signal) => {
       const child = await api.describe(object, signal);
@@ -64,7 +65,7 @@ export function RelatedList({ item, describe, record, version = 0 }: Props) {
           {listTitle(item, describe, child)} ({list.total})
         </h2>
         {canAdd && (
-          <Link className="button" to={`/o/${object}/new?${new URLSearchParams({ [field]: parentId })}`}>
+          <Link className="button" to={`/o/${object}/new?${new URLSearchParams({ [field]: parentId })}`} state={{ from: pathname + search }}>
             {t('New')}
           </Link>
         )}

@@ -363,6 +363,7 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
               object={describe.name}
               value={record.id}
               displayName={record.name}
+              fieldLabel={event === 'insert' ? t('Copy values from (optional)') : t('Record')}
               invalid={error instanceof ApiError && error.field === 'record_id'}
               onChange={(recordId, name) => setRecord({ id: recordId, name })}
             />

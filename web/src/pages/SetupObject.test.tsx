@@ -7,7 +7,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FieldMeta, FieldType, ObjectDescribe, Sharing } from '../api';
-import { installDomStubs, restoreDomStubs } from '../test/dom';
+import { closingWarns, installDomStubs, restoreDomStubs } from '../test/dom';
 import { SetupObject } from './SetupObject';
 
 const mocks = vi.hoisted(() => ({
@@ -145,35 +145,57 @@ describe('SetupObject: access to records of other users', () => {
   const radio = (name: RegExp) => screen.getByRole<HTMLInputElement>('radio', { name });
   const box = (name: RegExp) => screen.getByRole<HTMLInputElement>('checkbox', { name });
 
-  it('sends only the setting that was changed and shows the answer', async () => {
+  const save = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Save access' });
+
+  it('saves the choice with a button, only what was changed, and shows the answer', async () => {
     await open(invoice('private'));
     expect(box(/^Managers/).checked).toBe(true);
     expect(box(/^Visibility of each record/).checked).toBe(false);
+    expect(save().disabled).toBe(true);
 
-    mocks.setSharing.mockResolvedValueOnce(invoice('related'));
+    // Стрелки проходят через более широкие настройки: на сервер не уходит ничего.
+    fireEvent.click(radio(/^Read and edit/));
+    expect(radio(/^Read and edit/).checked).toBe(true);
+    expect(screen.getByText('After saving, everyone will see and change all Invoice records.')).toBeTruthy();
+    fireEvent.click(radio(/^Read only/));
+    expect(screen.getByText('After saving, everyone will see all Invoice records.')).toBeTruthy();
     fireEvent.click(radio(/^Same as related records/));
-    await vi.waitFor(() => expect(radio(/^Same as related records/).checked).toBe(true));
-    expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { sharing: 'related' });
+    expect(screen.getByText('After saving, whoever sees a related record will also see its Invoice records.')).toBeTruthy();
+    fireEvent.click(box(/^Managers/));
+    expect(closingWarns()).toBe(true);
+    expect(mocks.setSharing).not.toHaveBeenCalled();
 
     mocks.setSharing.mockResolvedValueOnce({ ...invoice('related'), manager_access: false });
-    fireEvent.click(box(/^Managers/));
-    await vi.waitFor(() => expect(box(/^Managers/).checked).toBe(false));
-    expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { manager_access: false });
+    fireEvent.click(save());
+    await vi.waitFor(() => expect(closingWarns()).toBe(false));
+    expect(mocks.setSharing.mock.calls).toEqual([['invoice', { sharing: 'related', manager_access: false }]]);
+    expect([radio(/^Same as related records/).checked, box(/^Managers/).checked, save().disabled]).toEqual([true, false, true]);
+    expect(screen.queryByText(/^After saving/)).toBeNull();
 
-    mocks.setSharing.mockResolvedValueOnce({ ...invoice('related'), record_visibility: true });
+    // Уже, чем сейчас: предупреждать не о чем.
+    fireEvent.click(radio(/^Private/));
+    expect(screen.queryByText(/^After saving/)).toBeNull();
+    fireEvent.click(radio(/^Same as related records/));
     fireEvent.click(box(/^Visibility of each record/));
-    await vi.waitFor(() => expect(box(/^Visibility of each record/).checked).toBe(true));
+    mocks.setSharing.mockResolvedValueOnce({ ...invoice('related'), manager_access: false, record_visibility: true });
+    fireEvent.click(save());
+    expect(await screen.findByText(/except those visible to the owner only/)).toBeTruthy();
     expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { record_visibility: true });
-    expect(screen.getByText(/except those visible to the owner only/)).toBeTruthy();
   });
 
   it('shows why closed records cannot be opened all at once', async () => {
     await open({ ...invoice('read_write'), record_visibility: true });
     expect(screen.queryByText(/Manual sharing has no effect/)).toBeNull();
+    // Доступ становится уже: записей больше никому не откроется.
+    fireEvent.click(radio(/^Read only/));
+    expect(screen.queryByText(/^After saving/)).toBeNull();
+    fireEvent.click(radio(/^Read and edit/));
     mocks.setSharing.mockRejectedValueOnce(new Error('some records are visible only to their owners'));
     fireEvent.click(box(/^Visibility of each record/));
+    fireEvent.click(save());
     expect(await screen.findByText(/some records are visible only to their owners/)).toBeTruthy();
-    expect(box(/^Visibility of each record/).checked).toBe(true);
+    // Не сохранилось — и не выглядит сохранённым.
+    expect([save().disabled, closingWarns()]).toEqual([false, true]);
   });
 
   it('has nothing to limit without an owner or under a master record', async () => {

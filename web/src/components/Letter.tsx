@@ -4,6 +4,7 @@ import { ApiError, type InvoiceEmail, type InvoiceEmailDraft } from '../api';
 import { formatDateTime } from '../lib/fields';
 import { t } from '../lib/i18n';
 import { isUncertain } from '../lib/uncertain';
+import { AddSelect } from './AddSelect';
 
 export interface LetterText {
   to: string;
@@ -47,11 +48,9 @@ export function LetterFields({ letter: { to, subject, body }, draft, field, rows
           {draft.to === null ? t('You do not see the address for invoices of this account. Several addresses are separated by commas.') : draft.to === '' ? t('The account has no address for invoices: fill in its field Invoice Email, and it will be here next time.') : t('Several addresses are separated by commas.')}
         </div>
         {draft.contacts.length > 0 && (
-          <select
-            aria-label={t('Add a contact')}
-            value=""
-            onChange={(e) => {
-              const email = e.target.value;
+          <AddSelect
+            label={t('Add a contact')}
+            onAdd={(email) => {
               if (!to.toLowerCase().split(/[,;\s]+/).includes(email.toLowerCase())) onChange({ to: to.trim() === '' ? email : `${to.trim().replace(/[,;]$/, '')}, ${email}` });
             }}
           >
@@ -61,7 +60,7 @@ export function LetterFields({ letter: { to, subject, body }, draft, field, rows
                 {`${contact.name} — ${contact.email}`}
               </option>
             ))}
-          </select>
+          </AddSelect>
         )}
       </div>
       <div className="field">

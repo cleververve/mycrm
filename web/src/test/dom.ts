@@ -1,4 +1,5 @@
 // Общее для тестов, которые отрисовывают страницы в jsdom (`// @vitest-environment jsdom`).
+import { fireEvent, within } from '@testing-library/react';
 
 const GRID_SIZE = { clientWidth: 1000, clientHeight: 600 };
 
@@ -25,4 +26,10 @@ export function closingWarns(): boolean {
   const event = new Event('beforeunload', { cancelable: true });
   window.dispatchEvent(event);
   return event.defaultPrevented;
+}
+
+/** Выбирает в списке «выбрать и добавить» и жмёт кнопку рядом: сам выбор ничего не добавляет. */
+export function addFrom(select: HTMLElement, value: string): void {
+  fireEvent.change(select, { target: { value } });
+  fireEvent.click(within(select.parentElement!).getByRole('button'));
 }

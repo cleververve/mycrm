@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 
 import { api, ApiError, type FormulaInput, type RevealedField } from './api';
 
@@ -135,4 +135,45 @@ export function useFormulaCheck(object: string, input: FormulaInput | null) {
     return () => clearTimeout(timer);
   }, [key, waiting, run, failed]);
   return { checked, failed: failed?.error ?? null, run };
+}
+
+/**
+ * Нажатая кнопка ушла вместе со сменой `state`: фокус — на то, что пришло ей на смену, а не в начало страницы.
+ * Первая отрисовка фокуса не берёт, и там, где он уже есть, он остаётся.
+ */
+export function useFocusAfter(state: unknown, target: () => HTMLElement | null | undefined): void {
+  const before = useRef(state);
+  useLayoutEffect(() => {
+    if (before.current === state) return;
+    before.current = state;
+    const now = document.activeElement;
+    // Щелчок мимо полей оставляет фокус на самом `main`.
+    if (now === null || now === document.body || now.tagName === 'MAIN') target()?.focus();
+  });
+}
+
+const PRODUCT = 'mycrm';
+
+/**
+ * Название вкладки браузера — заголовок открытой страницы и раздел над ним: «Acme · Account · mycrm». Берётся с самой
+ * страницы: заголовок у каждой свой, приходит вместе с данными и меняется при сохранении.
+ */
+export function usePageTitle(page: RefObject<HTMLElement | null>): void {
+  useEffect(() => {
+    const root = page.current;
+    if (!root) return;
+    const show = () => {
+      const heading = root.querySelector('h1');
+      const parts = [heading, heading?.parentElement?.querySelector('.crumb')].map((part) => part?.textContent.trim());
+      const title = [...parts, PRODUCT].filter(Boolean).join(' · ');
+      if (document.title !== title) document.title = title;
+    };
+    show();
+    const observer = new MutationObserver(show);
+    observer.observe(root, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
+      document.title = PRODUCT;
+    };
+  }, [page]);
 }

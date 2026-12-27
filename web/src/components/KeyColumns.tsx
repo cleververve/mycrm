@@ -1,6 +1,7 @@
 import type { FieldMeta } from '../api';
 import { t } from '../lib/i18n';
 import { MAX_KEYS, keyFields } from '../lib/priceRules';
+import { AddSelect } from './AddSelect';
 
 interface Props {
   fields: FieldMeta[];
@@ -41,10 +42,8 @@ export function KeyColumns({ fields, keys, onChange }: Props) {
       {keys.length < MAX_KEYS && (
         <div className="field">
           <label htmlFor="price-key-new">{t('Add a column')}</label>
-          <select id="price-key-new" value="" onChange={(e) => onChange([...keys, e.target.value])}>
-            <option value="" disabled>
-              {t('— Field —')}
-            </option>
+          <AddSelect id="price-key-new" onAdd={(name) => onChange([...keys, name])}>
+            <option value="">{t('— Field —')}</option>
             {candidates
               .filter((f) => !keys.includes(f.name))
               .map((f) => (
@@ -52,7 +51,7 @@ export function KeyColumns({ fields, keys, onChange }: Props) {
                   {f.label}
                 </option>
               ))}
-          </select>
+          </AddSelect>
         </div>
       )}
     </>

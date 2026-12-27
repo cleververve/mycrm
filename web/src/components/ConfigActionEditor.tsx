@@ -84,6 +84,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
                 object="product"
                 value={action.product_id}
                 displayName={names[action.product_id]?.name}
+                fieldLabel={t('Product')}
                 invalid={invalid === 'product_id'}
                 onChange={(id, name) => {
                   if (id !== '') onNames({ [id]: { object: 'product', name } });

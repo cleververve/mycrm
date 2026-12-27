@@ -277,6 +277,35 @@ describe('RecordPage: what is typed is not lost', () => {
     await waitFor(() => expect(other.state.location.pathname).toBe('/o/item'));
   });
 
+  it('keeps the focus when Edit, Save, Cancel and Delete give way to other buttons', async () => {
+    await open('/o/item/R1');
+    mocks.getRecord.mockResolvedValue({ ...RECORD, _access: { read: true, edit: true, delete: true } });
+    cleanup();
+    render(<RouterProvider router={createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: ['/o/item/R1'] })} />);
+    await screen.findByRole('button', { name: 'Edit' });
+    const press = (name: string) => {
+      screen.getByRole('button', { name }).focus();
+      fireEvent.click(screen.getByRole('button', { name }));
+    };
+    const focused = () => document.activeElement?.textContent;
+    expect(document.activeElement).toBe(document.body);
+    press('Edit');
+    expect(document.activeElement).toBe(screen.getByLabelText('Name *'));
+    press('Cancel');
+    expect(focused()).toBe('Edit');
+    press('Edit');
+    change('Name *', 'Depot');
+    mocks.updateRecord.mockResolvedValue({ ...RECORD, name: 'Depot', _access: { read: true, edit: true, delete: true } });
+    press('Save');
+    await screen.findByRole('heading', { name: 'Depot' });
+    await waitFor(() => expect(focused()).toBe('Edit'));
+    // В вопросе — на безопасной кнопке, а после отказа — там, откуда спросили.
+    press('Delete');
+    expect(focused()).toBe('Cancel');
+    press('Cancel');
+    expect(focused()).toBe('Delete');
+  });
+
   it('takes the focus to the field that did not let it save', async () => {
     await open('/o/item/R1');
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
@@ -731,6 +760,26 @@ describe('RecordPage: roles', () => {
     await screen.findByText('No records.');
     expect(screen.queryByRole('link', { name: 'New' }) !== null).toBe(offered);
   });
+
+  it('goes back to the parent record when a new related record is cancelled', async () => {
+    const parent = named('team', 'Team', { child_relationships: [{ object: 'item', field: 'team_id', type: 'lookup' }] });
+    const child = { ...item(false), fields: [...item(false).fields, field('team_id', 'lookup', { label: 'Team', references: 'team' })] };
+    mocks.listRecords.mockResolvedValue({ records: [], total: 0, limit: 10, offset: 0 });
+    mocks.describe.mockImplementation(async (name: string) => (name === 'team' ? parent : child));
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue({ ...RECORD, id: 'T1' });
+    const router = createMemoryRouter(
+      [{ path: '/o/:object/new', element: <RecordPage /> }, { path: '/o/:object/:id', element: <RecordPage /> }],
+      { initialEntries: ['/o/team/T1?tab=related'] },
+    );
+    render(<RouterProvider router={router} />);
+    fireEvent.click(await screen.findByRole('link', { name: 'New' }));
+    await screen.findByLabelText('Name *');
+    // Вкладка формы меняет адрес, а откуда пришли — помнится.
+    await act(() => router.navigate('/o/item/new?team_id=T1&tab=details', { replace: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(router.state.location.pathname + router.state.location.search).toBe('/o/team/T1?tab=related'));
+  });
 });
 
 describe('RecordPage: a held Enter on Close of the Sharing panel', () => {
@@ -858,6 +907,7 @@ describe('RecordPage: accepting a quote', () => {
     expect(document.activeElement?.textContent).toBe('Keep editing');
     press('Keep editing');
     expect([asked(), mocks.updateRecord.mock.calls.length]).toEqual([null, 0]);
+    expect(document.activeElement?.textContent).toBe('Save');
     press('Save');
     fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Q-2' } });
     expect(asked()).toBeNull();

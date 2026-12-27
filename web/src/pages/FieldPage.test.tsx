@@ -82,14 +82,14 @@ describe('FieldPage', () => {
     const status = testField('status', 'picklist', { picklist_values: [value('Draft', false), value('Accepted', true)] });
     mocks.replacePicklistValues.mockResolvedValue(testInvoice([status]));
     await open(status);
-    fireEvent.click(screen.getAllByLabelText('Accepted')[0]!);
-    fireEvent.submit(screen.getAllByLabelText('Accepted')[0]!.closest('form')!);
+    fireEvent.click(screen.getByLabelText('Accepted: Draft'));
+    fireEvent.submit(screen.getByLabelText('Accepted: Draft').closest('form')!);
     await waitFor(() => expect(mocks.replacePicklistValues).toHaveBeenCalledOnce());
     expect(mocks.replacePicklistValues.mock.calls[0]![2]).toEqual([value('Draft', true), value('Accepted', true)]);
     cleanup();
     // У прочих пиклистов такой отметки нет, и на сервер она не уходит.
     await open(testField('status', 'picklist', { picklist_values: [value('Draft')] }));
-    expect(screen.queryByLabelText('Accepted')).toBeNull();
+    expect(screen.queryByLabelText(/^Accepted/)).toBeNull();
   });
 
   it('sends what every stage of a deal means for the forecast', async () => {
@@ -99,7 +99,10 @@ describe('FieldPage', () => {
     });
     mocks.replacePicklistValues.mockResolvedValue(testInvoice([stage]));
     await open(stage);
-    const inputs = (label: string) => screen.getAllByLabelText<HTMLInputElement>(label);
+    // Каждый флажок и список говорит, о какой он стадии.
+    expect(screen.getByLabelText('Type: Won')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Remove New' })).toBeTruthy();
+    const inputs = (label: string) => screen.getAllByLabelText<HTMLInputElement>(new RegExp(`^${label}\\b`));
     expect(inputs('Probability').map((i) => [i.value, i.disabled])).toEqual([['10', false], ['100', true]]);
     fireEvent.change(inputs('Probability')[0]!, { target: { value: '' } });
     fireEvent.submit(inputs('Probability')[0]!.closest('form')!);
@@ -119,7 +122,7 @@ describe('FieldPage', () => {
     ]);
     cleanup();
     await open(testField('kind', 'picklist', { picklist_values: [value('A')] as FieldMeta['picklist_values'] }));
-    expect(screen.queryByLabelText('Probability')).toBeNull();
+    expect(screen.queryByLabelText(/^Probability/)).toBeNull();
   });
 
   it('changes only the named roles', async () => {
@@ -162,7 +165,7 @@ describe('FieldPage', () => {
     });
     await open(tier);
     const values = card('Values');
-    fireEvent.click(values.getByRole('checkbox', { name: 'Default' }));
+    fireEvent.click(values.getByRole('checkbox', { name: 'Default: Gold' }));
     mocks.replacePicklistValues.mockResolvedValue(testInvoice([tier]));
     fireEvent.click(values.getByRole('button', { name: 'Save values' }));
     expect((await values.findByRole('status')).textContent).toBe('Saved.');
@@ -172,6 +175,9 @@ describe('FieldPage', () => {
     expect(closingWarns()).toBe(false);
     // Новая правка — «Saved.» уже неправда.
     fireEvent.click(values.getByRole('button', { name: 'Add value' }));
+    // У пустой строки названия ещё нет — её называет номер.
+    expect(values.getByRole('checkbox', { name: 'Active: 2' })).toBeTruthy();
+    expect(values.getByRole('textbox', { name: 'Value, row 2' })).toBeTruthy();
     expect(closingWarns()).toBe(true);
     expect(values.queryByRole('status')).toBeNull();
   });

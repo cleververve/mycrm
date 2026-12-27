@@ -314,7 +314,7 @@ function TemplateForm({ loaded, standard }: FormProps) {
           <p className="hint">{t('Shows a document with what is on this page now, saved or not.')}</p>
           <div className="field">
             <label htmlFor="template-sample">{draft.document === 'invoice' ? t('Invoice') : t('Quote')}</label>
-            <LookupInput key={draft.document} id="template-sample" object={draft.document === 'invoice' ? INVOICE_OBJECT : QUOTE_OBJECT} value={sample?.id ?? ''} displayName={sample?.name} invalid={false} onChange={(chosen, name) => setSample(chosen ? { id: chosen, name } : null)} />
+            <LookupInput key={draft.document} id="template-sample" object={draft.document === 'invoice' ? INVOICE_OBJECT : QUOTE_OBJECT} value={sample?.id ?? ''} displayName={sample?.name} fieldLabel={draft.document === 'invoice' ? t('Invoice') : t('Quote')} invalid={false} onChange={(chosen, name) => setSample(chosen ? { id: chosen, name } : null)} />
           </div>
           <div className="form-actions">
             <button type="button" onClick={show}>

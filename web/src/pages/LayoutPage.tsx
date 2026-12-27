@@ -8,6 +8,7 @@ import {
   type RecordPageLayout,
   type SavedLayout,
 } from '../api';
+import { AddSelect } from '../components/AddSelect';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { HistoryEditor } from '../components/HistoryEditor';
 import { PageEditor, type OtherBlock, type PageItem } from '../components/PageEditor';
@@ -107,15 +108,14 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
     return (
       <>
         {(unusedLists.length > 0 || historyAddable) && (
-          <select
-            aria-label={t('Add a related list to {place}', { place })}
-            value=""
-            onChange={(e) => {
-              if (e.target.value === HISTORY_OPTION) {
+          <AddSelect
+            label={t('Add a related list to {place}', { place })}
+            onAdd={(value) => {
+              if (value === HISTORY_OPTION) {
                 insert(newHistoryBlock());
                 return;
               }
-              const relationship = unusedLists.find((r) => `${r.object}.${r.field}` === e.target.value);
+              const relationship = unusedLists.find((r) => `${r.object}.${r.field}` === value);
               if (relationship) insert(asListBlock(standardList(relationship)));
             }}
           >
@@ -130,7 +130,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
               );
             })}
             {historyAddable && <option value={HISTORY_OPTION}>{known(HISTORY_TITLE)}</option>}
-          </select>
+          </AddSelect>
         )}
         {canAddTimeline(page) && hasActivities(describe) && (
           <button

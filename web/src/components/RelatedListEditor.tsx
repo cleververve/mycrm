@@ -18,7 +18,8 @@ import {
   sortChoices,
   sortField,
 } from '../lib/relatedLists';
-import { ConditionsEditor } from './ConditionsEditor';
+import { AddSelect } from './AddSelect';
+import { VisibilityConditions } from './VisibilityConditions';
 
 /** Что в списке можно поменять. */
 export type ListChange = Partial<Pick<RelatedListItem, 'label' | 'columns' | 'sort' | 'rows' | 'visibility'>>;
@@ -109,18 +110,14 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
           </span>
         ))}
         {addable.length > 0 && (
-          <select
-            aria-label={t('Add a column to {title}', { title })}
-            value=""
-            onChange={(e) => e.target.value && patch({ columns: addColumn(item, child, e.target.value) })}
-          >
+          <AddSelect label={t('Add a column to {title}', { title })} onAdd={(name) => patch({ columns: addColumn(item, child, name) })}>
             <option value="">{t('Add column…')}</option>
             {addable.map((f) => (
               <option key={f.name} value={f.name}>
                 {f.label}
               </option>
             ))}
-          </select>
+          </AddSelect>
         )}
         {item.columns === null ? (
           <span className="tag">{t('Standard columns')}</span>
@@ -179,7 +176,7 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
           {visibility}
         </button>
         {open && (
-          <ConditionsEditor
+          <VisibilityConditions
             id={`visibility-l:${key}`}
             fields={fields}
             value={item.visibility}

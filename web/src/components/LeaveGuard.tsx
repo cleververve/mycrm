@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type RefObject } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useBlocker, type Location } from 'react-router-dom';
 
 import { useUnloadWarning } from '../hooks';
@@ -64,9 +64,13 @@ interface Props {
  */
 export function LeaveGuard({ question = t('Leave without saving?'), leaving }: Props) {
   useUnloadWarning(true);
-  const blocker = useBlocker(
-    ({ currentLocation, nextLocation }) => leaving?.current !== true && pageOf(currentLocation) !== pageOf(nextLocation),
-  );
+  /** Откуда уходили: остались — фокус возвращается туда. */
+  const from = useRef<Element | null>(null);
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
+    const blocked = leaving?.current !== true && pageOf(currentLocation) !== pageOf(nextLocation);
+    if (blocked) from.current = document.activeElement;
+    return blocked;
+  });
   if (blocker.state !== 'blocked') return null;
   return (
     <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
@@ -74,7 +78,14 @@ export function LeaveGuard({ question = t('Leave without saving?'), leaving }: P
       <button type="button" className="danger" onClick={() => blocker.proceed()}>
         {t('Leave')}
       </button>
-      <button type="button" autoFocus onClick={() => blocker.reset()}>
+      <button
+        type="button"
+        autoFocus
+        onClick={() => {
+          if (from.current instanceof HTMLElement) from.current.focus();
+          blocker.reset();
+        }}
+      >
         {t('Keep editing')}
       </button>
     </div>

@@ -75,11 +75,13 @@ interface FormProps {
 function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDeleted }: FormProps) {
   const [draft, setDraft] = useState<ValidationRuleInput>(() => saved ?? newRule());
   const [names, setNames] = useState(loadedNames);
+  /** Номер условия, где поле выбрано, а годного значения нет. */
+  const [unfinished, setUnfinished] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const operators = useMemo(() => ruleOperatorsOf(describe), [describe]);
-  const changed = isRuleChanged(draft, saved);
+  const changed = isRuleChanged(draft, saved) || unfinished !== null;
   const fieldError = error instanceof ApiError ? error.field : null;
 
   // Закрытие вкладки не должно молча терять несохранённое правило.
@@ -102,6 +104,7 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
 
   const save = () =>
     run(async () => {
+      if (unfinished !== null) throw new Error(t('Condition {number} has no usable value: finish it or remove it.', { number: unfinished }));
       const body: ValidationRuleInput = {
         label: draft.label.trim(),
         active: draft.active,
@@ -203,9 +206,13 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
           value={draft.condition.conditions.length > 0 ? draft.condition : null}
           names={names}
           onNames={(more) => setNames((current) => ({ ...current, ...more }))}
-          onChange={(condition) => patch({ condition: condition ?? { conditions: [] } })}
+          onChange={(condition, row) => {
+            setUnfinished(row);
+            patch({ condition: condition ?? { conditions: [] } });
+          }}
           operators={operators}
           emptyHint={t('Add at least one condition.')}
+          unfinishedHint={t('A condition with a field needs a value.')}
         />
         <p className="hint">
           {t('Checked whenever a record is created or changed: on the form, in an import, through the API and from triggers — after before-triggers, so their changes count. A rule about deleting or restoring needs the condition “Record is being deleted” or “is being restored”. Fields of related records are seen whatever the user’s access.')}
