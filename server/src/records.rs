@@ -26,12 +26,15 @@ use crate::filter::{Filter, Moment};
 use crate::batch::{self, Done, Entry, Options};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
+use crate::search::escape_like;
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
 use crate::{AppState, action_plans, approvals, begin_as, board, bundles, configurator, currencies, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
+/// С такого числа отобранных записей страницу по названию читают с индекса: нужные в нём попадаются часто.
+const MANY: i64 = 10_000;
 
 /// Колонки из тела запроса, проверенные по реестру полей. С `access` — ещё и по
 /// правам на поля: скрытого поля для пользователя нет, а поле, которое он только
@@ -506,6 +509,9 @@ pub struct Selection<'a> {
     by_reference: bool,
     binds: Vec<String>,
     order: String,
+    /// Порядок по названию — сортировкой, а не обходом его индекса: отобранного мало либо сколько его, неизвестно. Сколько
+    /// строк оставит условие, база угадывает плохо и ради двадцати найденных обходила бы по индексу всю таблицу (MC-77).
+    sorted: bool,
     /// Что попадает в ответ: выражение с JSON записи, без скрытых от пользователя полей.
     output: String,
 }
@@ -520,6 +526,7 @@ impl<'a> Selection<'a> {
             by_reference: false,
             binds: Vec::new(),
             order: String::new(),
+            sorted: true,
             output: access.record_json(&obj.name),
         }
     }
@@ -545,14 +552,14 @@ impl<'a> Selection<'a> {
     /// Поиск по вхождению в Name без учёта регистра.
     fn search(mut self, text: &str) -> Self {
         if !text.is_empty() {
-            self.binds.push(text.to_string());
-            let within = |n: usize, name: &str| format!("position(lower(${n}) in lower({name})) > 0");
+            self.binds.push(format!("%{}%", escape_like(text)));
+            let within = |n: usize, name: &str| format!("{name} ILIKE ${n}");
             let mut found = within(self.binds.len(), "t.name");
             // Продукт находят и по его названию на языке пользователя: каждое слово — в переводе или в самом названии.
             if language::renames(&self.obj.name) {
                 let mut words = Vec::new();
                 for word in text.split_whitespace() {
-                    self.binds.push(word.to_string());
+                    self.binds.push(format!("%{}%", escape_like(word)));
                     let n = self.binds.len();
                     let renamed = language::renamed(&self.obj.name, |name| within(n, name)).unwrap_or_default();
                     words.push(format!("({} OR {renamed})", within(n, "t.name")));
@@ -721,7 +728,9 @@ impl<'a> Selection<'a> {
     /// Порядок записей: имя поля, с минусом впереди — по убыванию. Одинаковые по
     /// этому полю идут по Id, чтобы страницы не пересекались.
     pub async fn sort(mut self, conn: &mut PgConnection, sort: &str) -> Result<Self, ApiError> {
-        self.order = self.source.order_by(conn, sort).await? + ", ";
+        // Ключ одинаков у всех записей, но базе это не известно.
+        let own = if self.sorted && matches!(sort, "name" | "-name") { "t.id = '', " } else { "" };
+        self.order = format!("{own}{}, ", self.source.order_by(conn, sort).await?);
         Ok(self)
     }
 
@@ -887,6 +896,7 @@ pub async fn list(
     selection = selection.recent(params.closed_days, params.selection.zone())?;
     // Число записей от порядка и колонок не зависит: считается без них.
     let total = selection.count(&mut tx).await?;
+    selection.sorted = total < MANY;
     let include: Vec<&str> = params.include.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
     let mut selection = selection.sort(&mut tx, sort).await?.include(&mut tx, &include).await?;
     if params.access == Some(true) {

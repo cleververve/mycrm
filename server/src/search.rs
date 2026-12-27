@@ -69,7 +69,7 @@ async fn searched_objects(conn: &mut PgConnection, only: Option<&str>) -> Result
 }
 
 /// Значение для ILIKE: `%`, `_` и `\` запроса — буквально.
-fn escape_like(text: &str) -> String {
+pub(crate) fn escape_like(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '%' | '_' | '\\') {

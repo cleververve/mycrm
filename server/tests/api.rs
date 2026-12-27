@@ -26574,6 +26574,79 @@ async fn readers_do_not_wait_for_a_save(db: PgPool) {
     saving.rollback().await.unwrap();
 }
 
+/// Сколько раз база прочла индекс: счёт она пополняет, когда соединение закрыто.
+async fn index_reads(db: &PgPool, index: &str) -> i64 {
+    sqlx::query_scalar("SELECT coalesce(sum(idx_scan), 0)::bigint FROM pg_stat_user_indexes WHERE schemaname = 'crm' AND indexrelname = $1")
+        .bind(index)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// Порядок по названию, быстрый поиск и поиск по названию при импорте читаются с индексов — и у своего объекта тоже.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn names_are_read_from_their_indexes(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    u.create("root", "account", json!({ "name": "Acme" })).await;
+    for name in ["b%x", "a_X", "C\\x", "Zoe"] {
+        u.create("root", "gizmo", json!({ "name": name })).await;
+    }
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO crm.gizmo (name) SELECT 'Item ' || n FROM generate_series(1, 10000) n").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    // Путь, если он есть, база обязана выбрать: статистики у новых записей ещё нет.
+    let order = ("gizmo_2_lower", [("enable_sort", "off"), ("enable_seqscan", "off"), ("enable_bitmapscan", "off")]);
+    let search = ("gizmo_2_trgm", [("enable_indexscan", "off"), ("enable_indexonlyscan", "off"), ("enable_seqscan", "off")]);
+    let import = ("account_2_lower", [("enable_seqscan", "off"), ("enable_bitmapscan", "off"), ("enable_sort", "on")]);
+    let rows = json!({ "mode": "insert", "rows": [{ "name": "New", "account_id": "ACME" }] });
+    let read = async |method: &str, path: &str, body: Option<Value>, settings: &[(&str, &str)]| {
+        let (pool, app) = app_with(&db, Default::default(), settings).await;
+        let (status, _, answer) = call_with(&app, method, path, body, &[("cookie", &u.cookies["root"])]).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        pool.close().await;
+        answer
+    };
+    for (method, path, body, (index, settings), names) in [
+        ("GET", "/api/records/gizmo?limit=3", None, order, json!(["a_X", "b%x", "C\\x"])),
+        ("GET", "/api/records/gizmo?limit=1&sort=-name", None, order, json!(["Zoe"])),
+        // Знаки образца — буквально, регистр не важен.
+        ("GET", "/api/records/gizmo?q=%25X", None, search, json!(["b%x"])),
+        ("GET", "/api/records/gizmo?q=_x", None, search, json!(["a_X"])),
+        ("GET", "/api/records/gizmo?q=c%5C", None, search, json!(["C\\x"])),
+        ("POST", "/api/records/gizmo/import", Some(rows), import, Value::Null),
+    ] {
+        let before = index_reads(&db, index).await;
+        let answer = read(method, path, body, &settings).await;
+        if method == "GET" {
+            let listed: Value = answer["records"].as_array().unwrap().iter().map(|r| r["name"].clone()).collect();
+            assert_eq!(listed, names, "{path}");
+        } else {
+            assert_eq!(answer["results"][0]["action"], "created", "{answer}");
+        }
+        let mut polls = 0;
+        while index_reads(&db, index).await == before {
+            polls += 1;
+            assert!(polls < 400, "{path} does not read {index}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Отобрана горстка: обход всей таблицы по индексу дороже сортировки, а база этого не знает.
+    let few = "/api/records/gizmo?filter=%7B%22conditions%22%3A%5B%7B%22field%22%3A%22name%22%2C%22op%22%3A%22contains%22%2C%22value%22%3A%22zo%22%7D%5D%7D";
+    let (ordered, others) = (index_reads(&db, "gizmo_2_lower").await, index_reads(&db, "gizmo_pkey").await);
+    let answer = read("GET", few, None, &[("enable_seqscan", "off")]).await;
+    assert_eq!((&answer["total"], &answer["records"][0]["name"]), (&json!(1), &json!("Zoe")));
+    let mut polls = 0;
+    while index_reads(&db, "gizmo_pkey").await == others {
+        polls += 1;
+        assert!(polls < 400, "the page is not read by Id");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(index_reads(&db, "gizmo_2_lower").await, ordered, "the list walks the whole index of names");
+}
+
 /// База недоступна или занята — это 503, а истёкший срок и чужая блокировка называют себя сами.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_busy_database_is_not_an_internal_error(db: PgPool) {

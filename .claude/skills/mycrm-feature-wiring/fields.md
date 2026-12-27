@@ -16,7 +16,7 @@
   сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
   взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,
-  `share_recipients`, `field_is_open` — 0038, `page_condition_fields`, `block_without_list`, `tg_relationship_leave_layout` — 0062, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
+  `share_recipients`, `field_is_open` — 0038, `page_condition_fields`, `block_without_list`, `tg_relationship_leave_layout` — 0062, `register_object` — 0096 (ставит на новую таблицу и индексы поиска и порядка по названию),
   `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —
   `crm.page_lists_full`, те же числа, что `MAX_RELATED_LISTS`/`MAX_TABS` в `layouts.rs`).
 - Таблица, ссылающаяся на запись ЛЮБОГО объекта (образцы `field_history` 0023, `record_share` 0030): `record_id
@@ -42,7 +42,9 @@
   индекс на таблице объекта ставить/снимать по факту наличия (`pg_trigger`, `pg_index` с `indrelid`), не по
   счётчику; конкурентные PATCH и удаление поля сериализовать `FOR NO KEY UPDATE` на `crm.object_type`.
 - Имена своих индексов не должны совпадать по схеме с индексами связей `<таблица>_<колонка>_idx`
-  (0003, 0008): у поиска — `<таблица>_<attnum>_trgm`.
+  (0003, 0008): у поиска — `<таблица>_<attnum>_trgm`, у порядка по названию — `<таблица>_<attnum>_lower`. Статистику выражения
+  (`lower(name)`) база берёт только у НЕчастичного индекса и после `ANALYZE`: с `WHERE NOT is_deleted` поиск по названию обходил всю
+  таблицу по Id (MC-77).
 - Растущая таблица с FK на `crm.field`/`crm.object_type`/пользователя — индекс под каждый FK (каскад
   `drop_field` иначе сканирует её целиком под ACCESS EXCLUSIVE).
 - Новый тип блока формы (образец `history`, MC-5): сервер — `layouts.rs` (`Block`, `PageCheck`,

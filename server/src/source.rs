@@ -289,9 +289,11 @@ impl<'a> Source<'a> {
         // Текст сортируется без учёта регистра, как бы ни была настроена база.
         Ok(match field_type {
             "text" | "textarea" | "picklist" | "autonumber" => {
-                format!("lower({column}) {direction} NULLS LAST, {column} {direction}")
+                // Название есть у каждой записи: без NULLS LAST оба порядка читаются с индекса (миграция 0096).
+                let last = if column == "t.\"name\"" { "" } else { " NULLS LAST" };
+                format!("lower({column}) {direction}{last}, {column} {direction}")
             }
-            // Id есть у каждой записи: без NULLS LAST порядок читается с индекса.
+            // Id — тоже у каждой.
             _ if column == "t.\"id\"" => format!("{column} {direction}"),
             _ => format!("{column} {direction} NULLS LAST"),
         })

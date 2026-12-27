@@ -853,6 +853,30 @@ async fn migration_0086_converts_the_rollups_that_were_there(db: PgPool) {
     assert_eq!(sums().await, ("300.00".to_string(), plain, amounts));
 }
 
+/// 0096: индекс названий получают все объекты, свои тоже, и самое длинное название в него помещается.
+#[sqlx::test(migrations = false)]
+async fn migration_0096_indexes_the_names_that_were_there(db: PgPool) {
+    migrate(&db, 1..=95).await;
+    run(&db, "SELECT crm.create_object('gizmo', 'Gizmo')").await;
+    // 255 разных знаков по четыре байта: сжать их нельзя.
+    run(&db, "SELECT set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.gizmo (name) VALUES ('Short'), ((SELECT string_agg(chr(131072 + n * 97), '') FROM generate_series(1, 255) n))").await;
+    migrate(&db, 96..=96).await;
+    run(&db, "SELECT crm.create_object('widget', 'Widget')").await;
+    let without: Vec<String> = sqlx::query_scalar(
+        "SELECT o.rel::text FROM crm.object_type o
+          WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = o.rel AND i.indisvalid AND i.indpred IS NULL
+                               AND pg_get_indexdef(i.indexrelid) LIKE '%(lower(name), name, id)')",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(without, Vec::<String>::new());
+    // Без статистики выражения поиск по названию обходил бы таблицу по Id.
+    let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stats WHERE tablename = 'gizmo_2_lower' AND attname = 'lower')").fetch_one(&db).await.unwrap();
+    assert!(known);
+}
+
 /// Каждое название из поставки есть в `locale/setup.json`: оттуда его берут переводчики (docs/translations.md). Названия новой миграции
 /// добавить в файл и перевести.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
