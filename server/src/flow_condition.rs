@@ -1,0 +1,74 @@
+//! Условие подписки на флоу (MC-74, `docs/flows.md`): формат и смысл — как у правил проверки ([`crate::rules`]), но записи берутся не
+//! из базы, а такими, какими они вот-вот запишутся или были в конце своей транзакции. Записи за ссылками — из базы.
+
+use serde_json::Value;
+use sqlx::{AssertSqlSafe, PgConnection};
+
+use crate::access::Access;
+use crate::error::ApiError;
+use crate::filter::{Filter, Moment, Saving};
+use crate::meta::ObjectMeta;
+use crate::source::{Source, unsaved_rows};
+
+/// Признаки, которых у флоу не узнать: их считают только при сохранении.
+const RULES_ONLY: [&str; 3] = ["needs_approval", "invoiced", "pack_used"];
+
+/// `$1` — записи, `$2` — их прежние значения, `null` у новой.
+fn saving(moment: Moment) -> Saving {
+    Saving { old: "o".to_string(), is_new: "(jsonb_typeof(x.item) = 'null')".to_string(), facts: "x.item".to_string(), moment }
+}
+
+/// Проверяет условие при сохранении подписки: негодное иначе обнаружилось бы у каждой записи объекта.
+pub async fn check(conn: &mut PgConnection, access: &Access, obj: &ObjectMeta, condition: &Value) -> Result<(), ApiError> {
+    let wrong = |error: ApiError| if error.field.is_some() { error } else { error.with_field("condition") };
+    let filter = Filter::conditions_from_json(condition.clone()).map_err(wrong)?;
+    if filter.is_empty() {
+        return Err(ApiError::bad_request("validation_failed", "add at least one condition").with_field("condition"));
+    }
+    if filter.asks(&RULES_ONLY) {
+        let message = "invalid filter: only validation rules ask whether a record needs approval, is invoiced or its pack is used";
+        return Err(ApiError::bad_request("invalid_filter", message).with_field("condition"));
+    }
+    let mut source = Source::new(obj, access);
+    for field in filter.fields() {
+        source.connect(conn, field).await?;
+    }
+    filter.to_rule_sql(&source, "UTC", &mut Vec::new(), &saving(Moment::Save)).map_err(wrong)?;
+    filter.check_values(&source).map_err(wrong)
+}
+
+/// Каким из записей подходит условие, в том же порядке. `records` и `old` — массивы JSON одной длины: все колонки таблицы и
+/// прежние значения или `null`. Ошибка базы обрывает транзакцию: звать в точке сохранения.
+pub async fn matching(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    condition: &Value,
+    moment: Moment,
+    time_zone: &str,
+    records: String,
+    old: String,
+) -> Result<Vec<bool>, ApiError> {
+    let filter = Filter::conditions_from_json(condition.clone())?;
+    let mut source = Source::new(obj, access).over("saved").with_saved_parents();
+    for field in filter.fields() {
+        source.connect(conn, field).await?;
+    }
+    let mut binds = vec![records, old];
+    let sql = filter.to_rule_sql(&source, time_zone, &mut binds, &saving(moment))?;
+    let sql = format!(
+        "WITH saved AS MATERIALIZED ({})
+         SELECT coalesce({sql}, false)
+           FROM {} JOIN jsonb_array_elements($2::jsonb) WITH ORDINALITY AS x (item, n) ON x.n = t.\"$n\"
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::{}, coalesce(nullif(x.item, 'null'::jsonb), '{{}}'::jsonb)) o
+          ORDER BY x.n",
+        unsaved_rows(conn, obj).await?,
+        source.from_sql(),
+        obj.view()
+    );
+    let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
+    for value in &binds {
+        query = query.bind(value);
+    }
+    Ok(query.fetch_all(conn).await?)
+}

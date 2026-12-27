@@ -16,6 +16,8 @@ use tokio::time::timeout;
 
 use crate::batch::same_value;
 use crate::error::{ApiError, FieldError};
+use crate::filter::Moment;
+use crate::flow_condition;
 use crate::flowman::Link;
 use crate::meta::ObjectMeta;
 use crate::records::check_references;
@@ -41,6 +43,7 @@ struct Flow {
     flow_id: i64,
     /// Сбой вызова сохранению не мешает.
     is_optional: bool,
+    condition: Option<Value>,
 }
 
 /// Флоу объекта до сохранения, по названию.
@@ -69,7 +72,7 @@ async fn load(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta) -> Resul
         return Ok(flows.clone());
     }
     let list: Vec<Flow> = sqlx::query_as(
-        "SELECT id::text, label, events, watched_fields, sent_fields, flow_id, on_failure = 'skip' AS is_optional FROM crm.flow_subscription
+        "SELECT id::text, label, events, watched_fields, sent_fields, flow_id, on_failure = 'skip' AS is_optional, condition FROM crm.flow_subscription
           WHERE object_rel = $1::regclass AND kind = 'before' AND is_active AND ignored_user_id IS DISTINCT FROM $2
           ORDER BY lower(label), id",
     )
@@ -117,6 +120,30 @@ impl Flow {
         fields.filter(|field| !same_value(&old[*field], &subject.record[*field])).collect()
     }
 
+    /// Каким из этих записей подходит условие: по значениям, которые вот-вот запишутся.
+    async fn matching(
+        &self,
+        run: &mut Run,
+        conn: &mut PgConnection,
+        obj: &ObjectMeta,
+        event: Event,
+        subjects: &[Subject],
+        candidates: &[(usize, Vec<&str>)],
+    ) -> Result<Vec<bool>, ApiError> {
+        let Some(condition) = self.condition.as_ref().filter(|_| !candidates.is_empty()) else { return Ok(vec![true; candidates.len()]) };
+        let list = |value: fn(&Subject) -> &Value| Value::from_iter(candidates.iter().map(|&(i, _)| value(&subjects[i]).clone())).to_string();
+        let (records, old) = (list(|subject| &subject.record), list(|subject| subject.old.as_ref().unwrap_or(&Value::Null)));
+        let moment = if event == Event::Delete { Moment::Delete } else { Moment::Save };
+        let system = run.system_access(conn).await?;
+        let mut savepoint = conn.begin().await?;
+        let found = flow_condition::matching(&mut savepoint, &system, obj, condition, moment, &run.time_zone, records, old).await;
+        match &found {
+            Ok(_) => savepoint.commit().await?,
+            Err(_) => savepoint.rollback().await?,
+        }
+        found
+    }
+
     /// Запись вызова, без номера.
     fn payload(&self, event: Event, subject: &Subject, changed: &[&str]) -> Value {
         let values = |record: &Value| self.sent_fields.iter().map(|field| (field.clone(), record[field].clone())).collect::<Map<_, _>>();
@@ -141,22 +168,39 @@ pub(crate) async fn fire(
     let Some(flows) = load(run, conn, obj).await? else { return Ok(()) };
     let mut place = None;
     for flow in flows.list.iter().filter(|flow| flow.starts_on(event)) {
-        let mut records = Vec::new();
+        let mut watched = Vec::new();
         for (i, subject) in subjects.iter().enumerate().filter(|(_, subject)| subject.error.is_none()) {
             let changed = if event == Event::Update { flow.changed(&flows.columns, subject) } else { Vec::new() };
             if event != Event::Update || !changed.is_empty() {
-                records.push((i, flow.payload(event, subject, &changed)));
+                watched.push((i, changed));
             }
         }
+        let matching = match flow.matching(run, conn, obj, event, subjects, &watched).await {
+            Ok(matching) => matching,
+            Err(error) if error.status.is_server_error() => return Err(error),
+            Err(error) => {
+                tracing::warn!("flow {} before a save: its condition cannot be checked ({})", flow.id, error.code);
+                if !flow.is_optional {
+                    let error = ApiError::bad_request("trigger_failed", format!("the condition of flow \"{}\" cannot be checked", flow.label));
+                    watched.iter().for_each(|&(i, _)| subjects[i].error = Some(error.clone()));
+                }
+                vec![false; watched.len()]
+            }
+        };
+        let matching = watched.into_iter().zip(matching).filter(|(_, matches)| *matches);
+        let records = matching.map(|((i, changed), _)| (i, flow.payload(event, &subjects[i], &changed))).collect();
         for part in parts(records) {
             if place.is_none() {
                 // Место — на всю очередь флоу: начатую не бросают на полпути.
                 place = Some(run.flowman.place().await?);
             }
             call(run, conn, obj, &flows, flow, event, subjects, part).await?;
-            if run.limit().is_some() || stop_at_error && subjects.iter().any(|subject| subject.error.is_some()) {
+            if run.limit().is_some() {
                 return Ok(());
             }
+        }
+        if stop_at_error && subjects.iter().any(|subject| subject.error.is_some()) {
+            return Ok(());
         }
     }
     Ok(())

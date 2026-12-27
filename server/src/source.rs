@@ -40,6 +40,8 @@ pub struct Source<'a> {
     view: bool,
     /// Записи берутся не из базы, а из этой таблицы запроса ([`Self::over`]).
     rows: Option<String>,
+    /// Строка-родитель — из базы и тогда ([`Self::with_saved_parents`]).
+    saved_parents: bool,
     /// Путь через несколько ссылок ([`Self::deep`]).
     deep: bool,
 }
@@ -59,7 +61,7 @@ struct Related {
 impl<'a> Source<'a> {
     /// Записи `obj` глазами владельца `access`. Системный доступ видит всё.
     pub fn new(obj: &'a ObjectMeta, access: &'a Access) -> Self {
-        Source { obj, access, related: Vec::new(), trusted: false, view: false, rows: None, deep: false }
+        Source { obj, access, related: Vec::new(), trusted: false, view: false, rows: None, saved_parents: false, deep: false }
     }
 
     /// Записи — не из базы, а из `rows`: имени подзапроса `WITH`, у которого колонки
@@ -67,6 +69,12 @@ impl<'a> Source<'a> {
     /// туда же: строка-родитель тоже ещё не сохранена.
     pub fn over(mut self, rows: &str) -> Self {
         self.rows = Some(rows.to_string());
+        self
+    }
+
+    /// Связь записей [`Self::over`] между собой не важна: ссылка на запись того же объекта ведёт в базу, как и прочие.
+    pub fn with_saved_parents(mut self) -> Self {
+        self.saved_parents = true;
         self
     }
 
@@ -188,7 +196,7 @@ impl<'a> Source<'a> {
             if related.values.is_some() {
                 continue;
             }
-            if let Some(rows) = self.rows.as_ref().filter(|_| related.obj.name == self.obj.name) {
+            if let Some(rows) = self.rows.as_ref().filter(|_| !self.saved_parents && related.obj.name == self.obj.name) {
                 sql.push_str(&format!(" LEFT JOIN {rows} r{index} ON r{index}.id = {}", related.column));
                 continue;
             }

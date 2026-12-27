@@ -14,14 +14,14 @@ use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use url::Url;
 
-use crate::access::is_admin_object;
+use crate::access::{Access, is_admin_object};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::flow_worker::{NOT_ACCEPTED, OUT_OF_TIME};
+use crate::flow_worker::{NOT_ACCEPTED, NOT_CHECKED, OUT_OF_TIME};
 use crate::flowman::{link, not_connected};
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::page_bounds_within;
-use crate::{AppState, begin_as, formula};
+use crate::{AppState, begin_as, flow_condition, formula};
 
 const MAX_FLOWS: i64 = 20;
 const MAX_SENT: usize = 100;
@@ -73,7 +73,7 @@ enum OnFailure {
 }
 
 /// Подписка целиком: чего в запросе нет, о том не догадываются. Не прислать можно `url` и `secret` — останутся прежние — и то,
-/// что есть не у каждой: `kind`, `roles`, `on_failure`, `flow_id` и `flow_name`.
+/// что есть не у каждой: `kind`, `roles`, `on_failure`, `condition`, `flow_id` и `flow_name`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlowBody {
@@ -92,6 +92,9 @@ pub struct FlowBody {
     /// Id ролей, которым видна кнопка.
     #[serde(default)]
     roles: Vec<String>,
+    /// Условия на поля записи, как у правил проверки; `null` — без условий.
+    #[serde(default)]
+    condition: Option<Value>,
     /// Флоу из списка подключённого Flowman; тогда адреса и секрета нет.
     #[serde(default)]
     flow_id: Option<i64>,
@@ -133,9 +136,9 @@ impl FlowBody {
         if self.kind != Kind::Button {
             return if self.roles.is_empty() { Ok(()) } else { Err(invalid("only a button has roles", "roles")) };
         }
-        let set = [(!self.events.is_empty(), "events"), (!self.watched_fields.is_empty(), "watched_fields"), (self.ignored_user_id.is_some(), "ignored_user_id")];
+        let set = [(!self.events.is_empty(), "events"), (!self.watched_fields.is_empty(), "watched_fields"), (self.ignored_user_id.is_some(), "ignored_user_id"), (self.condition.is_some(), "condition")];
         if let Some((_, field)) = set.iter().find(|(is_set, _)| *is_set) {
-            return Err(invalid("a button is pressed by a person: it has no events, no fields to watch and no ignored user", field));
+            return Err(invalid("a button is pressed by a person: it has no events, no fields to watch, no conditions and no ignored user", field));
         }
         if self.roles.is_empty() {
             return Err(invalid("choose at least one role", "roles"));
@@ -151,7 +154,7 @@ impl FlowBody {
     }
 
     /// Проверяет и приводит к виду, в котором подписка хранится. `needs_address` — прежних адреса и секрета нет.
-    async fn check(&mut self, conn: &mut PgConnection, obj: &ObjectMeta, needs_address: bool) -> Result<(), ApiError> {
+    async fn check(&mut self, conn: &mut PgConnection, user: &CurrentUser, obj: &ObjectMeta, needs_address: bool) -> Result<(), ApiError> {
         self.label = self.label.trim().to_string();
         if self.label.is_empty() || self.label.chars().count() > 80 {
             return Err(invalid("the name must have 1 to 80 characters", "label"));
@@ -203,6 +206,10 @@ impl FlowBody {
             }
         }
 
+        if let Some(condition) = &self.condition {
+            let access = Access::load(&mut *conn, user).await?;
+            flow_condition::check(&mut *conn, &access, obj, condition).await?;
+        }
         if self.flow_id.is_some() { self.check_flow(conn).await } else { self.check_address(needs_address) }
     }
 
@@ -257,7 +264,7 @@ impl FlowBody {
 /// Подписка в ответе. От адреса — один узел, секрета нет совсем.
 const FLOW_JSON: &str = "jsonb_build_object(
     'id', s.id, 'kind', s.kind, 'label', s.label, 'is_active', s.is_active, 'events', s.events, 'watched_fields', s.watched_fields,
-    'sent_fields', s.sent_fields, 'flow_id', s.flow_id, 'flow_name', s.flow_name, 'on_failure', s.on_failure,
+    'sent_fields', s.sent_fields, 'flow_id', s.flow_id, 'flow_name', s.flow_name, 'on_failure', s.on_failure, 'condition', s.condition,
     'host', substring(coalesce(s.url, (SELECT url FROM crm.flowman_connection)) FROM '://([^/]+)/'),
     'ignored_user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = s.ignored_user_id),
     'roles', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'name', r.name) ORDER BY lower(r.name), r.id), '[]')
@@ -305,7 +312,7 @@ async fn save(
             "UPDATE crm.flow_subscription
                 SET label = $3, is_active = $4, events = $5, watched_fields = $6, sent_fields = $7, ignored_user_id = $8, paused_until = NULL,
                     url = CASE WHEN $13::bigint IS NULL THEN coalesce($9, url) END, secret = CASE WHEN $13::bigint IS NULL THEN coalesce($10, secret) END,
-                    last_modified_by_id = $11, last_modified_date = now(), kind = $12, flow_id = $13, flow_name = $14, on_failure = $15
+                    last_modified_by_id = $11, last_modified_date = now(), kind = $12, flow_id = $13, flow_name = $14, on_failure = $15, condition = $16
               WHERE object_rel = $1::regclass AND id::text = $2 RETURNING id::text"
         }
         None => {
@@ -318,11 +325,11 @@ async fn save(
             }
             "INSERT INTO crm.flow_subscription
                     (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id, kind,
-                     flow_id, flow_name, on_failure)
-             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15 WHERE $2::text IS NULL RETURNING id::text"
+                     flow_id, flow_name, on_failure, condition)
+             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16 WHERE $2::text IS NULL RETURNING id::text"
         }
     };
-    body.check(conn, obj, !had_address).await?;
+    body.check(conn, user, obj, !had_address).await?;
     let id: String = sqlx::query_scalar(sql)
         .bind(obj.table())
         .bind(id)
@@ -339,6 +346,7 @@ async fn save(
         .bind(body.flow_id)
         .bind(&body.flow_name)
         .bind(body.on_failure.map(|choice| if choice == OnFailure::Skip { "skip" } else { "refuse" }))
+        .bind(&body.condition)
         .fetch_one(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM crm.flow_subscription_role WHERE subscription_id = $1::uuid").bind(&id).execute(&mut *conn).await?;
@@ -441,7 +449,7 @@ pub(crate) const RUN_STATUS: &str = "coalesce(d.run_status, CASE WHEN d.status =
 
 /// Причина у доставки на языке запроса. Остальные, кроме этих, — слова Flowman: они остаются как есть.
 pub(crate) fn said(error: &str) -> String {
-    if [NOT_ACCEPTED, OUT_OF_TIME].contains(&error) { crate::language::message(error) } else { error.to_string() }
+    if [NOT_ACCEPTED, NOT_CHECKED, OUT_OF_TIME].contains(&error) { crate::language::message(error) } else { error.to_string() }
 }
 
 #[derive(Deserialize)]
@@ -501,7 +509,7 @@ pub async fn deliveries(
 /// Что меняет Retry: очередь, паузы и трое суток — заново, счёт попыток — дальше.
 const REQUEUE: &str = "status = 'pending', finished_date = NULL, next_try_at = now(), pause = DEFAULT, series_from = NULL";
 /// Дольше Flowman мог забыть ключ повтора, и флоу начался бы второй раз.
-const TOO_OLD: &str = "first_try_at < now() - interval '6 days'";
+const TOO_OLD: &str = "coalesce(first_try_at < now() - interval '6 days', false)";
 
 fn not_failed() -> ApiError {
     ApiError::conflict("not_failed", "only a failed delivery can be retried")
@@ -518,7 +526,7 @@ pub async fn retry(
     let obj = load_object(&mut tx, &name).await?;
     read_one(&mut tx, &obj, &id).await?;
     let found: Option<(bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT status = 'failed', record_gone, coalesce({TOO_OLD}, false) FROM crm.flow_delivery
+        "SELECT status = 'failed', record_gone, {TOO_OLD} FROM crm.flow_delivery
           WHERE id::text = $1 AND subscription_id = $2::uuid AND status <> 'skipped'"
     )))
     .bind(&delivery)
@@ -540,7 +548,7 @@ pub async fn retry(
     }
     let sql = format!(
         "UPDATE crm.flow_delivery SET {REQUEUE}
-          WHERE id IN (SELECT o.id FROM crm.flow_delivery d JOIN crm.flow_delivery o ON o.call_id = d.call_id
+          WHERE id IN (SELECT o.id FROM crm.flow_delivery d JOIN crm.flow_delivery o ON o.id = d.id OR o.call_id = d.call_id
                         WHERE d.id = $1::uuid AND o.status = 'failed' AND NOT o.record_gone ORDER BY o.record_id FOR NO KEY UPDATE OF o)"
     );
     let requeued = sqlx::query(AssertSqlSafe(sql)).bind(&delivery).execute(&mut *tx).await?.rows_affected();

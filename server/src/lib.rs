@@ -33,6 +33,7 @@ pub mod dashboards;
 pub mod error;
 pub mod groups;
 pub mod filter;
+mod flow_condition;
 pub mod flow_worker;
 pub mod flowman;
 pub mod flows;

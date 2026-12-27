@@ -45,6 +45,8 @@ struct Crm {
     db: PgPool,
     cookies: HashMap<&'static str, String>,
     ids: HashMap<&'static str, String>,
+    /// Часовой пояс запросов; пусто — UTC.
+    zone: &'static str,
 }
 
 impl Crm {
@@ -72,7 +74,7 @@ impl Crm {
             cookies.insert(name, format!("{}={token}", auth::SESSION_COOKIE));
             ids.insert(name, id);
         }
-        Crm { app, db: db.clone(), cookies, ids }
+        Crm { app, db: db.clone(), cookies, ids, zone: "" }
     }
 
     async fn call(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -91,6 +93,7 @@ impl Crm {
             .uri(format!("/api/{path}"))
             .header(entry.0, entry.1)
             .header("content-type", "application/json")
+            .header("x-time-zone", self.zone)
             .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
         let (app, what) = (self.app.clone(), format!("{method} {path}"));
@@ -290,6 +293,11 @@ impl Flowman {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, app).into_future());
         Self { url, calls }
+    }
+
+    /// Тот же адрес без вызовов: чтобы составлять подписки, пока тест ждёт вызова.
+    fn forms(&self) -> Self {
+        Self { url: self.url.clone(), calls: mpsc::unbounded_channel().1 }
     }
 
     async fn next(&mut self) -> Call {
@@ -855,7 +863,7 @@ async fn flows_are_set_up_by_administrators(db: PgPool) {
     let id = made["id"].as_str().unwrap();
     let expected = json!({
         "id": id, "kind": "events", "roles": [], "label": "Accounts", "is_active": true, "events": ["created", "deleted"], "watched_fields": ["name", "phone"],
-        "flow_id": null, "flow_name": null, "on_failure": null, "sent_fields": ["name", "phone"], "ignored_user": { "id": crm.ids["dana"], "name": "dana" }, "host": flowman.url.strip_prefix("http://").unwrap(),
+        "flow_id": null, "flow_name": null, "on_failure": null, "condition": null, "sent_fields": ["name", "phone"], "ignored_user": { "id": crm.ids["dana"], "name": "dana" }, "host": flowman.url.strip_prefix("http://").unwrap(),
         "counts": { "pending": 0, "failed": 0 }, "last_done_at": null });
     assert_eq!(made, expected);
     let path = format!("objects/account/flows/{id}");
@@ -2599,4 +2607,230 @@ async fn a_flow_before_a_save_is_set_up(db: PgPool) {
     let path = format!("objects/account/flows/{}", made["id"].as_str().unwrap());
     let events = crm.ok("root", "PUT", &path, Some(flowman.chosen(json!({})))).await;
     assert_eq!((&events["kind"], &events["on_failure"]), (&json!("events"), &Value::Null));
+}
+
+/// Условие «поле равно значению».
+fn only(field: &str, op: &str, value: Value) -> Value {
+    json!({ "conditions": [{ "field": field, "op": op, "value": value }] })
+}
+
+/// Условие у событий — по значениям конца транзакции, даже если самих полей флоу не получает; неподходящие не остаются нигде.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_condition_picks_the_records_of_an_event(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let forms = flowman.forms();
+    let flow = |condition: Value| forms.flow(json!({ "sent_fields": ["name"], "condition": condition }));
+    let path = crm.flow("account", flow(only("phone", "eq", json!("1")))).await;
+    assert_eq!(crm.ok("root", "GET", "objects/account/flows", None).await["flows"][0]["condition"], only("phone", "eq", json!("1")));
+    let _worker = Worker::new(&db);
+
+    // Подходит каждая трёхсотая: одна транзакция — один вызов, а не пять.
+    let made = "INSERT INTO crm.account (name, phone, website, owner_id)
+                SELECT 'A' || n, CASE WHEN n % 300 = 7 THEN '1' ELSE '2' END, 'secret site', crm.system_user_id() FROM generate_series(1, 1000) n";
+    crm.transaction("dana", made).await;
+    let call = flowman.next().await;
+    let names: Vec<&Value> = call.body["records"].as_array().unwrap().iter().map(|record| &record["record"]["name"]).collect();
+    assert_eq!(names, ["A7", "A307", "A607", "A907"]);
+    assert!(!call.text.contains("secret site") && !call.text.contains("phone"), "{}", call.text);
+    let acme = call.records()[0].clone();
+    call.accept(1);
+    crm.until("SELECT count(*) = 4 AND bool_and(status = 'done' AND unchecked IS NULL) FROM crm.flow_delivery").await;
+
+    let change = |phone: &str| format!("UPDATE crm.account SET phone = '{phone}' WHERE id = '{acme}'");
+    crm.transaction("dana", &[change("1"), change("3")].join(";")).await;
+    crm.until("SELECT count(*) = 4 FROM crm.flow_delivery").await;
+    crm.transaction("dana", &[change("4"), change("1")].join(";")).await;
+    let call = flowman.next().await;
+    assert_eq!((call.about(), &call.body["records"][0]["old"]), ((acme.clone(), "changed".into()), &json!({ "name": "A7" })));
+    call.accept(2);
+
+    // О прошлом: `changed` — с начала транзакции; у новой записи прошлого нет.
+    let set = async |condition: Value| crm.ok("root", "PUT", &path, Some(flow(condition))).await;
+    set(only("phone", "changed", Value::Null)).await;
+    crm.account("Fresh").await;
+    crm.ok("dana", "PATCH", &format!("records/account/{acme}"), Some(json!({ "website": "x" }))).await;
+    crm.transaction("dana", &[change("5"), format!("UPDATE crm.account SET website = 'y' WHERE id = '{acme}'")].join(";")).await;
+    let call = flowman.next().await;
+    assert_eq!((call.about().0, &call.body["records"][0]["changed"]), (acme.clone(), &json!(["phone", "website"])));
+    call.accept(3);
+    set(only("$record", "new", Value::Null)).await;
+    crm.phone(&acme, "6").await;
+    let fresh = crm.account("Fresh").await;
+    let call = flowman.next().await;
+    assert_eq!(call.about(), (fresh, "created".into()));
+    call.accept(4);
+
+    // Обычное условие действует и при удалении; поле родителя — того же объекта и той же пачки — берётся из базы.
+    set(only("parent_id.name", "eq", json!("A7"))).await;
+    let child = crm.ok("dana", "POST", "records/account", Some(json!({ "name": "Child", "parent_id": acme }))).await["id"].as_str().unwrap().to_string();
+    flowman.next().await.accept(5);
+    crm.batch(vec![json!({ "id": child, "phone": "7" }), json!({ "id": acme, "phone": "7" })]).await;
+    let call = flowman.next().await;
+    assert_eq!(call.about(), (child.clone(), "changed".into()));
+    call.accept(6);
+    crm.ok("dana", "DELETE", &format!("records/account/{child}"), None).await;
+    let call = flowman.next().await;
+    assert_eq!(call.about(), (child, "deleted".into()));
+    call.accept(7);
+
+    // «Я» — тот, кто менял запись.
+    set(only("owner_id", "me", Value::Null)).await;
+    crm.ok("root", "PATCH", &format!("records/account/{acme}"), Some(json!({ "owner_id": crm.ids["dana"] }))).await;
+    crm.phone(&acme, "8").await;
+    let call = flowman.next().await;
+    assert_eq!((&call.body["user_id"], call.about().0), (&json!(crm.ids["dana"]), acme));
+    call.accept(8);
+    crm.until("SELECT bool_and(status = 'done') FROM crm.flow_delivery").await;
+    assert!(flowman.is_quiet());
+}
+
+/// Условие изменили или убрали, пока событие ждало; не проверить его — неудача, и Retry проверяет снова.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_condition_is_checked_when_the_event_is_sent(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let forms = flowman.forms();
+    let flow = |condition: Value| forms.flow(json!({ "condition": condition }));
+    let path = crm.flow("account", flow(only("phone", "eq", json!("1")))).await;
+    let acme = crm.account("Acme").await;
+    crm.ok("root", "PUT", &path, Some(flow(Value::Null))).await;
+    let worker = Worker::new(&db);
+    let call = flowman.next().await;
+    assert_eq!(call.about().0, acme, "there is no condition any more");
+    call.accept(1);
+    crm.status(&acme, "done").await;
+    drop(worker);
+
+    crm.ok("root", "PUT", &path, Some(flow(only("phone", "eq", json!("1"))))).await;
+    let ids = crm.batch(vec![json!({ "name": "B", "phone": "1" }), json!({ "name": "C", "phone": "2" })]).await;
+    crm.sql(r#"UPDATE crm.flow_subscription SET condition = '{"conditions": [{"field": "no_such", "op": "eq", "value": "x"}]}'"#).await;
+    let _worker = Worker::new(&db);
+    crm.until("SELECT count(*) = 2 FROM crm.flow_delivery WHERE status = 'failed'").await;
+    let failed = crm.rows(&path).await[0].clone();
+    assert_eq!((&failed["error"], &failed["attempts"], &failed["call_id"]), (&json!("the condition of the flow cannot be checked: correct it and retry"), &json!(0), &Value::Null));
+    crm.ok("root", "PUT", &path, Some(flow(only("phone", "eq", json!("1"))))).await;
+    crm.ok("root", "POST", &format!("{path}/deliveries/{}/retry", failed["id"].as_str().unwrap()), None).await;
+    assert_eq!(crm.ok("root", "POST", &format!("{path}/retry-failed"), None).await["retried"], 1);
+    let call = flowman.next().await;
+    assert_eq!(call.records(), [ids[0].clone()]);
+    call.accept(2);
+    crm.until("SELECT count(*) = 2 AND bool_and(status = 'done') FROM crm.flow_delivery").await;
+
+    // Записи больше нет: от неё не остаётся ничего.
+    drop(_worker);
+    crm.phone(&ids[0], "1").await;
+    crm.sql(r#"UPDATE crm.flow_subscription SET condition = '{"conditions": [{"field": "no_such", "op": "eq", "value": "x"}]}'"#).await;
+    crm.ok("dana", "DELETE", &format!("records/account/{}", ids[0]), None).await;
+    crm.transaction("root", &format!("SELECT crm.purge_record('{}')", ids[0])).await;
+    crm.until("SELECT bool_or(record_gone AND unchecked IS NOT NULL) FROM crm.flow_delivery").await;
+    let _worker = Worker::new(&db);
+    crm.until("SELECT count(*) > 0 AND bool_and(payload = '{}' AND payload_before IS NULL AND unchecked IS NULL)
+                 FROM crm.flow_delivery WHERE record_gone AND status = 'failed'").await;
+}
+
+/// До сохранения условие — по значениям, которые вот-вот запишутся, вместе с тем, что поставил прежний флоу.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_condition_picks_the_records_before_a_save(db: PgPool) {
+    let mut crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let forms = flowman.forms();
+    crm.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "due", "type": "date", "label": "Due" }))).await;
+    crm.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "both", "type": "formula", "label": "Both", "formula": { "expression": "name & phone", "result": "text" } }))).await;
+    crm.connect(&flowman.url).await;
+    crm.before(&flowman, json!({ "label": "a", "flow_id": 1, "condition": only("phone", "empty", Value::Null) })).await;
+    let second = crm.before(&flowman, json!({ "label": "b", "flow_id": 2, "condition": only("both", "eq", json!("A1one")) })).await;
+    let saving = crm.start_batch((0..3).map(|n| json!({ "name": format!("A{n}"), "phone": if n == 0 { Some("0") } else { None } })).collect(), true);
+    let call = flowman.next().await;
+    let names = |call: &Call| call.body["records"].as_array().unwrap().iter().map(|r| r["record"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((call.path.as_str(), names(&call)), ("/mycrm/flows/1/decisions", vec!["A1".into(), "A2".into()]));
+    call.decide(json!([{ "index": 0, "set": { "phone": "one" } }]));
+    let call = flowman.next().await;
+    assert_eq!((call.path.as_str(), names(&call)), ("/mycrm/flows/2/decisions", vec!["A1".into()]));
+    call.decide(json!([{ "index": 0, "set": { "phone": "two" } }]));
+    let (status, answer) = saving.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!((crm.count("name = 'A1' AND phone = 'two'").await, crm.count("name = 'A2' AND phone IS NULL").await), (1, 1));
+    let a1 = answer["results"][1]["id"].as_str().unwrap().to_string();
+
+    // «Изменилось» и «сегодня» — как у правил проверки: день — в поясе того, кто сохраняет.
+    let set = async |crm: &Crm, condition: Value, on_failure: &str| {
+        let body = json!({ "kind": "before", "label": "b", "events": ["created", "changed", "deleted"], "flow_id": 2, "condition": condition, "on_failure": on_failure });
+        crm.ok("root", "PUT", &second, Some(forms.chosen(body))).await
+    };
+    set(&crm, json!({ "conditions": [{ "field": "website", "op": "changed" }, { "field": "due", "op": "eq", "value": "today" }] }), "refuse").await;
+    let today: String = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'Pacific/Kiritimati')::date::text").fetch_one(&db).await.unwrap();
+    crm.transaction("dana", &format!("UPDATE crm.account SET due = '{today}' WHERE id = '{a1}'")).await;
+    let patch = |crm: &Crm, body: Value| crm.start("PATCH", &format!("records/account/{a1}"), Some(body));
+    crm.zone = "Pacific/Pago_Pago";
+    assert!(patch(&crm, json!({ "website": "x" })).await.unwrap().0.is_success());
+    crm.zone = "Pacific/Kiritimati";
+    assert!(patch(&crm, json!({ "website": "x", "phone": "3" })).await.unwrap().0.is_success(), "the website is the same");
+    let saving = patch(&crm, json!({ "website": "y" }));
+    flowman.next().await.decide(json!([{ "index": 0, "reject": "Not today" }]));
+    assert_eq!(problem(&saving.await.unwrap().1).2, "Not today");
+
+    // Условие, которого не проверить, — сбой, как и у самого флоу.
+    let broken = r#"UPDATE crm.flow_subscription SET condition = '{"conditions": [{"field": "no_such", "op": "eq", "value": "x"}]}' WHERE label = 'b'"#;
+    crm.sql(broken).await;
+    let (_, answer) = patch(&crm, json!({ "website": "z" })).await.unwrap();
+    assert_eq!(problem(&answer), ("trigger_failed", None, "the condition of flow \"b\" cannot be checked"));
+    crm.sql("UPDATE crm.flow_subscription SET on_failure = 'skip' WHERE label = 'b'").await;
+    assert!(patch(&crm, json!({ "website": "z" })).await.unwrap().0.is_success());
+
+    // Удаление — тоже по условию.
+    set(&crm, only("website", "eq", json!("other")), "refuse").await;
+    crm.ok("dana", "DELETE", &format!("records/account/{a1}"), None).await;
+    assert!(flowman.is_quiet());
+}
+
+/// Условие проверяют при сохранении подписки, а то, что оно называет, не удалить.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_condition_is_set_up_like_a_rule(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let flowman = Flowman::new().await;
+    for name in ["mood", "depth"] {
+        crm.ok("root", "POST", "objects/account/fields", Some(json!({ "name": name, "type": "integer", "label": name }))).await;
+    }
+    let refused = async |body: Value| {
+        let (_, answer) = crm.call("root", "POST", "objects/account/flows", Some(body)).await;
+        let (code, field, _) = problem(&answer);
+        (code.to_string(), field.map(str::to_string))
+    };
+    for (condition, code, field) in [
+        (json!({}), "invalid_filter", "condition"),
+        (json!([]), "invalid_filter", "condition"),
+        (json!({ "conditions": [] }), "validation_failed", "condition"),
+        (json!({ "conditions": [], "logic": null }), "invalid_filter", "condition"),
+        (only("no_such", "eq", json!("1")), "unknown_field", "no_such"),
+        (only("parent_id.no_such", "eq", json!("1")), "unknown_field", "parent_id.no_such"),
+        (only("mood", "eq", json!("many")), "invalid_filter", "mood"),
+        (only("mood", "contains", json!("1")), "invalid_filter", "mood"),
+        (only("$record", "needs_approval", Value::Null), "invalid_filter", "condition"),
+        (only("$record", "invoiced", Value::Null), "invalid_filter", "condition"),
+    ] {
+        assert_eq!(refused(flowman.flow(json!({ "condition": condition }))).await, (code.into(), Some(field.into())), "{condition}");
+    }
+    let standard = crm.role("Standard User").await;
+    let button = flowman.button(&[&standard], json!({ "condition": only("mood", "eq", json!(1)) }));
+    assert_eq!(refused(button).await, ("validation_failed".into(), Some("condition".into())));
+
+    let condition = json!({ "conditions": [{ "field": "mood", "op": "gt", "value": 1 }, { "field": "parent_id.depth", "op": "empty" }], "expression": "1 OR 2" });
+    let flow = crm.flow("account", flowman.flow(json!({ "label": "Moody", "condition": condition }))).await;
+    for name in ["mood", "depth"] {
+        let usage = crm.ok("root", "GET", &format!("objects/account/fields/{name}/usage"), None).await;
+        assert!(usage.to_string().contains(r#"flow \"Moody\" uses it"#), "{usage}");
+        assert!(!crm.call("root", "DELETE", &format!("objects/account/fields/{name}"), None).await.0.is_success());
+    }
+    crm.ok("root", "PUT", &flow, Some(flowman.flow(json!({ "condition": null })))).await;
+    for name in ["mood", "depth"] {
+        crm.ok("root", "DELETE", &format!("objects/account/fields/{name}"), None).await;
+    }
+
+    // Атрибут продукта — тоже.
+    crm.sql("ALTER TABLE crm.flow_subscription DISABLE TRIGGER names_attributes").await;
+    let named = r#"UPDATE crm.flow_subscription SET label = 'Red', condition = '{"conditions": [{"field": "quote_line_id.attr.color", "op": "eq", "value": "red"}]}'"#;
+    crm.sql(named).await;
+    let users: Vec<String> = sqlx::query_scalar("SELECT crm.attribute_users('color')").fetch_one(&db).await.unwrap();
+    assert_eq!(users, ["flow \"Red\""]);
 }

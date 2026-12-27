@@ -8,7 +8,8 @@
 
 ALTER TABLE crm.flow_delivery
     ADD COLUMN call_id        uuid,
-    ADD COLUMN payload_before jsonb;
+    ADD COLUMN payload_before jsonb,
+    ADD COLUMN unchecked      jsonb;
 
 -- Уже отправленные ушли под своим номером, и Flowman помнит его.
 UPDATE crm.flow_delivery SET call_id = id WHERE attempts > 0;
@@ -19,11 +20,21 @@ ALTER TABLE crm.flow_delivery
 COMMENT ON COLUMN crm.flow_delivery.call_id IS 'Вызов флоу, в котором ушла доставка: id тела и ключ повтора; NULL — ещё не отправляли.';
 COMMENT ON COLUMN crm.flow_delivery.payload_before IS 'Значения sent_fields до первой правки транзакции, которую подписка заметила.';
 
+COMMENT ON COLUMN crm.flow_delivery.unchecked IS
+    'Условие подписки ещё не проверено: {"record", "old", "zone"} — вся запись, её прежние значения и часовой пояс. Стирается при проверке, наружу не уходит.';
+
 CREATE INDEX flow_delivery_call_idx ON crm.flow_delivery (call_id, number) WHERE call_id IS NOT NULL;
 -- Кто уйдёт вместе с первой доставкой транзакции: сколько бы их ни было, читаются первые двести.
 CREATE INDEX flow_delivery_together_idx ON crm.flow_delivery (subscription_id, xid, event, number) WHERE status = 'pending' AND call_id IS NULL;
 
--- Как в 0092, и прежние значения.
+ALTER TABLE crm.flow_subscription
+    ADD COLUMN condition jsonb
+        CONSTRAINT flow_subscription_condition_check CHECK (jsonb_typeof(condition -> 'conditions') IS NOT DISTINCT FROM 'array' OR condition IS NULL),
+    ADD CONSTRAINT flow_subscription_button_condition_check CHECK (kind <> 'button' OR condition IS NULL);
+COMMENT ON COLUMN crm.flow_subscription.condition IS 'Каким записям нужен флоу: условия правил проверки; NULL — всем.';
+
+-- Как в 0092, и прежние значения. Условие подписки проверяет сервер (server/src/flow_worker.rs), а здесь для него остаётся вся
+-- запись: сохранение без условий ничего лишнего не пишет.
 CREATE OR REPLACE FUNCTION crm.tg_flow_event() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -45,7 +56,7 @@ DECLARE
 BEGIN
     -- Прежние доставки этой транзакции — отдельным подзапросом (OFFSET 0): вместе с подпиской на пустой таблице выбирался бы
     -- индекс списка, и заливка тысяч записей шла бы минутами. Время — потому, что в базе из копии номера транзакций идут заново.
-    FOR s IN SELECT x.id, x.events, x.watched_fields, x.sent_fields, d.id AS delivery_id, d.was, d.changed
+    FOR s IN SELECT x.id, x.events, x.watched_fields, x.sent_fields, x.condition IS NOT NULL AS has_condition, d.id AS delivery_id, d.was, d.changed
                FROM crm.flow_subscription x
                LEFT JOIN (SELECT id, subscription_id, was, changed FROM crm.flow_delivery
                            WHERE record_id = NEW.id AND xid = pg_current_xact_id() AND created_date = now() OFFSET 0) d
@@ -77,14 +88,16 @@ BEGIN
             UPDATE crm.flow_delivery
                SET event = v_event, status = CASE WHEN v_event IS NULL THEN 'skipped' ELSE 'pending' END,
                    changed = v_union, user_id = v_user,
-                   payload = CASE WHEN NEW.is_deleted AND OLD.is_deleted THEN payload ELSE v_payload END
+                   payload = CASE WHEN NEW.is_deleted AND OLD.is_deleted THEN payload ELSE v_payload END,
+                   unchecked = CASE WHEN NEW.is_deleted AND OLD.is_deleted THEN unchecked ELSE unchecked || jsonb_build_object('record', v_new) END
              WHERE id = s.delivery_id;
         ELSE
             -- Каким было до первой правки, которую подписка заметила; следующие правки этого не меняют.
             v_before := CASE WHEN v_old IS NOT NULL THEN (SELECT coalesce(jsonb_object_agg(f, v_old -> f), '{}') FROM unnest(s.sent_fields) f) END;
             -- Подписку, которую сейчас удаляют, дождаться: иначе внешний ключ отказал бы самому сохранению.
-            INSERT INTO crm.flow_delivery (subscription_id, object_rel, record_id, event, was, changed, payload, payload_before, user_id, status)
-            SELECT x.id, TG_RELID, NEW.id, v_event, v_was, v_union, v_payload, v_before, v_user,
+            INSERT INTO crm.flow_delivery (subscription_id, object_rel, record_id, event, was, changed, payload, payload_before, unchecked, user_id, status)
+            SELECT x.id, TG_RELID, NEW.id, v_event, v_was, v_union, v_payload, v_before,
+                   CASE WHEN s.has_condition THEN jsonb_build_object('record', v_new, 'old', v_old, 'zone', current_setting('crm.time_zone', true)) END, v_user,
                    CASE WHEN v_event IS NULL THEN 'skipped' ELSE 'pending' END
               FROM crm.flow_subscription x WHERE x.id = s.id FOR KEY SHARE;
         END IF;
@@ -147,3 +160,134 @@ ALTER TABLE crm.flow_subscription
 COMMENT ON COLUMN crm.flow_subscription.kind IS
     'events — флоу запускают события записей, before — его ответа ждёт само сохранение, button — кнопка на карточке.';
 COMMENT ON COLUMN crm.flow_subscription.on_failure IS 'Флоу до сохранения не ответил или ответил не то: refuse — не сохранять, skip — сохранить без него.';
+
+-- ---------------------------------------------------------------------------
+-- Поля и атрибуты, которые называет условие, не удалить: field_blockers — как в 0088, attribute_users — как в 0052.
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION crm.field_blockers(p_object regclass, p_column text) RETURNS text[]
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    f          crm.field;
+    v_blockers text[] := '{}';
+BEGIN
+    SELECT * INTO f FROM crm.field WHERE object_rel = p_object AND column_name = p_column;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'field %.% not found', p_object, p_column;
+    END IF;
+    IF f.is_system THEN
+        RETURN ARRAY['it is a system field'];
+    ELSIF NOT f.is_custom THEN
+        RETURN ARRAY['it is a standard field'];
+    END IF;
+
+    SELECT v_blockers || coalesce(array_agg(
+               format('roll-up summary field "%s" of %s is calculated from it', rf.label, o.label)
+               ORDER BY o.label, rf.label), '{}')
+      INTO v_blockers
+      FROM crm.rollup ru
+      JOIN crm.field rf ON rf.object_rel = ru.object_rel AND rf.column_name = ru.column_name
+      JOIN crm.object_type o ON o.rel = ru.object_rel
+     WHERE ru.child_rel = p_object AND p_column IN (ru.summarized_column, ru.relationship_column);
+
+    SELECT v_blockers || coalesce(array_agg(
+               format('formula field "%s" of %s uses it', ff.label, o.label) ORDER BY o.label, ff.label), '{}')
+      INTO v_blockers
+      FROM (SELECT DISTINCT object_rel, column_name FROM crm.formula_reference
+             WHERE used_rel = p_object AND used_column = p_column) fr
+      JOIN crm.field ff ON ff.object_rel = fr.object_rel AND ff.column_name = fr.column_name
+      JOIN crm.object_type o ON o.rel = fr.object_rel;
+
+    SELECT v_blockers || coalesce(array_agg(format('picklist "%s" depends on it', d.label) ORDER BY d.label), '{}')
+      INTO v_blockers
+      FROM crm.field d
+     WHERE d.object_rel = p_object AND d.controlling_field = p_column;
+
+    -- Условие по самому полю, по полю за ним (если это ссылка) или по нему через
+    -- ссылку другого объекта; либо сообщение показывается у этого поля.
+    SELECT v_blockers || coalesce(array_agg(
+               format('validation rule "%s" of %s uses it', r.label, o.label) ORDER BY o.label, lower(r.label)), '{}')
+      INTO v_blockers
+      FROM crm.validation_rule r
+      JOIN crm.object_type o ON o.rel = r.object_rel
+     WHERE (r.object_rel = p_object AND r.error_field = p_column)
+        OR EXISTS (SELECT 1
+                     FROM crm.field_paths(p_object, p_column) p,
+                          jsonb_array_elements(r.condition -> 'conditions') AS e (c)
+                    WHERE p.view_rel = r.object_rel
+                      AND crm.path_matches(e.c ->> 'field', p.exact, p.prefix));
+
+    -- Правило цены называет поле в условии, таблице или формуле.
+    SELECT v_blockers || coalesce(array_agg(format('price rule "%s" uses it', r.label) ORDER BY lower(r.label)), '{}')
+      INTO v_blockers
+      FROM crm.price_rule r
+     WHERE EXISTS (SELECT 1 FROM crm.price_rule_field u
+                    WHERE u.rule_id = r.id AND u.used_rel = p_object AND u.used_column = p_column);
+
+    SELECT v_blockers || coalesce(array_agg(format('price procedure "%s" uses it', r.label) ORDER BY lower(r.label)), '{}')
+      INTO v_blockers
+      FROM crm.price_procedure r
+     WHERE EXISTS (SELECT 1 FROM crm.price_procedure_field u
+                    WHERE u.procedure_id = r.id AND u.used_rel = p_object AND u.used_column = p_column);
+
+    SELECT v_blockers || coalesce(array_agg(format('configuration rule "%s" uses it', r.label) ORDER BY lower(r.label)), '{}')
+      INTO v_blockers
+      FROM crm.config_rule r
+     WHERE EXISTS (SELECT 1 FROM crm.config_rule_field u
+                    WHERE u.rule_id = r.id AND u.used_rel = p_object AND u.used_column = p_column);
+
+    SELECT v_blockers || coalesce(array_agg(format('approval process "%s" of %s uses it', a.label, o.label)
+                                            ORDER BY o.label, lower(a.label)), '{}')
+      INTO v_blockers
+      FROM crm.approval_process a JOIN crm.object_type o ON o.rel = a.object_rel
+     WHERE EXISTS (SELECT 1 FROM crm.approval_process_field u
+                    WHERE u.process_id = a.id AND u.used_rel = p_object AND u.used_column = p_column);
+
+    SELECT v_blockers || coalesce(array_agg(format('activity type "%s" uses it', k.label) ORDER BY lower(k.label)), '{}')
+      INTO v_blockers
+      FROM crm.activity_kind k
+     WHERE k.object_rel = p_object AND p_column = ANY (crm.activity_kind_fields(k));
+
+    SELECT v_blockers || coalesce(array_agg(format('flow "%s" uses it', s.label) ORDER BY lower(s.label)), '{}')
+      INTO v_blockers
+      FROM crm.flow_subscription s
+     WHERE (s.object_rel = p_object AND p_column = ANY (s.watched_fields || s.sent_fields))
+        OR EXISTS (SELECT 1
+                     FROM crm.field_paths(p_object, p_column) p,
+                          jsonb_array_elements(s.condition -> 'conditions') AS e (c)
+                    WHERE p.view_rel = s.object_rel
+                      AND crm.path_matches(e.c ->> 'field', p.exact, p.prefix));
+
+    IF p_column = 'owner_id' AND f.references_rel = 'crm.app_user'::regclass
+       AND EXISTS (SELECT 1 FROM crm.object_type WHERE rel = p_object AND sharing = 'private') THEN
+        v_blockers := v_blockers || 'records of other users are private, and that needs an owner'::text;
+    ELSIF p_column = 'owner_id' AND f.references_rel = 'crm.app_user'::regclass
+       AND EXISTS (SELECT 1 FROM crm.object_type
+                    WHERE rel = p_object AND (sharing = 'related' OR record_visibility OR NOT manager_access)) THEN
+        v_blockers := v_blockers || 'access to records of other users is limited, and that needs an owner'::text;
+    END IF;
+    IF p_column = 'visibility' AND EXISTS (SELECT 1 FROM crm.object_type WHERE rel = p_object AND record_visibility) THEN
+        v_blockers := v_blockers || 'it limits who sees each record: turn record visibility off first'::text;
+    END IF;
+    RETURN v_blockers;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION crm.attribute_users(p_code text) RETURNS text[]
+LANGUAGE sql STABLE AS $$
+    SELECT coalesce(array_agg(u.name ORDER BY u.name), '{}')
+      FROM (SELECT format('price rule "%s"', label) AS name, crm.json_words(jsonb_build_array(condition, value, counts)) AS body FROM crm.price_rule
+            UNION ALL SELECT format('configuration rule "%s"', label), crm.json_words(jsonb_build_array(condition, counts, action)) FROM crm.config_rule
+            UNION ALL SELECT format('price procedure "%s"', label), crm.json_words(jsonb_build_array(condition, steps)) FROM crm.price_procedure
+            UNION ALL SELECT format('validation rule "%s"', label), crm.json_words(condition) FROM crm.validation_rule
+            UNION ALL SELECT format('flow "%s"', label), crm.json_words(condition) FROM crm.flow_subscription
+            UNION ALL SELECT format('approval process "%s"', label), crm.json_words(jsonb_build_array(condition, levels)) FROM crm.approval_process
+            UNION ALL SELECT format('formula field "%s"', f.label), x.expression
+                        FROM crm.formula x JOIN crm.field f ON f.object_rel = x.object_rel AND f.column_name = x.column_name
+            UNION ALL SELECT CASE WHEN v.owner_id IS NULL THEN format('list view "%s"', v.label) ELSE 'a personal list view' END,
+                             crm.json_words(to_jsonb(v) - 'label') FROM crm.list_view v) u
+     WHERE u.body ~ ('\mattr\.' || p_code || '\M')
+$$;
+
+CREATE TRIGGER names_attributes BEFORE INSERT OR UPDATE OF condition ON crm.flow_subscription
+    FOR EACH ROW WHEN (NEW.condition IS NOT NULL) EXECUTE FUNCTION crm.tg_names_attributes();

@@ -11,15 +11,22 @@ use std::time::Duration;
 use flowman_client::{Called, Error, Note, Settings};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use serde_json::Value;
 use serde_json::value::RawValue;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{Acquire, AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 use tokio::task::{Id, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::access::Access;
 use crate::action_plans::{listen, woken};
+use crate::auth::CurrentUser;
+use crate::error::ApiError;
+use crate::filter::Moment;
+use crate::flow_condition;
 use crate::flowman::Link;
 use crate::flows::webhook;
+use crate::meta::load_object;
 
 /// Сюда пишут триггер `_a_flow_event` и нажатие кнопки.
 pub(crate) const CHANNEL: &str = "crm_flows";
@@ -28,6 +35,8 @@ const TICK: Duration = Duration::from_secs(15);
 const CLEANING: Duration = Duration::from_secs(3600);
 const AFTER_FAILURE: Duration = Duration::from_secs(5);
 const BLOCKED: Duration = Duration::from_secs(1);
+/// Сколько раз по [`MAX_RECORDS`] записей проверяют условия за один заход: всё это время стоят другие работники.
+const CHECKS: usize = 10;
 /// Записей в одном вызове.
 const MAX_RECORDS: i64 = 200;
 /// Байт в записях одного вызова; запись больше этого идёт одна.
@@ -40,6 +49,7 @@ pub const GRACE: Duration = Duration::from_secs(5);
 pub(crate) const NOT_ACCEPTED: &str = "the flow answers with its output: set respond: accepted";
 /// Срок вышел раньше, чем кто-нибудь ответил.
 pub(crate) const OUT_OF_TIME: &str = "Flowman could not be reached in time";
+pub(crate) const NOT_CHECKED: &str = "the condition of the flow cannot be checked: correct it and retry";
 
 /// Вызов в аренде: доставки одной транзакции, подписки, события и пользователя. Без `Debug`: в нём адрес и секрет.
 struct Taken {
@@ -103,6 +113,8 @@ struct Lead {
     user_id: String,
     created_date: String,
     number: i64,
+    /// Условие подписки ещё не проверено.
+    is_unchecked: bool,
 }
 
 /// Вызовы в пути: номер вызова и номер попытки.
@@ -297,8 +309,17 @@ async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Transaction<
     .await?;
     let mut taken = Vec::new();
     let mut set_aside: Vec<String> = Vec::new();
+    let mut checks = CHECKS;
     while taken.len() < free {
         let Some(lead) = next(&mut tx, &set_aside).await? else { break };
+        if lead.is_unchecked {
+            if checks == 0 {
+                // Остальное — следующим заходом: этот и так долго держит очередь.
+                return Ok((tx, taken, Duration::ZERO));
+            }
+            sift(&mut tx, &lead, &mut checks).await?;
+            continue;
+        }
         if !gather(&mut tx, &lead).await? {
             set_aside.push(lead.call);
             continue;
@@ -330,7 +351,7 @@ async fn next(conn: &mut PgConnection, set_aside: &[String]) -> Result<Option<Le
     // Повтор вызова начинает первая из его доставок, и только когда свободны все: шлют тот же состав.
     let sql = format!(
         "SELECT coalesce(w.call_id, gen_random_uuid())::text AS call, w.call_id IS NOT NULL AS is_repeat, w.series_from IS NULL AS starts_series,
-                s.id::text AS subscription, w.xid::text, w.event, w.user_id::text, w.created_date::text, w.number
+                s.id::text AS subscription, w.xid::text, w.event, w.user_id::text, w.created_date::text, w.number, w.unchecked IS NOT NULL AS is_unchecked
            FROM crm.flow_subscription s
           CROSS JOIN LATERAL (SELECT count(DISTINCT o.call_id) AS n FROM crm.flow_delivery o WHERE o.subscription_id = s.id AND o.status = 'sending') busy
           -- Предел — постоянный: по нему очередь из тысяч доставок читается с начала, а не вся. OFFSET 0 — чтобы и повторяемый
@@ -355,6 +376,110 @@ async fn next(conn: &mut PgConnection, set_aside: &[String]) -> Result<Option<Le
     sqlx::query_as(AssertSqlSafe(sql)).bind(set_aside).fetch_optional(conn).await
 }
 
+/// Проверяет условие подписки у доставок этой транзакции по порядку, пока не наберётся на вызов: неподходящие удаляет, у
+/// подошедших стирает запись. `checks` — сколько проверок ещё можно.
+async fn sift(conn: &mut PgConnection, lead: &Lead, checks: &mut usize) -> Result<(), sqlx::Error> {
+    let (condition, object): (Option<Value>, String) = sqlx::query_as(
+        "SELECT s.condition, c.relname::text FROM crm.flow_subscription s JOIN pg_class c ON c.oid = s.object_rel WHERE s.id = $1::uuid",
+    )
+    .bind(&lead.subscription)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut matched = 0;
+    while *checks > 0 && matched < MAX_RECORDS as usize {
+        *checks -= 1;
+        let (ids, records, old, zone): (Vec<String>, String, String, Option<String>) = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH found AS MATERIALIZED (
+                SELECT d.id, d.number, d.unchecked FROM crm.flow_delivery d
+                 WHERE d.subscription_id = $1::uuid AND d.xid = $2::text::xid8 AND d.event = $3 AND d.user_id = $4 AND d.created_date = $5::timestamptz
+                   AND d.number >= $6 AND d.status = 'pending' AND d.call_id IS NULL AND d.unchecked IS NOT NULL
+                 ORDER BY d.number LIMIT {MAX_RECORDS} FOR UPDATE SKIP LOCKED),
+             measured AS (SELECT *, row_number() OVER w AS place, sum(octet_length(unchecked::text)) OVER w AS size FROM found WINDOW w AS (ORDER BY number))
+             SELECT coalesce(array_agg(id::text ORDER BY number), '{{}}'), coalesce(jsonb_agg(unchecked -> 'record' ORDER BY number), '[]')::text,
+                    coalesce(jsonb_agg(CASE WHEN $3 = 'changed' THEN unchecked -> 'old' ELSE 'null' END ORDER BY number), '[]')::text, min(unchecked ->> 'zone')
+               FROM measured WHERE place = 1 OR size <= {MAX_BYTES}"
+        )))
+        .bind(&lead.subscription)
+        .bind(&lead.xid)
+        .bind(&lead.event)
+        .bind(&lead.user_id)
+        .bind(&lead.created_date)
+        .bind(lead.number)
+        .fetch_one(&mut *conn)
+        .await?;
+        if ids.is_empty() {
+            break;
+        }
+        // Условие тем временем убрали — подходят все.
+        let matching = match &condition {
+            Some(condition) => check(conn, lead, &object, condition, zone.as_deref(), records, old).await?,
+            None => Some(vec![true; ids.len()]),
+        };
+        let Some(matching) = matching else {
+            // Которая из записей виновата, не важно: дело в самом условии. Его поправят, и Retry проверит снова — пока есть запись.
+            sqlx::query(
+                "UPDATE crm.flow_delivery
+                    SET status = 'failed', error = $2, finished_date = now(), payload = CASE WHEN record_gone THEN '{}' ELSE payload END,
+                        payload_before = CASE WHEN NOT record_gone THEN payload_before END, unchecked = CASE WHEN NOT record_gone THEN unchecked END
+                  WHERE id = ANY ($1::text[]::uuid[])",
+            )
+            .bind(&ids)
+            .bind(NOT_CHECKED)
+            .execute(&mut *conn)
+            .await?;
+            continue;
+        };
+        let (yes, no): (Vec<_>, Vec<_>) = ids.into_iter().zip(matching).partition(|(_, matches)| *matches);
+        matched += yes.len();
+        let ids = |list: Vec<(String, bool)>| list.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        sqlx::query("DELETE FROM crm.flow_delivery WHERE id = ANY ($1::text[]::uuid[])").bind(ids(no)).execute(&mut *conn).await?;
+        sqlx::query("UPDATE crm.flow_delivery SET unchecked = NULL WHERE id = ANY ($1::text[]::uuid[])").bind(ids(yes)).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Каким записям подходит условие; `None` — его не проверить.
+async fn check(
+    conn: &mut PgConnection,
+    lead: &Lead,
+    object: &str,
+    condition: &Value,
+    zone: Option<&str>,
+    records: String,
+    old: String,
+) -> Result<Option<Vec<bool>>, sqlx::Error> {
+    let moment = match lead.event.as_str() {
+        "deleted" => Moment::Delete,
+        "restored" => Moment::Restore,
+        _ => Moment::Save,
+    };
+    let zone = zone.filter(|zone| !zone.is_empty()).unwrap_or("UTC");
+    let mut savepoint = conn.begin().await?;
+    let checked = async {
+        // «Я» и «сегодня» в условиях — того, кто менял запись.
+        sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true)")
+            .bind(&lead.user_id)
+            .bind(zone)
+            .execute(&mut *savepoint)
+            .await?;
+        let obj = load_object(&mut savepoint, object).await?;
+        let access = Access::load(&mut savepoint, &CurrentUser { id: lead.user_id.clone(), is_admin: true }).await?;
+        flow_condition::matching(&mut savepoint, &access, &obj, condition, moment, zone, records, old).await
+    };
+    let checked: Result<Vec<bool>, ApiError> = checked.await;
+    match checked {
+        Ok(matching) => {
+            savepoint.commit().await?;
+            Ok(Some(matching))
+        }
+        Err(error) => {
+            tracing::warn!("flow {}: its condition cannot be checked ({})", lead.subscription, error.code);
+            savepoint.rollback().await?;
+            Ok(None)
+        }
+    }
+}
+
 /// Запись вызова: то, что уйдёт в `records`, без номера.
 const RECORD: &str = "jsonb_build_object('record_id', d.record_id, 'changed', CASE WHEN d.event = 'changed' THEN d.changed ELSE '{}' END,
                                          'record', d.payload, 'old', CASE WHEN d.event = 'changed' THEN d.payload_before END)";
@@ -376,7 +501,7 @@ async fn gather(conn: &mut PgConnection, lead: &Lead) -> Result<bool, sqlx::Erro
             SELECT d.id, d.number, octet_length({RECORD}::text) AS size
               FROM crm.flow_delivery d
              WHERE d.subscription_id = $2::uuid AND d.xid = $3::text::xid8 AND d.event = $4 AND d.user_id = $5 AND d.created_date = $6::timestamptz
-               AND d.number >= $7 AND d.status = 'pending' AND d.call_id IS NULL AND d.next_try_at <= now() AND {}
+               AND d.number >= $7 AND d.status = 'pending' AND d.call_id IS NULL AND d.unchecked IS NULL AND d.next_try_at <= now() AND {}
              ORDER BY d.number
              LIMIT {MAX_RECORDS}
                FOR UPDATE SKIP LOCKED)
