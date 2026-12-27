@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 
@@ -30,7 +30,7 @@ const MAX_TEMPLATES: i64 = 50;
 
 const TEMPLATE_JSON: &str = "jsonb_build_object(
     'id', t.id, 'label', t.label, 'document', t.document, 'is_default', t.is_default, 'seller', t.seller, 'terms', t.terms, 'body', t.body,
-    'email_subject', t.email_subject, 'email_body', t.email_body,
+    'email_subject', t.email_subject, 'email_body', t.email_body, 'reminders', t.reminders,
     'has_logo', t.logo IS NOT NULL, 'last_modified_date', t.last_modified_date,
     'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = t.last_modified_by_id))";
 
@@ -81,7 +81,20 @@ pub struct TemplateBody {
     email_subject: String,
     #[serde(default)]
     email_body: String,
+    /// Напоминания о долге (`docs/reminders.md`), по одному на ступень; пусто — стандартные.
+    #[serde(default)]
+    reminders: Reminders,
 }
+
+/// Письмо ступени.
+#[derive(Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Wording {
+    pub subject: String,
+    pub body: String,
+}
+
+pub type Reminders = [Wording; 3];
 
 /// `GET /api/quote-templates` — шаблоны, первым — тот, которым печатают обычно. Их имена видит каждый, кто печатает квоты,
 /// остальное — администратор; ему же — `standard`, текст стандартного вида.
@@ -134,6 +147,18 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
     if body.email_subject.contains(['\r', '\n']) {
         return Err(ApiError::bad_request("invalid_body", "the subject is one line").with_field("email_subject"));
     }
+    for (n, letter) in body.reminders.iter().enumerate() {
+        for (part, value, most) in [("subject", &letter.subject, 200), ("body", &letter.body, 10_000)] {
+            let wrong = |text: String| Err(ApiError::bad_request("invalid_body", text).with_field(format!("reminder_{}_{part}", n + 1)));
+            if value.chars().count() > most {
+                return wrong(format!("at most {most} characters"));
+            }
+            if part == "subject" && value.contains(['\r', '\n']) {
+                return wrong("the subject is one line".to_string());
+            }
+        }
+    }
+    let reminders = body.reminders.clone().map(|letter| Wording { subject: letter.subject.trim().to_string(), body: letter.body.trim().to_string() });
     let label = body.label.trim();
     if label.is_empty() {
         return Err(ApiError::bad_request("invalid_body", "enter the name of the template").with_field("label"));
@@ -158,13 +183,13 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
     }
     let sql = match id {
         None => {
-            "INSERT INTO crm.quote_template (label, is_default, seller, terms, body, last_modified_by_id, document, email_subject, email_body)
-             VALUES ($1, $2, $3, $4, $5, $6, $8, $9, $10) RETURNING id::text, $7::text"
+            "INSERT INTO crm.quote_template (label, is_default, seller, terms, body, last_modified_by_id, document, email_subject, email_body, reminders)
+             VALUES ($1, $2, $3, $4, $5, $6, $8, $9, $10, $11) RETURNING id::text, $7::text"
         }
         Some(_) => {
             "UPDATE crm.quote_template
                 SET label = $1, is_default = $2, seller = $3, terms = $4, body = $5, last_modified_by_id = $6, last_modified_date = now(),
-                    email_subject = $9, email_body = $10
+                    email_subject = $9, email_body = $10, reminders = $11
               WHERE id::text = $7 AND document = $8 RETURNING id::text, $7::text"
         }
     };
@@ -179,6 +204,7 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
         .bind(body.document.name())
         .bind(body.email_subject.trim())
         .bind(body.email_body.trim())
+        .bind(sqlx::types::Json(reminders))
         .fetch_one(&mut *conn)
         .await?;
     read(conn, &id).await
@@ -266,7 +292,7 @@ pub async fn put_logo(
 // ---------------------------------------------------------------------------
 
 /// Чем печатать.
-#[derive(sqlx::FromRow, Default)]
+#[derive(sqlx::FromRow, Default, Clone)]
 pub struct Template {
     /// Нет у несохранённого: переводить его ещё нечему.
     id: Option<String>,
@@ -276,6 +302,7 @@ pub struct Template {
     logo: Option<Vec<u8>>,
     pub email_subject: String,
     pub email_body: String,
+    pub reminders: sqlx::types::Json<Reminders>,
 }
 
 impl Template {
@@ -287,7 +314,7 @@ impl Template {
 
 /// Шаблон `id`, без него — обычный.
 pub async fn template(conn: &mut PgConnection, document: Document, id: Option<&str>) -> Result<Template, ApiError> {
-    let found = sqlx::query_as("SELECT id::text, seller, terms, body, logo, email_subject, email_body FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
+    let found = sqlx::query_as("SELECT id::text, seller, terms, body, logo, email_subject, email_body, reminders FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
         .bind(id)
         .bind(document.name())
         .fetch_optional(conn)
@@ -345,6 +372,10 @@ pub async fn translated(
         template.seller = language.template(id, "seller", &template.seller);
         template.email_subject = language.template(id, "email_subject", &template.email_subject);
         template.email_body = language.template(id, "email_body", &template.email_body);
+        for (n, letter) in template.reminders.0.iter_mut().enumerate() {
+            letter.subject = language.template(id, &format!("reminder_{}_subject", n + 1), &letter.subject);
+            letter.body = language.template(id, &format!("reminder_{}_body", n + 1), &letter.body);
+        }
     }
     language.describe(conn, &mut data).await?;
     Ok(data)

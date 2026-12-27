@@ -448,5 +448,8 @@
  "Invoice Email": "E-mail do faktur",
  "Emailed On": "Wysłano e-mailem",
  "Accounting Export": "Eksport do księgowości",
- "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Ta płatność została już wyeksportowana do księgowości. Zapytaj administratora, jak ją poprawić, aby dane w CRM i księgowości były zgodne."
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Ta płatność została już wyeksportowana do księgowości. Zapytaj administratora, jak ją poprawić, aby dane w CRM i księgowości były zgodne.",
+ "Do Not Remind Until": "Nie przypominaj do",
+ "Reason Not to Remind": "Powód wstrzymania przypomnień",
+ "Reminded On": "Data przypomnienia"
 }

@@ -1130,5 +1130,14 @@
  "this invoice has been emailed since you opened this form: see the letters below before you send it again": "fakturaen er sendt etter at du åpnet skjemaet: se brevene nedenfor før du sender den på nytt",
  "to export for accounting, you need the right to change all invoices and all payments": "for å eksportere til regnskapet må du ha rett til å endre alle fakturaer og alle betalinger",
  "this invoice is being emailed right now: wait until it is known how that ended": "fakturaen er i ferd med å bli sendt: vent til resultatet er kjent",
- "your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it": "rollene dine viser deg ikke hele fakturaen, og kunden ville fått den uten det som er skjult: be en kollega som ser hele fakturaen, om å sende den"
+ "your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it": "rollene dine viser deg ikke hele fakturaen, og kunden ville fått den uten det som er skjult: be en kollega som ser hele fakturaen, om å sende den",
+ "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "en e-post kan påminne om høyst {MAX_INVOICES} fakturaer: send en til om resten",
+ "a reminder is the first, the second or the last one: 1, 2 or 3": "en påminnelse er den første, den andre eller den siste: 1, 2 eller 3",
+ "a reminder to this account is being sent right now: wait until it is known how that ended": "en påminnelse til denne kunden er i ferd med å bli sendt: vent til det er klart hvordan det gikk",
+ "choose the invoices to remind of, each of them once": "velg fakturaene det skal påminnes om, hver bare én gang",
+ "the documents of these invoices are too big for one letter: choose fewer": "dokumentene til disse fakturaene er for store for én e-post: velg færre",
+ "the reminder was not sent: {problem}": "påminnelsen ble ikke sendt: {problem}",
+ "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "disse fakturaene er endret siden du åpnet siden: en er betalt, satt på pause eller har en annen restsaldo. Se gjennom e-posten igjen før du sender den",
+ "this account has been reminded since you opened this page: see the letters below before you send another one": "denne kunden er blitt påminnet siden du åpnet siden: se e-postene nedenfor før du sender en til",
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "for å se hvem som ligger etter med betalingen, må du kunne se kunden, beløpene og forfallsdatoen på fakturaer"
 }

@@ -1130,5 +1130,14 @@
  "this invoice has been emailed since you opened this form: see the letters below before you send it again": "siz bu formu açtıktan sonra fatura e-postayla gönderildi: yeniden göndermeden önce aşağıdaki e-postalara bakın",
  "to export for accounting, you need the right to change all invoices and all payments": "muhasebe için aktarım yapmak üzere tüm faturaları ve tüm ödemeleri değiştirme hakkınız olmalı",
  "this invoice is being emailed right now: wait until it is known how that ended": "bu fatura şu anda gönderiliyor: sonucun belli olmasını bekleyin",
- "your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it": "rolleriniz size faturanın tamamını göstermiyor; müşteri faturayı gizli bilgiler olmadan alırdı: göndermesini faturanın tamamını gören bir iş arkadaşınızdan isteyin"
+ "your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it": "rolleriniz size faturanın tamamını göstermiyor; müşteri faturayı gizli bilgiler olmadan alırdı: göndermesini faturanın tamamını gören bir iş arkadaşınızdan isteyin",
+ "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "bir ileti en çok {MAX_INVOICES} fatura için hatırlatma yapar: kalanlar için bir ileti daha gönderin",
+ "a reminder is the first, the second or the last one: 1, 2 or 3": "hatırlatma birinci, ikinci veya sonuncudur: 1, 2 ya da 3",
+ "a reminder to this account is being sent right now: wait until it is known how that ended": "bu müşteriye şu anda bir hatırlatma gönderiliyor: sonucu belli olana kadar bekleyin",
+ "choose the invoices to remind of, each of them once": "hatırlatılacak faturaları seçin, her birini bir kez",
+ "the documents of these invoices are too big for one letter: choose fewer": "bu faturaların belgeleri tek ileti için fazla büyük: daha az fatura seçin",
+ "the reminder was not sent: {problem}": "hatırlatma gönderilmedi: {problem}",
+ "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "bu faturalar siz sayfayı açtığınızdan beri değişti: biri ödendi, duraklatıldı veya kalan tutarı farklı. Göndermeden önce iletiye yeniden bakın",
+ "this account has been reminded since you opened this page: see the letters below before you send another one": "siz sayfayı açtıktan sonra bu müşteriye hatırlatma yapıldı: bir tane daha göndermeden önce aşağıdaki iletilere bakın",
+ "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "ödemesi gecikenleri görmek için faturaların müşterisini, tutarlarını ve vade tarihini görebilmeniz gerekir"
 }

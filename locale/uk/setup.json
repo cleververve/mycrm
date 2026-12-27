@@ -427,5 +427,8 @@
  "Invoice Email": "E-mail для рахунків",
  "Emailed On": "Надіслано поштою",
  "Accounting Export": "Вивантаження для бухгалтерії",
- "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Цей платіж уже вивантажено для бухгалтерії. Запитайте адміністратора, як його виправити, щоб дані в CRM і бухгалтерії збігалися."
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Цей платіж уже вивантажено для бухгалтерії. Запитайте адміністратора, як його виправити, щоб дані в CRM і бухгалтерії збігалися.",
+ "Do Not Remind Until": "Не нагадувати до",
+ "Reason Not to Remind": "Чому не нагадувати",
+ "Reminded On": "Нагадано"
 }

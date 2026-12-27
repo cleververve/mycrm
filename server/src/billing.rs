@@ -231,7 +231,7 @@ pub async fn apply_credit(
 // Клиент: сколько должен и что впереди
 // ---------------------------------------------------------------------------
 
-/// `GET /api/accounts/{id}/billing` → `{"on_hold", "balances", "upcoming", "awaiting"}`: долг по валютам, счета на год вперёд и
+/// `GET /api/accounts/{id}/billing` → `{"on_hold", "balances", "upcoming", "awaiting", "may_remind"}`: долг по валютам, счета на год вперёд и
 /// разовое, которое выставят по исполнении. Чего пользователь не видит в самих записях, того нет.
 pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
@@ -271,7 +271,7 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
         access.row_condition(SUBSCRIPTION_OBJECT, Action::Read),
         access.row_condition(ORDER_OBJECT, Action::Read)
     );
-    let answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
+    let mut answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)
         .bind(&id)
         .bind(!access.field_hidden(ACCOUNT_OBJECT, "is_billing_on_hold"))
@@ -280,6 +280,7 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
         .bind(open(crate::orders::LINE_OBJECT, "total_price"))
         .fetch_one(&mut *tx)
         .await?;
+    answer["may_remind"] = json!(crate::reminders::may_remind(&access));
     Ok(Json(answer))
 }
 

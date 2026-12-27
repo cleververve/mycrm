@@ -2475,6 +2475,51 @@ fieldset.events > label {
   margin-top: 6px;
 }
 
+.quote-template .fields > :is(h2, .hint) {
+  grid-column: 1 / -1;
+}
+
+.reminder .record-number {
+  white-space: nowrap;
+}
+
+.reminder form > .card {
+  margin-bottom: 14px;
+}
+
+.reminder-text > .field + .field {
+  margin-top: 10px;
+}
+
+.reminder-text {
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.reminder-text > legend {
+  padding: 0;
+  font-weight: 600;
+}
+
+:is(.overdue-list, .reminder) .card {
+  overflow-x: auto;
+}
+
+:is(.overdue-list, .reminder) :is(td, th).number {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.reminder tr.not-chosen {
+  color: var(--text-muted);
+}
+
+.reminder-step {
+  max-width: 320px;
+}
+
 .sent-emails {
   margin: 0;
   padding: 0;

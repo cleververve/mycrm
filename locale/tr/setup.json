@@ -423,5 +423,8 @@
  "Invoice Email": "Fatura E-postası",
  "Emailed On": "E-postayla Gönderilme",
  "Accounting Export": "Muhasebe Aktarımı",
- "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Bu ödeme muhasebe için zaten aktarıldı. CRM ile muhasebenin aynı kalması için nasıl düzeltileceğini bir yöneticiye sorun."
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Bu ödeme muhasebe için zaten aktarıldı. CRM ile muhasebenin aynı kalması için nasıl düzeltileceğini bir yöneticiye sorun.",
+ "Do Not Remind Until": "Şu tarihe kadar hatırlatma",
+ "Reason Not to Remind": "Hatırlatmama nedeni",
+ "Reminded On": "Hatırlatma tarihi"
 }

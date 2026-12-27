@@ -428,5 +428,8 @@
  "Invoice Email": "E-mail для счетов",
  "Emailed On": "Отправлено по почте",
  "Accounting Export": "Выгрузка для бухгалтерии",
- "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Этот платёж уже выгружен для бухгалтерии. Спросите администратора, как его исправить, чтобы данные в CRM и бухгалтерии совпадали."
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Этот платёж уже выгружен для бухгалтерии. Спросите администратора, как его исправить, чтобы данные в CRM и бухгалтерии совпадали.",
+ "Do Not Remind Until": "Не напоминать до",
+ "Reason Not to Remind": "Почему не напоминать",
+ "Reminded On": "Напомнили"
 }

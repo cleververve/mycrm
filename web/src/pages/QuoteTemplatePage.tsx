@@ -6,15 +6,15 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync, useUnloadWarning } from '../hooks';
 import { rich, t } from '../lib/i18n';
-import { INVOICE_OBJECT } from '../lib/invoices';
+import { INVOICE_OBJECT, reminderSteps } from '../lib/invoices';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
 
 const NEW = 'new';
 const MAX_LOGO = 1024 * 1024;
-const EMPTY: QuoteTemplateInput = { document: 'quote', label: '', is_default: false, seller: '', terms: '', body: null, email_subject: '', email_body: '' };
+const EMPTY: QuoteTemplateInput = { document: 'quote', label: '', is_default: false, seller: '', terms: '', body: null, email_subject: '', email_body: '', reminders: [1, 2, 3].map(() => ({ subject: '', body: '' })) };
 
-const inputOf = ({ document, label, is_default, seller, terms, body, email_subject, email_body }: QuoteTemplate): QuoteTemplateInput =>
-  ({ document, label, is_default, seller, terms, body, email_subject, email_body });
+const inputOf = ({ document, label, is_default, seller, terms, body, email_subject, email_body, reminders }: QuoteTemplate): QuoteTemplateInput =>
+  ({ document, label, is_default, seller, terms, body, email_subject, email_body, reminders });
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 /** Шаблон документа квоты или счёта (`docs/quote-pdf.md`). */
@@ -242,6 +242,32 @@ function TemplateForm({ loaded, standard }: FormProps) {
                 {t('CRM fills in {places}.', { places: '{number}, {total}, {balance}, {due_date}, {account}, {reference}, {company}' })}
               </div>
             </div>
+          </section>
+        )}
+        {draft.document === 'invoice' && (
+          <section className="card fields">
+            <h2>{t('Payment reminders')}</h2>
+            <p className="hint">
+              {t('The letters about overdue invoices, one for each step; whoever sends them can still change them. Empty: the standard text in the language of the customer.')}{' '}
+              {t('CRM fills in {places}.', { places: '{invoices}, {total}, {account}, {company}' })}
+            </p>
+            {draft.reminders.map((letter, n) => {
+              const change = (part: Partial<typeof letter>) => patch({ reminders: draft.reminders.map((one, i) => (i === n ? { ...one, ...part } : one)) });
+              const name = `reminder_${n + 1}`;
+              return (
+                <fieldset key={name} className="reminder-text">
+                  <legend>{reminderSteps()[n]}</legend>
+                  <div className="field">
+                    <label htmlFor={`${name}_subject`}>{t('Subject', {}, 'email')}</label>
+                    <input id={`${name}_subject`} type="text" maxLength={200} value={letter.subject} aria-invalid={field === `${name}_subject`} onChange={(e) => change({ subject: e.target.value })} />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`${name}_body`}>{t('Text', {}, 'email')}</label>
+                    <textarea id={`${name}_body`} rows={6} maxLength={10000} value={letter.body} aria-invalid={field === `${name}_body`} onChange={(e) => change({ body: e.target.value })} />
+                  </div>
+                </fieldset>
+              );
+            })}
           </section>
         )}
         <section className="card">

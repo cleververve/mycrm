@@ -40,6 +40,8 @@ import { QuoteLines } from './pages/QuoteLines';
 import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
 import { RecycleBin } from './pages/RecycleBin';
+import { OverduePage } from './pages/OverduePage';
+import { ReminderPage } from './pages/ReminderPage';
 import { ReportPage } from './pages/ReportPage';
 import { Reports } from './pages/Reports';
 import { RulePage } from './pages/RulePage';
@@ -86,6 +88,8 @@ const router = createBrowserRouter(
         <Route path="price-procedures" element={<PriceProcedures />} />
         <Route path="price-procedures/:id" element={<PriceProcedurePage />} />
       </Route>
+      <Route path="overdue" element={<OverduePage />} />
+      <Route path="overdue/:id" element={<ReminderPage />} />
       <Route path="accounting-export" element={<AccountingExportPage />} />
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
