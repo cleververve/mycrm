@@ -943,6 +943,13 @@ master-detail, сводные поля, стандартные объекты п
 - [ ] Очередь живёт на странице: закрыли её — остальные письма не уйдут, и их отправляют заново.
 - [ ] Счета без адреса снимаются со страницы (Do not email) по одному, а не отмеченными вместе.
 
+## MC-86 — Подписка действует сегодня
+
+Остаток ревью: R20261224-97.
+
+- [x] Формула **In Effect Today** у подписки: продлённая подписка в отчёте считается один раз, отменённая — до дня отмены (миграция 0101).
+- [ ] Количество и цена «на сегодня», когда изменение вступит позже: у подписки они сразу новые, прежние — только в истории изменений.
+
 ## MC-75 — Панель над списком записей
 
 Просьба пользователя (2026-12-27): кнопок над списком много, и **New** стоит далеко от поиска.
@@ -1983,7 +1990,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Move `wait_for_lock` to a shared module and commit only after the wait is seen.
 - Effort: S
 
-### [R20261224-97] Make the subscription status follow its dates, or offer a "current" filter
+### [R20261224-97] Make the subscription status follow its dates, or offer a "current" filter [RESOLVED as of 2026-12-27]
+- Status: done, MC-86: формула `is_in_effect` (In Effect Today)
 - Severity: P4
 - Area: functional
 - Location: migrations/0063_quote_discounts.sql:582-587; migrations/0046_subscriptions.sql:33, 474; web/src/lib/subscriptions.ts:37

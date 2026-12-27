@@ -390,11 +390,11 @@ async fn migration_0063_adds_steps_to_procedures(db: PgPool) {
     ]);
 }
 
-/// Формулы, заведённые миграциями (0042, 0076): их SQL — тот же, что собрал бы сервер.
+/// Формулы, заведённые миграциями (0042, 0076, 0101): их SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn formulas_of_migrations_are_what_the_server_compiles(db: PgPool) {
     let mut conn = db.acquire().await.unwrap();
-    for (object, field) in [("pricebook_entry", "on_sale"), ("invoice", "is_overdue")] {
+    for (object, field) in [("pricebook_entry", "on_sale"), ("invoice", "is_overdue"), ("subscription", "is_in_effect")] {
         let (expression, sql): (String, String) =
             sqlx::query_as("SELECT expression, sql FROM crm.formula WHERE column_name = $1").bind(field).fetch_one(&mut *conn).await.unwrap();
         let compiled = mycrm_server::formula::compile(&mut conn, object, &expression, "checkbox", None).await.unwrap();

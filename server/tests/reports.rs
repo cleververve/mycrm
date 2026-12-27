@@ -1437,3 +1437,34 @@ async fn a_stage_says_what_it_means_for_the_forecast(db: PgPool) {
     assert_eq!(u.refused("root", "PUT", categories, Some(json!([{ "value": "Pipeline" }]))).await, ("validation_failed".into(), json!("forecast_category")));
     assert_eq!(u.refused("root", "PATCH", &record, Some(json!({ "expected_revenue": 5 }))).await.0, "read_only_field");
 }
+
+/// Действует ли подписка сегодня: продлённая считается один раз, хотя Status у обеих — Active; отмена — со своего дня.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn subscriptions_in_effect_today_are_counted_once(db: PgPool) {
+    let u = Crm::new(&db, &["root", "sue"]).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    // Количество — своя степень двойки: по сумме видно, что вошло.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); SET LOCAL crm.system_update = 'on';
+         INSERT INTO crm.subscription (account_id, currency, unit_price, period_total, billing_period, quantity, status, start_date, end_date, cancelled_on)
+         SELECT '{account}', 'EUR', 1, 1, 'Month', x.quantity, x.status, d + x.a, d + x.b, d + x.c
+           FROM (SELECT (now() AT TIME ZONE 'UTC')::date AS d) t,
+                (VALUES (1, 'Active', -400, -36, NULL), (2, 'Active', -35, 330, NULL), (4, 'Active', 5, 300, NULL), (8, 'Active', -9, NULL, NULL),
+                        (16, 'Active', -9, 0, NULL), (32, 'Active', 0, 9, NULL), (64, 'Cancelled', -9, 90, 0), (128, 'Cancelled', -9, 90, 3)) AS x (quantity, status, a, b, c); COMMIT"
+    ))).execute(&db).await.unwrap();
+    let seats = |field: &str, value: Value| {
+        json!({ "object": "subscription", "chart": "number", "measure": { "function": "sum", "field": "quantity" },
+                "filter": { "conditions": [{ "field": field, "op": "eq", "value": value }] } })
+    };
+    let sum = async |definition: Value| u.run("root", definition).await["total"]["value"].as_str().unwrap().parse::<f64>().unwrap();
+    assert_eq!(sum(seats("status", json!("Active"))).await, 63.0);
+    assert_eq!(sum(seats("is_in_effect", json!(true))).await, f64::from(2 + 8 + 16 + 32 + 128));
+
+    // Готовой роли поле открыла миграция; закрывают его, как любое другое.
+    u.run("sue", seats("is_in_effect", json!(true))).await;
+    let see = |fields: Value| u.role("sue", json!({ "account": { "read": true }, "subscription": { "read": true } }), json!({ "subscription": fields }));
+    see(json!({ "quantity": "read", "is_in_effect": "read" })).await;
+    assert_eq!(u.run("sue", seats("is_in_effect", json!(true))).await["total"]["count"], 5);
+    see(json!({ "quantity": "read" })).await;
+    assert_eq!(u.refused("sue", "POST", "reports/run", Some(seats("is_in_effect", json!(true)))).await.0, "unknown_field");
+}
