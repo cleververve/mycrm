@@ -890,6 +890,15 @@ master-detail, сводные поля, стандартные объекты п
   программ чтения с экрана.
 - [x] То же в узком окне, на доске и во всех языках.
 
+## MC-79 — Закреплённые пакеты и проверки на GitHub
+
+- [x] Страница CRM собирается из закреплённых коммитов `datagrid` и `charts` (`web/pinned-packages.json`), а не из соседних рабочих папок (`-11`).
+- [x] Проверки на push в `main` и pull request (`.github/workflows/ci.yml`, `docs/ci.md`): миграции, скрипты, словари, CLI; с токеном — сервер и
+  клиент (`-12`).
+- [ ] Завести секрет `CRM_PACKAGES_TOKEN` — пользователь, по шагам из `docs/ci.md`: до этого сервер и клиент на GitHub пропускаются с предупреждением.
+- [ ] `clippy` в проверки не входит: у сервера больше 180 замечаний, почти все — `result_large_err` о размере `ApiError`; у CLI одно.
+- [ ] `tests/rollup_concurrency_test.sh` по-прежнему запускают руками.
+
 ## MC-74 — Флоу до и после сохранения, списком записей
 
 Флоу во Flowman работает как триггер объекта: получает все записи пачки разом, до сохранения меняет их поля или отклоняет, после — узнаёт о событии
@@ -1042,7 +1051,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Collapse the navigation behind a "Menu" button with `aria-expanded` below 720 px; as a stopgap use `.shell { height: auto; min-height: 100% }`.
 - Effort: M
 
-### [R20261224-11] Pin `datagrid` and `charts` so that a commit can be rebuilt
+### [R20261224-11] Pin `datagrid` and `charts` so that a commit can be rebuilt [RESOLVED as of 2026-12-27]
+- Status: done, MC-79: `web/pinned-packages.json` holds both SHAs; `release.py` and CI build the client from those commits
 - Severity: P2
 - Area: devops
 - Location: web/package.json:14-15; web/package-lock.json:40-41, 71-73, 466-473; web/vite.config.ts:6-7, 21
@@ -1052,6 +1062,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-12] Add a first CI pipeline
+- Status: partly, MC-79: `.github/workflows/ci.yml` is written; the server and client jobs are skipped until the secret `CRM_PACKAGES_TOKEN` exists; clippy and `tests/rollup_concurrency_test.sh` are not in it
 - Severity: P2
 - Area: devops
 - Location: architectural: whole repository (no CI configuration is tracked)

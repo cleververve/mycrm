@@ -140,7 +140,8 @@ description: Куда и как встраивать новую функцию m
 - Сохранение дашборда берёт отчёты `FOR KEY SHARE` до плиток: иначе 40P01 с удалением отчёта (почему — глобальный
   `rust-postgres-gotchas`; тест — `a_dashboard_waits_for_the_deletion_of_its_report`).
 - Ссылка на чужое, ставшая недоступной, не должна запрещать сохранить остальное: стоявшую в записи оставлять, новую отвергать.
-- График — `web/src/components/ReportChart.tsx`; пакет берётся из `../charts/dist`: после правки пакета — `npm run build` в нём.
+- График — `web/src/components/ReportChart.tsx`; пакет берётся из `../charts/dist`: после правки пакета — `npm run build` в нём, а в CRM
+  она попадёт с новым SHA в `web/pinned-packages.json` (`docs/ci.md`).
 
 ## Вход, HTTPS и страница (MC-55, MC-56; `docs/security.md`, `docs/https.md`)
 
