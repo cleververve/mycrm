@@ -175,16 +175,15 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
         >
           {visibility}
         </button>
-        {open && (
-          <VisibilityConditions
-            id={`visibility-l:${key}`}
-            fields={fields}
-            value={item.visibility}
-            names={names}
-            onNames={onNames}
-            onChange={(next) => patch({ visibility: next })}
-          />
-        )}
+        <VisibilityConditions
+          open={open}
+          id={`visibility-l:${key}`}
+          fields={fields}
+          value={item.visibility}
+          names={names}
+          onNames={onNames}
+          onChange={(next) => patch({ visibility: next })}
+        />
       </div>
     </div>
   );

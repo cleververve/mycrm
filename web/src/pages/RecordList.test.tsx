@@ -147,8 +147,9 @@ const exportQueries = () => queries().filter((q) => q.limit === 500);
 function open(path: string, views: ListView[]) {
   mocks.describe.mockImplementation(async (name: string) => (name === 'account' ? ACCOUNT : CONTACT));
   mocks.listViews.mockResolvedValue(views);
-  const router = createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }], { initialEntries: [path] });
+  const router = createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }, { path: '*', element: null }], { initialEntries: [path] });
   render(<RouterProvider router={router} />);
+  return router;
 }
 
 /** Страница отрисовала записи, полученные запросом. */
@@ -193,7 +194,7 @@ describe('RecordList: the saved view is named in list requests', () => {
 
   it('keeps the menu closed while an export runs', async () => {
     let finish = (_: RecordListData) => {};
-    open('/o/contact', []);
+    const router = open('/o/contact', []);
     await listShown();
     mocks.listRecords.mockReturnValueOnce(new Promise<RecordListData>((resolve) => (finish = resolve)));
     const button = screen.getByRole('button', { name: 'Export and import' });
@@ -209,6 +210,10 @@ describe('RecordList: the saved view is named in list requests', () => {
     expect(screen.queryByRole('menu')).toBeNull();
     finish(RECORDS);
     await screen.findByRole('button', { name: 'Export and import' });
+    // Пробел открывает и ссылку.
+    fireEvent.click(button);
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Import' }), { key: ' ' });
+    await waitFor(() => expect(router.state.location.pathname).toBe('/o/contact/import'));
   });
 
   it('exports the view chosen in the address', async () => {

@@ -38,14 +38,16 @@ interface Props {
   fields: FieldMeta[];
   /** Условия на момент открытия; дальше редактор ведёт их сам. */
   value: ListFilter | null;
+  /** С чего продолжить вместо `value`: строки, которые закрыли недописанными. */
+  draft?: FilterModel;
   /** Названия записей, выбранных в условиях по ссылкам. */
   names: NameMap;
   onNames: (names: NameMap) => void;
   /**
    * Готовые условия после каждой правки; `null` — их нет. `unfinished` — номер первой строки, где поле выбрано, а
-   * годного значения нет: в готовые условия она не вошла.
+   * годного значения нет: в готовые условия она не вошла. `model` — все строки, для `draft`.
    */
-  onChange: (filter: ListFilter | null, unfinished: number | null) => void;
+  onChange: (filter: ListFilter | null, unfinished: number | null, model: FilterModel) => void;
   /** Операции поля; по умолчанию — те же, что в фильтре списка. */
   operators?: OperatorsOf;
   /** Что значит отсутствие условий. */
@@ -70,6 +72,7 @@ export function ConditionsEditor({
   id,
   fields,
   value,
+  draft,
   names,
   onNames,
   onChange,
@@ -79,6 +82,7 @@ export function ConditionsEditor({
   customLogic = true,
 }: Props) {
   const [model, setModel] = useState<FilterModel>(() => {
+    if (draft) return draft;
     const saved = toModel(value ?? NO_FILTER);
     // Открытый без условий редактор сразу предлагает первое.
     return saved.items.length > 0 ? saved : { ...saved, items: [{ ...BLANK, id: 1 }] };
@@ -93,7 +97,7 @@ export function ConditionsEditor({
     const [same, other] = moved.delta < 0 ? [up, down] : [down, up];
     (same?.disabled ? other : same)?.focus();
   }, [moved]);
-  const [nextId, setNextId] = useState(model.items.length + 1);
+  const [nextId, setNextId] = useState(() => Math.max(0, ...model.items.map((item) => Number(item.id))) + 1);
   const candidates = fields.filter((f) => operatorsOf(f).length > 0);
 
   const change = (next: FilterModel) => {
@@ -101,8 +105,8 @@ export function ConditionsEditor({
     // Условия здесь никто не выполняет при сохранении, так что негодное число не всплыло бы никогда.
     const numbered = withNumbers(next, fields);
     const filter = toFilter(numbered, fields);
-    const draft = numbered.items.findIndex((item) => item.field !== '' && toCondition(item) === null);
-    onChange(filter.conditions.length > 0 ? filter : null, draft === -1 ? null : draft + 1);
+    const row = numbered.items.findIndex((item) => item.field !== '' && toCondition(item) === null);
+    onChange(filter.conditions.length > 0 ? filter : null, row === -1 ? null : row + 1, next);
   };
   const replace = (item: FilterItem, next: FilterItem) =>
     change({ ...model, items: model.items.map((i) => (i === item ? next : i)) });

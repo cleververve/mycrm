@@ -2,7 +2,7 @@
 // Проводка обзора «Manual sharing» в настройке объекта (MC-18): он есть у объекта с полем владельца,
 // не дочернего, и получает имя, подпись и настройку доступа объекта. Сервер подменён на уровне
 // модуля `../api`.
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -102,6 +102,7 @@ async function open(describe: ObjectDescribe) {
   render(<RouterProvider router={router} />);
   // Раздел настройки доступа — рядом с ним обзор.
   await screen.findByRole('heading', { name: 'Records of other users' });
+  return router;
 }
 
 beforeEach(installDomStubs);
@@ -181,6 +182,43 @@ describe('SetupObject: access to records of other users', () => {
     fireEvent.click(save());
     expect(await screen.findByText(/except those visible to the owner only/)).toBeTruthy();
     expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { record_visibility: true });
+    // Что ещё открывается и что остаётся закрытым.
+    fireEvent.click(radio(/^Read only/));
+    fireEvent.click(box(/^Managers/));
+    expect(screen.getByText(/^After saving/).textContent).toBe(
+      "After saving, everyone will see all Invoice records. Records with limited visibility stay closed. After saving, managers will have the owner's access to Invoice records of their subordinates.",
+    );
+  });
+
+  it('forgets the choice once it is saved: a setting changed by a colleague later is not put back', async () => {
+    await open(invoice('private'));
+    fireEvent.click(radio(/^Read and edit/));
+    mocks.setSharing.mockResolvedValueOnce(invoice('read_write'));
+    fireEvent.click(save());
+    await vi.waitFor(() => expect(closingWarns()).toBe(false));
+    // Свежее описание пришло с ответом на другое сохранение: доступ тем временем закрыли.
+    mocks.setSharing.mockResolvedValueOnce(invoice('private'));
+    fireEvent.click(box(/^Managers/));
+    fireEvent.click(save());
+    await vi.waitFor(() => expect(radio(/^Private/).checked).toBe(true));
+    expect(save().disabled).toBe(true);
+    fireEvent.click(box(/^Managers/));
+    mocks.setSharing.mockResolvedValueOnce(invoice('private'));
+    fireEvent.click(save());
+    await vi.waitFor(() => expect(mocks.setSharing).toHaveBeenCalledTimes(3));
+    expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { manager_access: false });
+  });
+
+  it('asks before the choice is lost, and does not take it to another object', async () => {
+    const router = await open(invoice('private'));
+    fireEvent.click(radio(/^Read and edit/));
+    mocks.describe.mockResolvedValue({ ...invoice('private'), name: 'line' });
+    await act(() => router.navigate('/setup/line'));
+    expect(router.state.location.pathname).toBe('/setup/invoice');
+    fireEvent.click(screen.getByRole('button', { name: 'Leave' }));
+    await vi.waitFor(() => expect(mocks.describe).toHaveBeenLastCalledWith('line', expect.anything()));
+    await vi.waitFor(() => expect(radio(/^Private/).checked).toBe(true));
+    expect(save().disabled).toBe(true);
   });
 
   it('shows why closed records cannot be opened all at once', async () => {

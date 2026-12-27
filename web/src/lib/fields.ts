@@ -235,7 +235,8 @@ const emptyChoice = (field: FieldMeta): FormValue => (field.type === 'multipickl
 /**
  * Умолчания пиклистов новой записи — по тому же правилу, что на сервере (`server/src/picklists.rs`): управляющий раньше
  * зависимых, на одном уровне — по имени. Умолчание, которого не пускает зависимость самого поля или уже заполненного
- * поля, зависимого от него, не ставится.
+ * поля, зависимого от него, не ставится. Поля, закрытые ролью, заполнит сервер: в форму они не попадают, но зависимые
+ * от них считаются с их умолчаниями.
  */
 function withPicklistDefaults(describe: ObjectDescribe, start: FormValues, preset: FormValues): FormValues {
   const byName = new Map(describe.fields.map((f) => [f.name, f]));
@@ -245,14 +246,17 @@ function withPicklistDefaults(describe: ObjectDescribe, start: FormValues, prese
     for (let up = byName.get(field.controlling_field ?? ''); up && count < byName.size; up = byName.get(up.controlling_field ?? '')) count += 1;
     return count;
   };
-  const candidates = editableFields(describe)
-    .filter((f) => isPicklist(f) && preset[f.name] === undefined)
+  const candidates = describe.fields
+    .filter((f) => isPicklist(f) && (f.read_only || f.name in start) && preset[f.name] === undefined)
     .map((field) => ({ field, depth: depth(field) }))
     .sort((a, b) => a.depth - b.depth || (a.field.name < b.field.name ? -1 : 1));
   const chosen = (value: FormValue | undefined) => (Array.isArray(value) ? value : typeof value === 'string' && value !== '' ? [value] : []);
-  let values = start;
+  const closed = describe.fields.filter((f) => f.read_only && f.type === 'checkbox');
+  let values = { ...start, ...Object.fromEntries(closed.map((f) => [f.name, defaultFormValue(f)])) };
   for (const { field } of candidates) {
-    const next = { ...values, [field.name]: defaultFormValue(field) };
+    const value = defaultFormValue(field);
+    if (chosen(value).length === 0) continue;
+    const next = { ...values, [field.name]: value };
     const touched = describe.fields.filter((f) => isPicklist(f) && (f === field || f.controlling_field === field.name));
     const holds = touched.every((f) => {
       const allowed = allowedPicklistValues(f, next, describe.fields).map((v) => v.value);
@@ -260,7 +264,7 @@ function withPicklistDefaults(describe: ObjectDescribe, start: FormValues, prese
     });
     if (holds) values = next;
   }
-  return values;
+  return Object.fromEntries(Object.keys(start).map((name) => [name, values[name]!]));
 }
 
 function sameValue(a: unknown, b: unknown): boolean {

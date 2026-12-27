@@ -68,6 +68,11 @@ export function IconMenu({ label, icon, children, buttonRef, busy = null }: Icon
             if (event.key === 'Escape') close();
             // Tab уходит из меню дальше по странице, меню закрывается.
             if (event.key === 'Tab') setOpen(false);
+            // Кнопку пробел нажимает сам, ссылку — нет.
+            if (event.key === ' ' && event.target instanceof HTMLAnchorElement) {
+              event.preventDefault();
+              event.target.click();
+            }
             if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
               event.preventDefault();
               const all = items();

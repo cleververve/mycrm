@@ -81,16 +81,15 @@ export function TimelineEditor({ block, describe, childObjects, fields, names, o
         >
           {visibility}
         </button>
-        {open && (
-          <VisibilityConditions
-            id="visibility-timeline"
-            fields={fields}
-            value={block.visibility}
-            names={names}
-            onNames={onNames}
-            onChange={(next) => patch({ visibility: next })}
-          />
-        )}
+        <VisibilityConditions
+          open={open}
+          id="visibility-timeline"
+          fields={fields}
+          value={block.visibility}
+          names={names}
+          onNames={onNames}
+          onChange={(next) => patch({ visibility: next })}
+        />
       </div>
     </div>
   );

@@ -50,6 +50,7 @@ export function LetterFields({ letter: { to, subject, body }, draft, field, rows
         {draft.contacts.length > 0 && (
           <AddSelect
             label={t('Add a contact')}
+            pending={t('Add this contact first, or choose none.')}
             onAdd={(email) => {
               if (!to.toLowerCase().split(/[,;\s]+/).includes(email.toLowerCase())) onChange({ to: to.trim() === '' ? email : `${to.trim().replace(/[,;]$/, '')}, ${email}` });
             }}

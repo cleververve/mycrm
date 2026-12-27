@@ -370,8 +370,8 @@
  "Everyone in {name}": "Alle i {name}",
  "Everyone sees all records; only the owner and their managers change them.": "Alle ser alle poster; bare eieren og lederne kan endre dem.",
  "Everyone sees and changes all records.": "Alle ser og endrer alle poster.",
- "After saving, everyone will see all {object} records.": "Etter lagring ser alle alle poster av typen {object}.",
- "After saving, everyone will see and change all {object} records.": "Etter lagring ser og endrer alle alle poster av typen {object}.",
+ "After saving, everyone will see all {object} records.": "Etter lagring kan alle se samtlige poster av typen {object}.",
+ "After saving, everyone will see and change all {object} records.": "Etter lagring kan alle se og endre alle poster av typen {object}.",
  "After saving, whoever sees a related record will also see its {object} records.": "Etter lagring ser alle som ser en relatert post, også dens poster av typen {object}.",
  "Everyone sees this dashboard": "Alle ser dette dashbordet",
  "Everyone sees this report": "Alle ser denne rapporten",
@@ -2832,5 +2832,8 @@
  "{count, plural, one {# of them on pause} other {# of them on pause}}": "{count, plural, one {av dem # på pause} other {av dem # på pause}}",
  "{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}": "{count, plural, one {PDF av # faktura er vedlagt.} other {PDF av # fakturaer er vedlagt.}}",
  "{step} (next)": "{step} (neste)",
- "Export and import": "Eksport og import"
+ "Export and import": "Eksport og import",
+ "Records with limited visibility stay closed.": "Poster med begrenset synlighet forblir lukket.",
+ "After saving, managers will have the owner's access to {object} records of their subordinates.": "Etter lagring får ledere eierens tilgang til sine underordnedes poster av typen {object}.",
+ "Add this contact first, or choose none.": "Legg til denne kontakten først, eller fjern valget."
 }

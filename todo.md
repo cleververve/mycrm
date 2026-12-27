@@ -1192,7 +1192,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-29] Refuse to save a validation rule with an unfinished condition [RESOLVED as of 2026-12-27]
-- Status: done, MC-76: an unfinished condition stops the save of a validation rule, and an unfinished visibility condition stops the save of a record form or home page (`VisibilityConditions`)
+- Status: done, MC-76: an unfinished condition stops the save of a validation rule, and an unfinished visibility condition stops the save of a record form or home page (`VisibilityConditions`), also after its editor is closed or its block is moved
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/pages/RulePage.tsx:182-191; web/src/components/PageEditor.tsx:291; HistoryEditor.tsx:76; RelatedListEditor.tsx:179
@@ -1202,7 +1202,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-30] Set page titles and move focus on navigation [RESOLVED as of 2026-12-27]
-- Status: done, MC-76: the browser tab is named after the `h1` and the section above it, for every page at once (`usePageTitle` in `App`), and the focus moves to `main` when the pathname changes
+- Status: done, MC-76: the browser tab is named after the `h1` and the section above it, for every page at once (`usePageTitle` in `App`), and the focus moves to the scrolling area of the page (`.content-body`) when the pathname changes
 - Severity: P3
 - Area: ui-ux
 - Location: web/index.html:6; web/src/App.tsx:148-157; otherwise architectural: router and all pages

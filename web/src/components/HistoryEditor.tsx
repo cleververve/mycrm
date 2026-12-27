@@ -74,16 +74,15 @@ export function HistoryEditor({ block, tracked, fields, names, onNames, onChange
         >
           {visibility}
         </button>
-        {open && (
-          <VisibilityConditions
-            id="visibility-history"
-            fields={fields}
-            value={block.visibility}
-            names={names}
-            onNames={onNames}
-            onChange={(next) => patch({ visibility: next })}
-          />
-        )}
+        <VisibilityConditions
+          open={open}
+          id="visibility-history"
+          fields={fields}
+          value={block.visibility}
+          names={names}
+          onNames={onNames}
+          onChange={(next) => patch({ visibility: next })}
+        />
       </div>
     </div>
   );

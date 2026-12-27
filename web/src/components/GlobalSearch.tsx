@@ -44,6 +44,7 @@ export function GlobalSearch() {
   const answerRef = useRef<Answer | null>(null);
   // Выбор сделан стрелками — тогда выбранную строку прокручиваем в видимую часть списка.
   const keyboardMove = useRef(false);
+  const input = useRef<HTMLInputElement>(null);
 
   // Страница результатов: в поле — её запрос, в том числе после «Назад» и «Вперёд».
   const pageQuery = location.pathname === '/search' ? (new URLSearchParams(location.search).get('q') ?? '') : null;
@@ -96,6 +97,8 @@ export function GlobalSearch() {
 
   const go = (path: string, replace: boolean) => {
     close();
+    // Набранное отправлено: на новой странице фокус — её, а не поиска.
+    if (new URL(path, window.location.origin).pathname !== location.pathname) input.current?.blur();
     navigate(path, { replace });
   };
 
@@ -133,6 +136,7 @@ export function GlobalSearch() {
   return (
     <div className="global-search" role="search">
       <input
+        ref={input}
         type="search"
         className="search"
         role="combobox"

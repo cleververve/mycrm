@@ -16,10 +16,11 @@ import { ActionPlanTemplateList } from '../components/ActionPlanTemplateList';
 import { ApprovalProcessList } from '../components/ApprovalProcessList';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FlowList } from '../components/FlowList';
+import { LeaveGuard } from '../components/LeaveGuard';
 import { ObjectSettings } from '../components/ObjectSettings';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { SharedRecords } from '../components/SharedRecords';
-import { useAsync, useUnloadWarning } from '../hooks';
+import { useAsync } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
 import { formatDateTime } from '../lib/fields';
 import { inSentence, rich, t } from '../lib/i18n';
@@ -401,14 +402,19 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
     Object.entries(draft).filter(([name, value]) => value !== stored[name as keyof SharingSettings]),
   ) as SharingSettings;
   const changed = Object.keys(changes).length > 0;
-  useUnloadWarning(changed);
   const wider = changes.sharing && describe.sharing !== 'master' && WIDTH.indexOf(changes.sharing) > WIDTH.indexOf(describe.sharing) ? WIDER[changes.sharing]?.(describe.label) : null;
+  const opened = [
+    wider,
+    wider && shown.record_visibility && t('Records with limited visibility stay closed.'),
+    changes.manager_access && shown.sharing !== 'read_write' && t("After saving, managers will have the owner's access to {object} records of their subordinates.", { object: describe.label }),
+  ];
 
-  const apply = async (request: Promise<ObjectDescribe>) => {
+  const apply = async (request: Promise<ObjectDescribe>, done?: () => void) => {
     setSaving(true);
     setError(null);
     try {
       onSaved(await request);
+      done?.();
       reload();
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
@@ -419,6 +425,7 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
 
   return (
     <section className="card">
+      {changed && <LeaveGuard />}
       <h2>{t('Records of other users')}</h2>
       <ErrorBanner error={error} />
       {describe.sharing === 'master' ? (
@@ -474,11 +481,11 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
       )}
       {describe.sharing !== 'master' && (
         <div className="form-actions">
-          <button type="button" className="primary" disabled={saving || !changed} onClick={() => apply(api.setSharing(describe.name, changes))}>
+          <button type="button" className="primary" disabled={saving || !changed} onClick={() => apply(api.setSharing(describe.name, changes), () => setDraft({}))}>
             {t('Save access')}
           </button>
           <span className="hint warning" role="status">
-            {wider}
+            {opened.filter(Boolean).join(' ')}
           </span>
         </div>
       )}

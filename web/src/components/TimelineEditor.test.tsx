@@ -68,13 +68,13 @@ it('tells the page about an unfinished visibility condition', async () => {
   mocks.timelineInfo.mockResolvedValue(INFO);
   const report = vi.fn();
   render(
-    <UnfinishedVisibility value={report}>
+    <UnfinishedVisibility value={{ drafts: {}, report }}>
       <TimelineEditor block={BLOCK} describe={ACCOUNT} childObjects={new Map()} fields={[testField('name', 'text')]} names={{}} onNames={() => {}} onChange={() => {}} />
     </UnfinishedVisibility>,
   );
   fireEvent.click(await screen.findByRole('button', { name: /^Visibility of the timeline/ }));
   fireEvent.change(screen.getByLabelText('Field'), { target: { value: 'name' } });
-  expect(report).toHaveBeenLastCalledWith('visibility-timeline', 1);
+  expect(report).toHaveBeenLastCalledWith('visibility-timeline', expect.objectContaining({ row: 1 }));
 });
 
 describe('TimelinePage', () => {

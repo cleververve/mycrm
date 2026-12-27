@@ -142,7 +142,6 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
   const menu = current?.menu ?? full;
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const navigate = useNavigate();
-  const main = useRef<HTMLElement>(null);
   const body = useRef<HTMLDivElement>(null);
   usePageTitle(body);
   // Перешли на другую страницу: дальше Tab и чтение идут с неё, а не с нажатой ссылки. Фокус, который новая страница
@@ -153,7 +152,9 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
     const { focus } = before.current;
     if (focus === undefined) return;
     const now = document.activeElement;
-    if (now === focus || !body.current?.contains(now)) main.current?.focus();
+    // Пока страница открывалась, человек начал печатать в общем поиске.
+    if (now?.matches('input, textarea, select')) return;
+    if (now === focus || !body.current?.contains(now)) body.current?.focus();
   }, [pathname]);
   // На узком экране меню спрятано за кнопкой; выбрали в нём страницу — закрывается.
   const [menuAt, setMenuAt] = useState<string | null>(null);
@@ -234,7 +235,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
             </button>
           </div>
         </nav>
-        <main className="content" ref={main} tabIndex={-1}>
+        <main className="content">
           <header className="topbar">
             <GlobalSearch />
           </header>
@@ -244,7 +245,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
               {warning}
             </div>
           )}
-          <div className="content-body" ref={body}>
+          <div className="content-body" ref={body} tabIndex={-1}>
             {/* Не в меню: на узком экране оно уже закрыто. */}
             <ErrorBanner error={signOutError} />
             <ApprovalsChanged.Provider value={recount}>

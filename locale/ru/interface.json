@@ -2832,5 +2832,8 @@
  "{count, plural, one {# of them on pause} other {# of them on pause}}": "{count, plural, one {из них # на паузе} few {из них # на паузе} many {из них # на паузе} other {из них # на паузе}}",
  "{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}": "{count, plural, one {Приложен PDF # счёта.} few {Приложены PDF # счетов.} many {Приложены PDF # счетов.} other {Приложены PDF # счёта.}}",
  "{step} (next)": "{step} (следующее)",
- "Export and import": "Экспорт и импорт"
+ "Export and import": "Экспорт и импорт",
+ "Records with limited visibility stay closed.": "Записи с ограниченной видимостью останутся закрытыми.",
+ "After saving, managers will have the owner's access to {object} records of their subordinates.": "После сохранения руководители получат права владельца на записи объекта «{object}» своих подчинённых.",
+ "Add this contact first, or choose none.": "Сначала добавьте этот контакт или снимите выбор."
 }

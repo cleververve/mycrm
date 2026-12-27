@@ -19,7 +19,7 @@ it('adds with the button: the arrow keys only change the choice', () => {
   const onAdd = vi.fn();
   const { rerender } = render(list(['Lead', 'Account'], onAdd));
   const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Add a tab' });
-  const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Add a tab' });
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Add: Add a tab' });
   expect(button.disabled).toBe(true);
   fireEvent.change(select, { target: { value: 'Lead' } });
   fireEvent.change(select, { target: { value: 'Account' } });

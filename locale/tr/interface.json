@@ -371,7 +371,7 @@
  "Everyone sees all records; only the owner and their managers change them.": "Tüm kayıtları herkes görür; yalnızca sahibi ve yöneticileri değiştirir.",
  "Everyone sees and changes all records.": "Tüm kayıtları herkes görür ve değiştirir.",
  "After saving, everyone will see all {object} records.": "Kaydettikten sonra tüm {object} kayıtlarını herkes görecek.",
- "After saving, everyone will see and change all {object} records.": "Kaydettikten sonra tüm {object} kayıtlarını herkes görecek ve değiştirecek.",
+ "After saving, everyone will see and change all {object} records.": "Kaydettikten sonra tüm {object} kayıtlarını herkes görebilecek ve değiştirebilecek.",
  "After saving, whoever sees a related record will also see its {object} records.": "Kaydettikten sonra ilgili bir kaydı gören, onun {object} kayıtlarını da görecek.",
  "Everyone sees this dashboard": "Bu gösterge panelini herkes görür",
  "Everyone sees this report": "Bu raporu herkes görür",
@@ -2832,5 +2832,8 @@
  "{count, plural, one {# of them on pause} other {# of them on pause}}": "{count, plural, one {bunlardan # tanesi duraklatıldı} other {bunlardan # tanesi duraklatıldı}}",
  "{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}": "{count, plural, one {# faturanın PDF dosyası ektedir.} other {# faturanın PDF dosyaları ektedir.}}",
  "{step} (next)": "{step} (sıradaki)",
- "Export and import": "Dışa ve içe aktarma"
+ "Export and import": "Dışa ve içe aktarma",
+ "Records with limited visibility stay closed.": "Görünürlüğü sınırlı kayıtlar kapalı kalacak.",
+ "After saving, managers will have the owner's access to {object} records of their subordinates.": "Kaydettikten sonra yöneticiler, astlarının {object} kayıtlarında sahibin erişimine sahip olacak.",
+ "Add this contact first, or choose none.": "Önce bu kişiyi ekleyin veya seçimi kaldırın."
 }

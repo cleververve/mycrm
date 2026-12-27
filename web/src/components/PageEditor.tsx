@@ -1,7 +1,7 @@
 // Редактор настраиваемой страницы — формы записи и домашней (docs/layout-drag.md): шаблон, области, секции, вкладки,
 // перетаскивание и палитра того, чего на странице нет. Что стоит в секциях и какие ещё есть блоки, решает страница.
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link, useBlocker } from 'react-router-dom';
 
 import type {
@@ -71,7 +71,7 @@ import {
 import { AddSelect } from './AddSelect';
 import { ErrorBanner } from './ErrorBanner';
 import { DragHandle, LayoutDrag, dragMark, type DragItem, type Drop } from './LayoutDrag';
-import { UnfinishedVisibility, VisibilityConditions } from './VisibilityConditions';
+import { UnfinishedVisibility, VisibilityConditions, type UnfinishedConditions } from './VisibilityConditions';
 
 /** То, что стоит в секциях: поле формы или график. */
 export interface PageItem {
@@ -237,13 +237,14 @@ export function PageEditor({
   const [open, setOpen] = useState<string | null>(null);
   /** Секция, в которую встают поля, добавляемые на форму. */
   const [targetKey, setTargetKey] = useState<number | null>(null);
-  /** Недописанные условия видимости: редактор → номер условия. */
-  const [unfinished, setUnfinished] = useState<Record<string, number | null>>({});
-  const reportUnfinished = useCallback(
-    (id: string, row: number | null) => setUnfinished((current) => ((current[id] ?? null) === row ? current : { ...current, [id]: row })),
+  /** Недописанные условия видимости по id редактора. */
+  const [drafts, setDrafts] = useState<Record<string, UnfinishedConditions | null>>({});
+  const report = useCallback(
+    (id: string, draft: UnfinishedConditions | null) => setDrafts((current) => ((current[id] ?? null) === draft ? current : { ...current, [id]: draft })),
     [],
   );
-  const unfinishedRow = Object.values(unfinished).find((row) => row !== null) ?? null;
+  const unfinished = useMemo(() => ({ drafts, report }), [drafts, report]);
+  const unfinishedRow = Object.values(drafts).find((draft) => draft !== null)?.row ?? null;
   const [busy, setBusy] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -299,6 +300,7 @@ export function PageEditor({
   /** Заменяет страницу в редакторе целиком: после сохранения, сброса или отмены правок. */
   const restart = (next: RecordPageLayout) => {
     setPage(withKeys(next, fresh));
+    setDrafts({});
     setOpen(null);
     setConfirmingReset(false);
   };
@@ -383,16 +385,15 @@ export function PageEditor({
       >
         {describeVisibility(filter, conditions.fields, conditions.names)}
       </button>
-      {open === id && (
-        <VisibilityConditions
-          id={`visibility-${id}`}
-          fields={conditions.fields}
-          value={filter}
-          names={conditions.names}
-          onNames={conditions.onNames}
-          onChange={set}
-        />
-      )}
+      <VisibilityConditions
+        open={open === id}
+        id={`visibility-${id}`}
+        fields={conditions.fields}
+        value={filter}
+        names={conditions.names}
+        onNames={conditions.onNames}
+        onChange={set}
+      />
     </>
   );
 
@@ -858,7 +859,7 @@ export function PageEditor({
       {dirty && problem && <p className="hint warning">{t('Cannot be saved yet: {problem}.', { problem })}</p>}
       <p className="hint">{texts.intro}</p>
 
-      <UnfinishedVisibility value={reportUnfinished}>
+      <UnfinishedVisibility value={unfinished}>
       <fieldset className="report-settings" disabled={busy}>
         <section className="card layout-templates" aria-label={t('Layout')}>
           <h2>{t('Layout')}</h2>

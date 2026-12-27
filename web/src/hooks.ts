@@ -147,8 +147,9 @@ export function useFocusAfter(state: unknown, target: () => HTMLElement | null |
     if (before.current === state) return;
     before.current = state;
     const now = document.activeElement;
-    // Щелчок мимо полей оставляет фокус на самом `main`.
-    if (now === null || now === document.body || now.tagName === 'MAIN') target()?.focus();
+    const next = target();
+    // Щелчок мимо полей оставляет фокус на странице вокруг них.
+    if (next && (now === null || now.contains(next))) next.focus();
   });
 }
 

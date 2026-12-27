@@ -371,7 +371,7 @@
  "Everyone sees all records; only the owner and their managers change them.": "Wszyscy widzą wszystkie rekordy; zmieniają je tylko właściciel i jego kierownicy.",
  "Everyone sees and changes all records.": "Wszyscy widzą i zmieniają wszystkie rekordy.",
  "After saving, everyone will see all {object} records.": "Po zapisaniu wszyscy będą widzieć wszystkie rekordy obiektu {object}.",
- "After saving, everyone will see and change all {object} records.": "Po zapisaniu wszyscy będą widzieć i zmieniać wszystkie rekordy obiektu {object}.",
+ "After saving, everyone will see and change all {object} records.": "Po zapisaniu wszyscy będą mogli widzieć i zmieniać wszystkie rekordy obiektu {object}.",
  "After saving, whoever sees a related record will also see its {object} records.": "Po zapisaniu każdy, kto widzi powiązany rekord, zobaczy też jego rekordy obiektu {object}.",
  "Everyone sees this dashboard": "Wszyscy widzą ten pulpit",
  "Everyone sees this report": "Wszyscy widzą ten raport",
@@ -2832,5 +2832,8 @@
  "{count, plural, one {# of them on pause} other {# of them on pause}}": "{count, plural, one {w tym # wstrzymana} few {w tym # wstrzymane} many {w tym # wstrzymanych} other {w tym # wstrzymanych}}",
  "{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}": "{count, plural, one {W załączniku PDF # faktury.} few {W załączniku PDF # faktur.} many {W załączniku PDF # faktur.} other {W załączniku PDF # faktury.}}",
  "{step} (next)": "{step} (następne)",
- "Export and import": "Eksport i import"
+ "Export and import": "Eksport i import",
+ "Records with limited visibility stay closed.": "Rekordy o ograniczonej widoczności pozostaną zamknięte.",
+ "After saving, managers will have the owner's access to {object} records of their subordinates.": "Po zapisaniu kierownicy będą mieć dostęp właściciela do rekordów obiektu {object} swoich podwładnych.",
+ "Add this contact first, or choose none.": "Najpierw dodaj ten kontakt albo usuń wybór."
 }

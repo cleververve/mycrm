@@ -133,11 +133,43 @@ describe('LayoutPage', () => {
       expect(screen.getByText('There are unsaved changes.')).toBeTruthy();
       click('Save');
       expect(screen.getByText('Visibility condition 1 has no usable value: finish it or remove it.')).toBeTruthy();
-      // Закрытый редактор недописанного не помнит.
+      // Закрытый редактор недописанное помнит, и страница его ждёт.
+      click(toggle);
+      expect(screen.getByText('A condition with a field needs a value.')).toBeTruthy();
+      expect(screen.getByText('There are unsaved changes.')).toBeTruthy();
+      click(toggle);
+      expect(condition().getByLabelText<HTMLSelectElement>('Field').value).toBe('stage');
+      click('Remove condition 1');
       click(toggle);
       expect(screen.getByText(/Customized form, last changed/)).toBeTruthy();
     }
     expect(mocks.replaceLayout).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an unfinished visibility condition when its block moves, and drops it with the block', async () => {
+    await open();
+    fireEvent.click(screen.getByRole('radio', { name: 'Main and side' }));
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'history');
+    const toggle = 'Visibility of related list History: Always shown';
+    const draft = () => {
+      click(toggle);
+      fireEvent.change(screen.getByLabelText('Field'), { target: { value: 'stage' } });
+    };
+    draft();
+    addFrom(screen.getByLabelText('Move related list History to', { selector: 'select' }), 'side');
+    click('Save');
+    expect(screen.getByText(/^Visibility condition 1 has no usable value/)).toBeTruthy();
+    click(toggle);
+    expect(screen.getByLabelText<HTMLSelectElement>('Field').value).toBe('stage');
+    click('Remove related list History');
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'history');
+    expect(screen.queryByText('A condition with a field needs a value.')).toBeNull();
+    draft();
+    click('Discard changes');
+    expect(screen.queryByText('There are unsaved changes.')).toBeNull();
+    addFrom(screen.getByLabelText('Add a related list to Main', { selector: 'select' }), 'history');
+    click(toggle);
+    expect(screen.getByLabelText<HTMLSelectElement>('Field').value).toBe('');
   });
 
   it('asks before unsaved changes are lost', async () => {

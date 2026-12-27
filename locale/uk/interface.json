@@ -371,7 +371,7 @@
  "Everyone sees all records; only the owner and their managers change them.": "Усі бачать усі записи; змінюють їх лише власник та його керівники.",
  "Everyone sees and changes all records.": "Усі бачать і змінюють усі записи.",
  "After saving, everyone will see all {object} records.": "Після збереження всі бачитимуть усі записи «{object}».",
- "After saving, everyone will see and change all {object} records.": "Після збереження всі бачитимуть і змінюватимуть усі записи «{object}».",
+ "After saving, everyone will see and change all {object} records.": "Після збереження всі зможуть бачити і змінювати всі записи «{object}».",
  "After saving, whoever sees a related record will also see its {object} records.": "Після збереження той, хто бачить пов’язаний запис, бачитиме і його записи «{object}».",
  "Everyone sees this dashboard": "Цей дашборд бачать усі",
  "Everyone sees this report": "Цей звіт бачать усі",
@@ -2832,5 +2832,8 @@
  "{count, plural, one {# of them on pause} other {# of them on pause}}": "{count, plural, one {з них # на паузі} few {з них # на паузі} many {з них # на паузі} other {з них # на паузі}}",
  "{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}": "{count, plural, one {Додано PDF # рахунка.} few {Додано PDF # рахунків.} many {Додано PDF # рахунків.} other {Додано PDF # рахунка.}}",
  "{step} (next)": "{step} (наступне)",
- "Export and import": "Експорт та імпорт"
+ "Export and import": "Експорт та імпорт",
+ "Records with limited visibility stay closed.": "Записи з обмеженою видимістю залишаться закритими.",
+ "After saving, managers will have the owner's access to {object} records of their subordinates.": "Після збереження керівники матимуть доступ власника до записів «{object}» своїх підлеглих.",
+ "Add this contact first, or choose none.": "Спершу додайте цей контакт або зніміть вибір."
 }

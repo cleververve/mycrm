@@ -238,7 +238,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const saveButton = useRef<HTMLButtonElement>(null);
   useFocusAfter(editing, () => {
     // Права на правку после сохранения могло уже не быть.
-    if (!editing) return editButton.current ?? root.current?.closest('main');
+    if (!editing) return editButton.current ?? root.current?.closest<HTMLElement>('.content-body');
     // Только поля: кнопка у выбранной записи её сбрасывает. Закрытые вкладки спрятаны.
     const inputs = form.current?.querySelectorAll<HTMLElement>(':is(input, select, textarea):enabled') ?? [];
     return [...inputs].find((input) => input.closest('[hidden]') === null) ?? saveButton.current;

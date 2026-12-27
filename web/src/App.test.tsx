@@ -234,6 +234,8 @@ describe('going to a page', () => {
     await screen.findByRole('heading', { name: 'Lead 1' });
     return router;
   };
+  /** Прокручивается она: фокус рядом с ней отобрал бы у пробела и PageDown прокрутку. */
+  const page = () => document.querySelector('.content-body');
   const press = (element: HTMLElement) => {
     element.focus();
     fireEvent.click(element);
@@ -258,16 +260,26 @@ describe('going to a page', () => {
     expect(document.activeElement).toBe(document.body);
     press(screen.getByRole('link', { name: 'Next' }));
     await screen.findByRole('heading', { name: 'Lead 2' });
-    expect(document.activeElement).toBe(screen.getByRole('main'));
+    expect(document.activeElement).toBe(page());
     press(screen.getByRole('link', { name: 'Account' }));
     await screen.findByText('A page');
-    expect(document.activeElement).toBe(screen.getByRole('main'));
+    expect(document.activeElement).toBe(page());
     screen.getByRole('link', { name: 'Account' }).focus();
     // Тот же адрес с другими параметрами — та же страница.
     await act(() => router.navigate('/o/account?q=1'));
     expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Account' }));
     await act(() => router.navigate('/form'));
     expect(document.activeElement).toBe(screen.getByLabelText('Name'));
+    // Страница сменилась, пока человек печатал в общем поиске: остаток набора — туда же.
+    const search = screen.getByRole('combobox', { name: /Search/ });
+    search.focus();
+    await act(() => router.navigate('/record/2'));
+    expect(document.activeElement).toBe(search);
+    // Enter отправляет набранное, и дальше фокус — на том, что нашлось.
+    fireEvent.change(search, { target: { value: 'acme' } });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    await screen.findByText('A page');
+    expect([router.state.location.pathname, document.activeElement]).toEqual(['/search', page()]);
   });
 });
 

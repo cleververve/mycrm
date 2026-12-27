@@ -33,6 +33,11 @@ test('the letter CRM prepared is sent as it was corrected', async () => {
   open();
   fireEvent.change(await to(), { target: { value: 'pay@acme.test,' } });
   const contacts = screen.getByLabelText('Add a contact', { selector: 'select' });
+  // Выбрали и не добавили: письмо ушло бы без него.
+  fireEvent.change(contacts, { target: { value: 'bob@acme.test' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+  expect((contacts as HTMLSelectElement).validationMessage).toBe('Add this contact first, or choose none.');
+  expect(mocks.sendInvoice).not.toHaveBeenCalled();
   addFrom(contacts, 'bob@acme.test');
   addFrom(contacts, 'bob@acme.test');
   expect((await to()).value).toBe('pay@acme.test, bob@acme.test');

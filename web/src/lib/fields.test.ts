@@ -241,8 +241,11 @@ describe('form values', () => {
     expect(initialFormValues(plant(), null, { region: 'us' })).toEqual({ region: 'us', plant: 'b' });
     // Заполненного зависимого умолчание управляющего не портит.
     expect(initialFormValues(plant(), null, { plant: 'b' })).toEqual({ region: '', plant: 'b' });
-    // Управляющее заполняет не форма — ограничивать нечем.
-    expect(initialFormValues(plant({ read_only: true }), null)).toEqual({ plant: 'b' });
+    // Управляющее закрыто ролью: сервер поставит ему его умолчание, а с ним завод B не сочетается.
+    expect(initialFormValues(plant({ read_only: true }), null)).toEqual({ plant: '' });
+    expect(initialFormValues(plant({ read_only: true, ...american }), null)).toEqual({ plant: 'b' });
+    // Ставить ему нечего — ограничивать нечем.
+    expect(initialFormValues(plant({ read_only: true, picklist_values: [value('eu'), value('us')] }), null)).toEqual({ plant: 'b' });
     // Цепочка: у линии управляющий — завод, который сам остался пустым.
     const line = field('line', 'multipicklist', {
       controlling_field: 'plant',
