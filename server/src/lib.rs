@@ -360,18 +360,20 @@ pub async fn begin_as(
     prepared(seats::begin(db, "BEGIN").await?, user_id).await
 }
 
-/// Объекты, из записей которых собраны страница квоты и документы.
-const SHOWN: &str = "crm.account, crm.opportunity, crm.contact, crm.product, crm.pricebook_entry, crm.bundle_component, crm.quote, crm.quote_group,
-    crm.quote_line, crm.invoice, crm.invoice_line";
+/// Таблицы, из записей которых собраны страница квоты и её документ, — подчинённые раньше главных, как их запирает удаление поля.
+pub const QUOTE_TABLES: &str = "crm.quote_line, crm.quote_group, crm.quote, crm.pricebook_entry, crm.bundle_component, crm.bundle_group, crm.usage_type,
+    crm.class_attribute, crm.attribute, crm.product, crm.product_class, crm.opportunity, crm.contact, crm.account";
+/// И документы счёта с письмами о нём.
+pub const INVOICE_TABLES: &str = "crm.invoice_line, crm.invoice, crm.product, crm.contact, crm.account";
 
 /// То же для страницы квоты, документа и письма: их собирают много запросов, а показать они должны одно сохранение. Все читают один снимок
 /// базы: ни чужого сохранения он не ждёт, ни его не задерживает; писать и запирать записи в нём нельзя.
 ///
 /// Таблицы — до снимка: правка числа знаков у поля переписывает таблицу, и снимок, сделанный раньше, увидел бы её пустой.
-pub(crate) async fn begin_snapshot(db: &PgPool, user_id: &str) -> Result<Tx, ApiError> {
+pub(crate) async fn begin_snapshot(db: &PgPool, user_id: &str, tables: &'static str) -> Result<Tx, ApiError> {
     let (_, lock) = limits::of_request();
     let patience = if lock.is_empty() { String::new() } else { format!("SET LOCAL lock_timeout = {lock};") };
-    let begin = format!("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; {patience} LOCK TABLE {SHOWN} IN ACCESS SHARE MODE");
+    let begin = format!("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; {patience} LOCK TABLE {tables} IN ACCESS SHARE MODE");
     prepared(seats::begin(db, sqlx::AssertSqlSafe(begin)).await?, user_id).await
 }
 

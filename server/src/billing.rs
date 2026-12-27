@@ -21,7 +21,7 @@ use crate::quote_templates::{self, Document, PdfParams};
 use crate::triggers::Run;
 use crate::rules::ClientTimeZone;
 use crate::records::{require_record, require_visible, update_record};
-use crate::{AppState, begin_as, begin_snapshot};
+use crate::{AppState, INVOICE_TABLES, begin_as, begin_snapshot};
 
 pub const INVOICE_OBJECT: &str = "invoice";
 pub const INVOICE_LINE_OBJECT: &str = "invoice_line";
@@ -89,7 +89,8 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
 async fn prepare(db: &PgPool, account: &str, zone: &str) -> Result<(), ApiError> {
     let system: String = sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await?;
     let mut tx = begin_as(db, &system).await?;
-    sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
+    // Ждёт недолго: за этим клиентом стоят остальные, а занятого попробует следующий проход.
+    sqlx::query("SELECT set_config('crm.time_zone', $1, true), set_config('lock_timeout', '10s', true)").bind(zone).execute(&mut *tx).await?;
     // Клиент, потом очередь: в том же порядке их берёт кредит-нота.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('crm.billing:' || $1, 0))").bind(account).execute(&mut *tx).await?;
     // Черновики — раньше очереди, как у решения согласующего и удаления черновика.
@@ -297,7 +298,7 @@ pub async fn pdf(
     Path(id): Path<String>,
     Query(params): Query<PdfParams>,
 ) -> Result<Response, ApiError> {
-    let mut tx = begin_snapshot(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id, INVOICE_TABLES).await?;
     let mut template = quote_templates::template(&mut tx, Document::Invoice, params.template.as_deref()).await?;
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     tx.commit().await?;

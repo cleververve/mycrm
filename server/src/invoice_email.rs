@@ -18,7 +18,7 @@ use crate::mail::{Failure, Letter, addresses, foreign};
 use crate::meta::load_object;
 use crate::quote_templates::{self, Document, Template};
 use crate::records::require_visible;
-use crate::{AppState, begin_as, begin_snapshot, system_update};
+use crate::{AppState, INVOICE_TABLES, begin_as, begin_snapshot, system_update};
 
 const CONTACT_OBJECT: &str = "contact";
 pub(crate) const MAX_RECIPIENTS: usize = 20;
@@ -65,7 +65,7 @@ pub async fn draft(
     user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = begin_snapshot(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id, INVOICE_TABLES).await?;
     let access = Access::load(&mut tx, &user).await?;
     let invoice = load_object(&mut tx, INVOICE_OBJECT).await?;
     require_visible(&mut tx, &access, &invoice, &id, Action::Edit).await?;

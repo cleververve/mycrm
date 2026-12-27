@@ -288,7 +288,7 @@ async fn import_rows(state: AppState, user: CurrentUser, object: String, body: I
     Ok(Json(json!({ "results": results })))
 }
 
-/// Столкновение с другим запросом: первое — отказ строки, второе — всего импорта. Каждое ждут по секунде, не отпуская
+/// Столкновение с другим запросом: первое — отказ строки, второе — всего импорта. Замка каждое ждёт долго (`limits.rs`), не отпуская
 /// уже взятых записей, а строк в запросе бывает двести.
 fn count_collision(collided: &mut bool, error: &ApiError) -> Result<(), ApiError> {
     if error.code != "conflict" {

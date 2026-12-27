@@ -20,7 +20,7 @@ use crate::meta::load_object;
 use crate::print;
 use crate::quotes::{self, LINE_OBJECT, QUOTE_OBJECT};
 use crate::records::require_visible;
-use crate::{AppState, begin_as, begin_snapshot};
+use crate::{AppState, INVOICE_TABLES, QUOTE_TABLES, begin_as, begin_snapshot};
 
 const MAX_TEMPLATES: i64 = 50;
 
@@ -338,7 +338,7 @@ pub async fn pdf(
     Path(id): Path<String>,
     Query(params): Query<PdfParams>,
 ) -> Result<Response, ApiError> {
-    let mut tx = begin_snapshot(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id, QUOTE_TABLES).await?;
     let mut template = template(&mut tx, Document::Quote, params.template.as_deref()).await?;
     let data = translated(&mut tx, &texts, &user, Document::Quote, &id, &mut template).await?;
     // Соединение с базой печать не держит.
@@ -414,12 +414,12 @@ pub async fn preview(
     ApiJson(body): ApiJson<PreviewBody>,
 ) -> Result<Response, ApiError> {
     user.require_admin()?;
-    let mut tx = begin_snapshot(&state.db, &user.id).await?;
-    let (kind, record) = match (&body.quote_id, &body.invoice_id) {
-        (Some(id), None) => (Document::Quote, id.clone()),
-        (None, Some(id)) => (Document::Invoice, id.clone()),
+    let (kind, record, tables) = match (&body.quote_id, &body.invoice_id) {
+        (Some(id), None) => (Document::Quote, id.clone(), QUOTE_TABLES),
+        (None, Some(id)) => (Document::Invoice, id.clone(), INVOICE_TABLES),
         _ => return Err(ApiError::bad_request("invalid_body", "name a quote or an invoice")),
     };
+    let mut tx = begin_snapshot(&state.db, &user.id, tables).await?;
     let logo = match &body.id {
         Some(id) => template(&mut tx, kind, Some(id)).await?.logo,
         None => None,

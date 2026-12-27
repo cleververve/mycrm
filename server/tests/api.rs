@@ -26732,6 +26732,46 @@ async fn the_page_of_a_quote_survives_a_change_of_a_field(db: PgPool) {
     assert_eq!((status, answer["lines"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{answer}");
 }
 
+/// Снимок заранее запирает все таблицы записей, которые читает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_snapshot_locks_all_the_records_it_reads(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    u.create("root", "contact", json!({ "last_name": "Pay", "email": "pay@acme.test", "account_id": account })).await;
+    let calls = usage_type(&u, "API calls", json!({ "unit": "calls" })).await;
+    let entry = measured(&u, &s, "Platform", &calls, json!({ "selling_model": "Term", "billing_period": "Month", "unit_price": 100, "usage_price": 0.1 })).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let line = json!({ "pricebook_entry_id": entry, "quantity": 1, "start_date": "2027-01-01", "term": 3 });
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [line] }))).await;
+    let invoice = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+    u.create("root", "invoice_line", json!({ "invoice_id": invoice, "description": "Work", "quantity": 1, "unit_price": 100.0 })).await;
+    issue(&u, &invoice).await;
+    let due = sql_text(&db, "SELECT (crm.local_date(now()) - 30)::text").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{invoice}"), Some(json!({ "due_date": due }))).await;
+    // Пользователей и роли читает любой запрос, и до снимка тоже.
+    let scans = "SELECT s.relid::regclass::text, coalesce(seq_scan, 0) + coalesce(idx_scan, 0) FROM pg_stat_user_tables s JOIN crm.object_type t ON t.rel = s.relid
+                  WHERE relname NOT IN ('app_user', 'role', 'user_group')";
+    let (quotes, invoices) = (mycrm_server::QUOTE_TABLES, mycrm_server::INVOICE_TABLES);
+    for (path, locked) in [
+        (format!("quotes/{quote}/lines"), quotes),
+        (format!("quotes/{quote}/pdf"), quotes),
+        (format!("invoices/{invoice}/pdf"), invoices),
+        (format!("invoices/{invoice}/email"), invoices),
+        (format!("accounts/{account}/reminder"), invoices),
+    ] {
+        let before: std::collections::HashMap<String, i64> = sqlx::query_as(scans).fetch_all(&db).await.unwrap().into_iter().collect();
+        let (pool, app) = app_with(&db, Default::default(), &[]).await;
+        let (status, _, answer) = call_with(&app, "GET", &format!("/api/{path}"), None, &[("cookie", &u.cookies["root"])]).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        pool.close().await;
+        let after: Vec<(String, i64)> = sqlx::query_as(scans).fetch_all(&db).await.unwrap();
+        let read: Vec<&str> = after.iter().filter(|(table, n)| before[table] < *n).map(|(table, _)| table.as_str()).collect();
+        assert!(!read.is_empty(), "{path}");
+        let missed: Vec<_> = read.iter().filter(|table| !locked.split(',').any(|one| one.trim() == **table)).collect();
+        assert!(missed.is_empty(), "{path}: {missed:?} of {read:?}");
+    }
+}
+
 /// Сервер с одним соединением и этими сроками чтения: что осталось на соединении, увидит следующий запрос.
 async fn on_one_connection(db: &PgPool, limits: Limits) -> (PgPool, Router) {
     let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(limits.connect((*db.connect_options()).clone())).await.unwrap();
@@ -26749,11 +26789,11 @@ async fn limits_of(pool: &PgPool) -> (String, String, String) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_slow_read_gives_its_connection_back(db: PgPool) {
     let mut u = Users::new(&db, &["root"]).await;
-    let (pool, app) = on_one_connection(&db, Limits { read: Duration::from_millis(400), ..Default::default() }).await;
+    let (pool, app) = on_one_connection(&db, Limits { read: Duration::from_millis(1500), ..Default::default() }).await;
     u.app = app;
     sqlx::query(
         "CREATE OR REPLACE FUNCTION crm.exports_accounting(p_user text) RETURNS boolean LANGUAGE plpgsql STABLE AS
-         $$ BEGIN PERFORM pg_sleep(1); RETURN true; END $$",
+         $$ BEGIN PERFORM pg_sleep(3); RETURN true; END $$",
     )
     .execute(&db)
     .await
@@ -26811,22 +26851,36 @@ async fn a_read_waits_for_a_lock_less_than_a_save(db: PgPool) {
 /// Правка поля ждёт замка таблицы недолго: за ней стоят все, кто открывает записи объекта.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_change_of_a_field_does_not_keep_the_readers_waiting(db: PgPool) {
-    let mut u = Users::new(&db, &["root"]).await;
+    let u = Users::new(&db, &["root"]).await;
     let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
     let other = lock_record(&db, &u, "root", "account", &acme).await;
-    let (pool, app) = on_one_connection(&db, Limits { change: Duration::from_millis(300), ..Default::default() }).await;
-    let readers = std::mem::replace(&mut u.app, app);
     let field = json!({ "name": "extra", "label": "Extra", "type": "text", "length": 10 });
-    let change = asked(&u, "POST", "objects/account/fields", Some(field.clone()));
-    wait_for_lock(&db, &change).await;
-    u.app = readers;
-    assert_eq!(at_once(asked(&u, "GET", "records/account", None)).await.0, StatusCode::OK);
-    let (status, answer) = change.await.unwrap();
-    assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "conflict"), "{answer}");
-    assert_eq!(limits_of(&pool).await.1, "150s");
+    let process = json!({ "label": "P", "levels": [level("L", json!([]), &["name"], json!({ "kind": "manager" }))] });
+    let changes = [
+        ("POST", "objects/account/fields", field),
+        ("PUT", "objects/account/sharing", json!({ "record_visibility": true })),
+        ("POST", "objects/account/approval-processes", process),
+    ];
+    let waiting = changes.clone().map(|(method, path, body)| {
+        let (db, cookie) = (db.clone(), u.cookies["root"].clone());
+        async move {
+            let (pool, app) = on_one_connection(&db, Limits { change: Duration::from_secs(1), ..Default::default() }).await;
+            let (status, _, answer) = call_with(&app, method, &format!("/api/{path}"), Some(body), &[("cookie", &cookie)]).await;
+            assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "conflict"), "{path}: {answer}");
+            assert_eq!(limits_of(&pool).await.1, "150s", "{path}");
+            pool.close().await;
+        }
+    });
+    for change in waiting {
+        let change = tokio::spawn(change);
+        wait_for_lock(&db, &change).await;
+        assert_eq!(at_once(asked(&u, "GET", "records/account", None)).await.0, StatusCode::OK);
+        change.await.unwrap();
+    }
     other.commit().await.unwrap();
-    u.ok("root", "POST", "objects/account/fields", Some(field)).await;
-    pool.close().await;
+    for (method, path, body) in changes {
+        u.ok("root", method, path, Some(body)).await;
+    }
 }
 
 /// Брошенную транзакцию база закрывает сама: сохранение, которое её ждало, проходит, а её продолжение — отказ «не сделано ничего».
@@ -26834,7 +26888,7 @@ async fn a_change_of_a_field_does_not_keep_the_readers_waiting(db: PgPool) {
 async fn an_abandoned_transaction_lets_the_others_go(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
-    let (pool, _) = on_one_connection(&db, Limits { idle: Duration::from_millis(500), ..Default::default() }).await;
+    let (pool, _) = on_one_connection(&db, Limits { idle: Duration::from_secs(2), ..Default::default() }).await;
     let mut abandoned = lock_record(&pool, &u, "root", "account", &acme).await;
     sqlx::query("UPDATE crm.account SET phone = '1' WHERE id = $1").bind(&acme).execute(&mut *abandoned).await.unwrap();
     let (status, saved) = at_once(asked(&u, "PATCH", &format!("records/account/{acme}"), Some(json!({ "website": "x" })))).await;
@@ -26843,7 +26897,7 @@ async fn an_abandoned_transaction_lets_the_others_go(db: PgPool) {
     assert_eq!(error.as_database_error().and_then(|e| e.code()).as_deref(), Some("25P03"));
     assert_eq!(mycrm_server::error::ApiError::from(error).code, "unavailable");
     drop(abandoned);
-    assert_eq!(limits_of(&pool).await.2, "500ms", "the pool opens another connection");
+    assert_eq!(limits_of(&pool).await.2, "2s", "the pool opens another connection");
     pool.close().await;
 }
 

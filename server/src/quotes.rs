@@ -34,7 +34,7 @@ use crate::rules::{self, ClientTimeZone, Saved};
 use crate::subscriptions::SUBSCRIPTION_OBJECT;
 use crate::triggers::Run;
 use crate::values::is_record_id;
-use crate::{AppState, attributes, begin_as, begin_snapshot, configurator};
+use crate::{AppState, QUOTE_TABLES, attributes, begin_as, begin_snapshot, configurator};
 
 pub const QUOTE_OBJECT: &str = "quote";
 pub const LINE_OBJECT: &str = "quote_line";
@@ -2153,7 +2153,7 @@ pub async fn lines(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     // Ответ собирают восемь запросов, и двух сохранений он смешать не должен.
-    let mut tx = begin_snapshot(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id, QUOTE_TABLES).await?;
     let access = Access::load(&mut tx, &user).await?;
     let quote = load_object(&mut tx, QUOTE_OBJECT).await?;
     access.require(LINE_OBJECT, Action::Read)?;

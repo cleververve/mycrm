@@ -36,15 +36,16 @@ impl Default for Limits {
 
 /// Сколько ждут соединения из пула. Читающий ждёт замка не дольше: тем временем отказали бы и всем, кому не хватило соединения.
 const CONNECTION_WAIT: Duration = Duration::from_secs(10);
-/// Меньше, чем ждёт замка читающий: правка отступит, и он своё прочтёт.
-const CHANGE: Duration = Duration::from_secs(5);
-/// Перед последним в очереди к записи — сохранения на всех остальных местах, и каждое держит её, пока идёт срок его флоу и триггеров.
+/// Правка берёт до двух таблиц — свою и связанную: читающий, который стоит за ней, дождётся, пока она отступит.
+const CHANGE: Duration = Duration::from_secs(4);
+/// Обычная очередь к записи: перед последним — сохранения на всех остальных местах, у каждого срок флоу и триггеров. Импорт и повторы
+/// пачки держат её и дольше: тогда последнему отказ, и ничего не сохранено.
 const LONGEST_QUEUE: u64 = (PEOPLE + PROGRAMS - 1) as u64 * TIME_LIMIT.as_secs();
 const LOCK: Duration = Duration::from_secs(150);
 /// Законные паузы внутри транзакции — ответ флоу (5 с) и работа скрипта (срок триггеров); документ печатают и письмо шлют вне её.
 const IDLE: Duration = Duration::from_secs(60);
 
-const _: () = assert!(CHANGE.as_secs() < CONNECTION_WAIT.as_secs());
+const _: () = assert!(2 * CHANGE.as_secs() < CONNECTION_WAIT.as_secs());
 const _: () = assert!(LOCK.as_secs() > LONGEST_QUEUE);
 const _: () = assert!(IDLE.as_secs() >= 3 * TIME_LIMIT.as_secs());
 // Кто ждёт брошенной транзакции, дождётся её конца и сохранится.
@@ -54,13 +55,17 @@ const _: () = assert!(IDLE.as_secs() < LOCK.as_secs());
 const EXPORTS: [&str; 4] =
     ["/api/accounting-exports/preview", "/api/accounting-exports/{number}/{file}", "/api/group-members", "/api/role-assignments"];
 
-/// Меняют таблицы записей и запирают их целиком.
-const CHANGES: [&str; 5] = [
+/// Меняют таблицы записей и запирают их целиком: видимость записи — это столбец, первый процесс согласования заводит поле, а правка стадий
+/// останавливает сохранения сделок. У подписок флоу срок такой же и свой (`flows.rs`).
+const CHANGES: [&str; 8] = [
     "/api/objects",
     "/api/objects/{object}",
     "/api/objects/{object}/fields",
     "/api/objects/{object}/fields/{field}",
+    "/api/objects/{object}/fields/{field}/picklist-values",
     "/api/objects/{object}/owner",
+    "/api/objects/{object}/sharing",
+    "/api/objects/{object}/approval-processes",
 ];
 
 impl Limits {

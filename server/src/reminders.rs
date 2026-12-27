@@ -21,7 +21,7 @@ use crate::mail::Letter;
 use crate::meta::load_object;
 use crate::quote_templates::{self, Document, Template};
 use crate::records::{require_record, require_visible};
-use crate::{AppState, begin_as, begin_snapshot, system_update};
+use crate::{AppState, INVOICE_TABLES, begin_as, begin_snapshot, system_update};
 
 /// О скольких счетах сразу: у каждого — свой PDF в письме.
 const MAX_INVOICES: usize = 20;
@@ -169,7 +169,7 @@ pub async fn draft(
     Path(id): Path<String>,
     Query(params): Query<DraftParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = begin_snapshot(&state.db, &user.id).await?;
+    let mut tx = begin_snapshot(&state.db, &user.id, INVOICE_TABLES).await?;
     let access = Access::load(&mut tx, &user).await?;
     let account = debtor(&mut tx, &access, &id).await?;
     let late = late(&mut tx, &access, &id).await?;
