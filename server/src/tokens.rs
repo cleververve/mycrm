@@ -47,7 +47,7 @@ const FOR_PROGRAMS: &[(&str, &[Method])] = &[
     ("/api/records/{object}/{id}/approval", &[Method::GET, Method::POST]),
     ("/api/records/{object}/{id}/action-plans", &[Method::GET, Method::POST]),
     ("/api/records/{object}/{id}/action-plans/preview", &[Method::GET]),
-    ("/api/flow-runs/{delivery}", &[Method::POST]),
+    ("/api/flow-runs/{call}", &[Method::POST]),
 ];
 
 /// Пользователь, от имени которого пришла программа; кладёт в запрос только [`admit`].

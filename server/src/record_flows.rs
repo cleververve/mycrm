@@ -202,24 +202,25 @@ impl RunError {
     }
 }
 
-/// `POST /api/flow-runs/{delivery}` — запуск этой доставки кончился: 204. Меняет только состояние запуска. Приходит дважды, не
-/// по порядку и раньше ответа на саму доставку. Номера запусков растут, поэтому верно сообщение о большем номере, а об одном
+/// `POST /api/flow-runs/{call}` — запуск этого вызова кончился: 204. Меняет только состояние запуска у всех доставок вызова. Приходит
+/// дважды, не по порядку и раньше ответа на сам вызов. Номера запусков растут, поэтому верно сообщение о большем номере, а об одном
 /// запуске — то, у чего `ended_at` позже.
 pub async fn ended(
     State(state): State<AppState>,
     _program: Program,
-    Path(delivery): Path<String>,
+    Path(call): Path<String>,
     ApiJson(body): ApiJson<Ended>,
 ) -> Result<StatusCode, ApiError> {
     if !is_time(&state.db, &body.ended_at).await? {
         return Err(ApiError::bad_request("validation_failed", "ended_at must be a date and time").with_field("ended_at"));
     }
     let unknown = || ApiError::not_found("this delivery does not exist: it may be too old");
-    if !is_uuid(&delivery) {
+    if !is_uuid(&call) {
         return Err(unknown());
     }
     let is_known: bool = sqlx::query_scalar(
-        "WITH d AS (SELECT id FROM crm.flow_delivery WHERE id = $1::uuid AND status <> 'skipped'),
+        // По записям: в том же порядке их берёт окончательное удаление.
+        "WITH d AS (SELECT id FROM crm.flow_delivery WHERE call_id = $1::uuid AND status <> 'skipped' ORDER BY record_id FOR NO KEY UPDATE),
               changed AS (UPDATE crm.flow_delivery x SET run_id = $2, run_status = $3, run_ended_at = $5::timestamptz,
                                                               -- В словах Flowman могут быть данные записи, а её больше нет.
                                                               run_error = CASE WHEN NOT x.record_gone THEN $4 END
@@ -227,7 +228,7 @@ pub async fn ended(
                                    x.run_id = $2 AND (x.run_ended_at IS NULL OR x.run_ended_at < $5::timestamptz)))
          SELECT EXISTS (SELECT 1 FROM d)",
     )
-    .bind(&delivery)
+    .bind(&call)
     .bind(body.execution_id)
     .bind(body.status.name())
     .bind(body.error.and_then(|error| error.text()))
@@ -245,7 +246,7 @@ async fn is_time(db: &PgPool, text: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT pg_input_is_valid($1, 'timestamptz')").bind(text).fetch_one(db).await
 }
 
-/// Похож ли текст на Id доставки: сравнивать `id::text` значило бы читать всю таблицу.
+/// Похож ли текст на номер вызова: сравнивать `call_id::text` значило бы читать всю таблицу.
 fn is_uuid(text: &str) -> bool {
     text.len() == 36 && text.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }

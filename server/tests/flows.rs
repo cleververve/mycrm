@@ -106,6 +106,12 @@ impl Crm {
         self.ok("dana", "POST", "records/account", Some(json!({ "name": name }))).await["id"].as_str().unwrap().to_string()
     }
 
+    /// Сохраняет клиентов одной пачкой, всё или ничего; отдаёт их Id по порядку.
+    async fn batch(&self, records: Vec<Value>) -> Vec<String> {
+        let saved = self.ok("dana", "POST", "records/account/batch", Some(json!({ "all_or_none": true, "records": records }))).await;
+        saved["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()).collect()
+    }
+
     async fn phone(&self, account: &str, phone: &str) {
         self.ok("dana", "PATCH", &format!("records/account/{account}"), Some(json!({ "phone": phone }))).await;
     }
@@ -222,8 +228,16 @@ impl Call {
     /// Соединение рвётся, когда запрос уже получен.
     fn cut(self) {}
 
+    /// Записи вызова по порядку.
+    fn records(&self) -> Vec<String> {
+        self.body["records"].as_array().unwrap().iter().map(|record| record["record_id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// О чём вызов с одной записью: запись и событие.
     fn about(&self) -> (String, String) {
-        (self.body["record_id"].as_str().unwrap().to_string(), self.body["event"].as_str().unwrap().to_string())
+        let records = self.body["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "one record: {}", self.text);
+        (records[0]["record_id"].as_str().unwrap().to_string(), self.body["event"].as_str().unwrap().to_string())
     }
 }
 
@@ -333,12 +347,12 @@ async fn a_change_reaches_the_flow_signed_and_exact(db: PgPool) {
     let (id, at) = (call.body["id"].clone(), call.body["at"].as_str().unwrap().to_string());
     assert_eq!(
         call.body,
-        json!({ "id": id, "object": "account", "event": "created", "record_id": acme, "changed": [], "user_id": crm.ids["dana"], "at": at,
-            "record": { "name": "Acme", "phone": null, "size": null, "created_by_id": crm.ids["dana"] } })
+        json!({ "id": id, "object": "account", "event": "created", "moment": "after", "user_id": crm.ids["dana"], "at": at, "records": [
+            { "index": 0, "record_id": acme, "changed": [], "old": null, "record": { "name": "Acme", "phone": null, "size": null, "created_by_id": crm.ids["dana"] } }] })
     );
     assert!(at.len() == 27 && at.ends_with('Z') && at.as_bytes()[10] == b'T', "{at}");
     let row = &crm.rows(&flow).await[0];
-    assert_eq!((&row["id"], &row["status"], &row["attempts"]), (&id, &json!("sending"), &json!(1)));
+    assert_eq!((&row["call_id"], &row["status"], &row["attempts"]), (&id, &json!("sending"), &json!(1)));
     call.accept(41);
     crm.status(&acme, "done").await;
     let row = &crm.rows(&flow).await[0];
@@ -351,7 +365,8 @@ async fn a_change_reaches_the_flow_signed_and_exact(db: PgPool) {
     crm.transaction("root", &format!("UPDATE crm.account SET size = 123456789012345.1234567891 WHERE id = '{acme}'")).await;
     let call = flowman.next().await;
     assert!(call.text.contains("\"size\": 123456789012345.1234567891"), "{}", call.text);
-    assert_eq!((&call.body["changed"], &call.body["user_id"]), (&json!(["size"]), &json!(crm.ids["root"])));
+    let changed = &call.body["records"][0];
+    assert_eq!((&changed["changed"], &changed["old"]["size"], &call.body["user_id"]), (&json!(["size"]), &Value::Null, &json!(crm.ids["root"])));
     // Флоу ответил своим выходом: номера запуска в нём нет.
     call.reply(200, "{\"anything\": true}");
     crm.status(&acme, "done").await;
@@ -360,7 +375,8 @@ async fn a_change_reaches_the_flow_signed_and_exact(db: PgPool) {
     let path = format!("records/account/{acme}");
     crm.ok("dana", "DELETE", &path, None).await;
     let call = flowman.next().await;
-    assert_eq!((call.about().1.as_str(), &call.body["changed"]), ("deleted", &json!([])));
+    let deleted = &call.body["records"][0];
+    assert_eq!((call.about().1.as_str(), &deleted["changed"], &deleted["old"]), ("deleted", &json!([]), &Value::Null));
     call.accept(42);
     crm.ok("dana", "POST", &format!("{path}/undelete"), None).await;
     let call = flowman.next().await;
@@ -537,10 +553,10 @@ async fn events_of_one_record_go_in_turn(db: PgPool) {
     assert_eq!(again.about(), (first.clone(), "created".into()), "the later events wait for the repeat");
     again.accept(2);
     let next = flowman.next().await;
-    assert_eq!((next.about(), &next.body["record"]["phone"]), ((first.clone(), "changed".into()), &json!("1")));
+    assert_eq!((next.about(), &next.body["records"][0]["record"]["phone"]), ((first.clone(), "changed".into()), &json!("1")));
     next.accept(3);
     let next = flowman.next().await;
-    assert_eq!(next.body["record"]["phone"], "2");
+    assert_eq!(next.body["records"][0]["record"]["phone"], "2");
     next.accept(4);
     other.accept(5);
     for record in [first, second, third] {
@@ -649,7 +665,7 @@ async fn a_refused_delivery_waits_for_retry(db: PgPool) {
 
     let done = crm.rows(&flow).await[0]["id"].as_str().unwrap().to_string();
     let retry = |id: &str| format!("{flow}/deliveries/{id}/retry");
-    let id = failed["id"].as_str().unwrap();
+    let (id, call_id) = (failed["id"].as_str().unwrap(), &failed["call_id"]);
     assert_eq!(crm.refused("POST", &retry(&done), None).await.1, "not_failed");
     for missing in ["nope", "00000000-0000-0000-0000-000000000000"] {
         assert_eq!(crm.refused("POST", &retry(missing), None).await.0, 404);
@@ -662,7 +678,7 @@ async fn a_refused_delivery_waits_for_retry(db: PgPool) {
     crm.sql("UPDATE crm.flow_delivery SET first_try_at = now() - interval '5 days 23 hours' WHERE status = 'failed'").await;
     crm.ok("root", "POST", &retry(id), None).await;
     let call = flowman.next().await;
-    assert_eq!(call.body["id"], id);
+    assert_eq!(&call.body["id"], call_id);
     call.reply(403, "authorization denied");
     crm.until("SELECT count(*) = 1 FROM crm.flow_delivery WHERE status = 'failed' AND error LIKE '%403%'").await;
     assert_eq!(crm.ok("root", "POST", &format!("{flow}/retry-failed"), None).await, json!({ "retried": 1 }));
@@ -775,9 +791,10 @@ async fn two_workers_do_not_send_twice(db: PgPool) {
     let mut flowman = Flowman::new().await;
     crm.flow("account", flowman.flow(json!({}))).await;
     let accounts = 20;
-    let made = "INSERT INTO crm.account (name, owner_id) SELECT 'A' || n, crm.system_user_id() FROM generate_series(1, 20) n";
-    crm.transaction("dana", made).await;
-    crm.transaction("dana", "UPDATE crm.account SET phone = '1'").await;
+    for n in 0..accounts {
+        crm.transaction("dana", &format!("INSERT INTO crm.account (name, owner_id) VALUES ('A{n}', crm.system_user_id())")).await;
+        crm.transaction("dana", &format!("UPDATE crm.account SET phone = '1' WHERE name = 'A{n}'")).await;
+    }
     // Доставку берут не мгновенно: остальные работники смотрят в очередь, пока первый ещё не зафиксировал свою аренду.
     crm.sql("CREATE FUNCTION public.slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(0.05); RETURN NEW; END'").await;
     crm.sql(
@@ -1120,7 +1137,9 @@ async fn a_busy_flowman_pauses_the_whole_flow(db: PgPool) {
 
     // По пять в секунду; остальным — 429.
     crm.sql("DELETE FROM crm.flow_delivery").await;
-    crm.transaction("dana", "INSERT INTO crm.account (name, owner_id) SELECT 'A' || n, crm.system_user_id() FROM generate_series(1, 30) n").await;
+    for n in 0..30 {
+        crm.transaction("dana", &format!("INSERT INTO crm.account (name, owner_id) VALUES ('A{n}', crm.system_user_id())")).await;
+    }
     let started = Instant::now();
     let (mut window, mut left, mut windows, mut refused) = (Instant::now(), 5, 1, 0);
     let mut taken = Vec::new();
@@ -1160,7 +1179,7 @@ async fn a_failed_delivery_forgets_a_purged_record(db: PgPool) {
     crm.transaction("root", &format!("SELECT crm.purge_record('{acme}')")).await;
     created.reply(404, "Flow not found");
     let deleted = flowman.next().await;
-    assert_eq!((deleted.about().1.as_str(), &deleted.body["record"]["name"]), ("deleted", &json!("Acme")));
+    assert_eq!((deleted.about().1.as_str(), &deleted.body["records"][0]["record"]["name"]), ("deleted", &json!("Acme")));
     let failed = crm.ok("root", "GET", &format!("{flow}/deliveries?status=failed"), None).await["rows"][0]["id"].as_str().unwrap().to_string();
     let kept: Value = sqlx::query_scalar("SELECT payload FROM crm.flow_delivery WHERE status = 'failed'").fetch_one(&db).await.unwrap();
     assert_eq!(kept, json!({}));
@@ -1260,7 +1279,7 @@ async fn a_flow_leaves_nothing_behind(db: PgPool) {
     assert_eq!((rows.len(), &rows[0]["status"], &rows[0]["record_name"]), (1, &json!("pending"), &Value::Null));
     let worker = Worker::new(&db);
     let call = flowman.next().await;
-    assert_eq!((call.about(), &call.body["record"]), ((one.clone(), "deleted".into()), &json!({ "name": "One" })));
+    assert_eq!((call.about(), &call.body["records"][0]["record"]), ((one.clone(), "deleted".into()), &json!({ "name": "One" })));
     call.accept(2);
     crm.status(&one, "done").await;
     drop(worker);
@@ -1405,16 +1424,16 @@ async fn a_button_sends_the_record_as_it_is_now(db: PgPool) {
     assert!(call.text.contains("\"size\": 123456789012345.1234567891"), "{}", call.text);
     let (delivery, at) = (call.body["id"].clone(), call.body["at"].clone());
     let mut told = call.body.clone();
-    told["record"].as_object_mut().unwrap().remove("size");
+    told["records"][0]["record"].as_object_mut().unwrap().remove("size");
     assert_eq!(
         told,
-        json!({ "id": delivery, "object": "account", "event": "requested", "record_id": acme, "changed": [], "user_id": crm.ids["dana"], "at": at,
-            "record": { "name": "Acme", "phone": "1" } })
+        json!({ "id": delivery, "object": "account", "event": "requested", "moment": "after", "user_id": crm.ids["dana"], "at": at,
+            "records": [{ "index": 0, "record_id": acme, "changed": [], "old": null, "record": { "name": "Acme", "phone": "1" } }] })
     );
     call.accept(41);
     crm.status(&acme, "done").await;
     let row = &crm.rows(&flow).await[0];
-    assert_eq!((&row["id"], &row["event"], &row["run_id"], &row["run_status"], &row["run_ended_at"]), (&delivery, &json!("requested"), &json!(41), &json!("started"), &Value::Null));
+    assert_eq!((&row["call_id"], &row["event"], &row["run_id"], &row["run_status"], &row["run_ended_at"]), (&delivery, &json!("requested"), &json!(41), &json!("started"), &Value::Null));
     let card = crm.card("dana", &acme).await;
     assert_eq!(card["buttons"], json!([{ "id": button, "label": "Send to billing", "busy": false }]));
     let run = &card["runs"][0];
@@ -1668,7 +1687,7 @@ async fn flowman_tells_how_a_run_ended(db: PgPool) {
     call.reply(500, "the run failed");
     crm.until("SELECT count(*) = 1 FROM crm.flow_delivery WHERE status = 'failed'").await;
     assert_eq!(shown("dana").await, is("failed", "failed", Some("30")));
-    crm.ok("root", "POST", &format!("{flow}/deliveries/{delivery}/retry"), None).await;
+    crm.ok("root", "POST", &format!("{flow}/deliveries/{}/retry", crm.rows(&flow).await[0]["id"].as_str().unwrap()), None).await;
     let again = flowman.next().await;
     assert_eq!(again.body["id"], json!(delivery));
     again.accept(51);
@@ -1711,8 +1730,10 @@ async fn only_a_program_tells_how_a_run_ended(db: PgPool) {
     let (button, flow) = crm.button(&flowman, &[&standard], json!({})).await;
     let acme = crm.account("Acme").await;
     crm.press("dana", &acme, &button).await;
-    let delivery = crm.rows(&flow).await[0]["id"].as_str().unwrap().to_string();
+    // Номер у вызова появляется, когда его отправляют.
+    let delivery: String = sqlx::query_scalar("UPDATE crm.flow_delivery SET call_id = gen_random_uuid() RETURNING call_id::text").fetch_one(&db).await.unwrap();
     let path = format!("flow-runs/{delivery}");
+    assert_eq!(crm.ended(&token, crm.rows(&flow).await[0]["id"].as_str().unwrap(), end(1, "completed", 1)).await, 404, "the number of a row is not the number of a call");
 
     for who in ["dana", "root"] {
         let (status, answer) = crm.call(who, "POST", &path, Some(end(1, "completed", 1))).await;
@@ -1790,4 +1811,219 @@ async fn a_deleted_record_leaves_no_words_of_flowman(db: PgPool) {
     assert_eq!(shown().await, (json!("failed"), Some("10".into()), Value::Null));
     assert_eq!(crm.ended(&token, &delivery, failed(20)).await, 204);
     assert_eq!(shown().await, (json!("failed"), Some("20".into()), Value::Null));
+}
+
+/// Пачка из двухсот записей — один вызов: по порядку, с прежними значениями, а исход и конец запуска достаются всем.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn one_save_of_many_records_is_one_call(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let _worker = Worker::new(&db);
+    let token = crm.token("dana").await;
+    let flow = crm.flow("account", flowman.flow(json!({ "sent_fields": ["name", "phone"] }))).await;
+
+    let new: Vec<Value> = (0..200).map(|n| json!({ "name": format!("A{n}"), "phone": "0" })).collect();
+    let ids = crm.batch(new).await;
+    let call = flowman.next().await;
+    assert_eq!((&call.body["event"], &call.body["moment"], call.records()), (&json!("created"), &json!("after"), ids.clone()));
+    let last = &call.body["records"][199];
+    assert_eq!(last, &json!({ "index": 199, "record_id": ids[199], "changed": [], "record": { "name": "A199", "phone": "0" }, "old": null }));
+    call.accept(1);
+    crm.until("SELECT count(*) = 200 FROM crm.flow_delivery WHERE status = 'done' AND run_id = 1").await;
+
+    let changes = ids.iter().enumerate().map(|(n, id)| json!({ "id": id, "phone": n.to_string() })).collect();
+    crm.batch(changes).await;
+    let call = flowman.next().await;
+    // Запись 0 не изменилась: телефон у неё тот же.
+    assert_eq!((&call.body["event"], call.records()), (&json!("changed"), ids[1..].to_vec()));
+    let seen = &call.body["records"][6];
+    assert_eq!((&seen["index"], &seen["changed"], &seen["record"]["phone"], &seen["old"]), (&json!(6), &json!(["phone"]), &json!("7"), &json!({ "name": "A7", "phone": "0" })));
+    let id = call.body["id"].as_str().unwrap().to_string();
+    // Конец запуска обогнал ответ на вызов.
+    assert_eq!(crm.ended(&token, &id, end(2, "failed", 10)).await, 204);
+    call.accept(2);
+    crm.until("SELECT count(*) = 399 FROM crm.flow_delivery WHERE status = 'done'").await;
+    let kept: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE run_id = 2 AND run_status = 'failed' AND call_id = $1::uuid), count(DISTINCT call_id),
+                count(*) FILTER (WHERE payload <> '{}' OR payload_before IS NOT NULL) FROM crm.flow_delivery",
+    )
+    .bind(&id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(kept, (199, 2, 0));
+    let row = &crm.rows(&flow).await[0];
+    assert_eq!((&row["call_id"], &row["run_status"], &row["attempts"]), (&json!(id), &json!("failed"), &json!(1)));
+    assert!(flowman.is_quiet());
+
+    // Больше двухсот — несколько вызовов; создания и правки одной транзакции — разные, и пользователь у вызова один.
+    crm.sql("DELETE FROM crm.flow_delivery").await;
+    let made = "INSERT INTO crm.account (name, owner_id) SELECT 'B' || n, crm.system_user_id() FROM generate_series(1, 401) n;
+                UPDATE crm.account SET phone = 'x' WHERE name = 'A1' OR name = 'A2'";
+    crm.transaction("root", made).await;
+    let mut sizes = Vec::new();
+    let mut seen = Vec::new();
+    for run in 3..7 {
+        let call = flowman.next().await;
+        sizes.push((call.body["event"].as_str().unwrap().to_string(), call.records().len()));
+        seen.extend(call.records());
+        call.accept(run);
+    }
+    sizes.sort();
+    assert_eq!(sizes, [("changed".to_string(), 2), ("created".into(), 1), ("created".into(), 200), ("created".into(), 200)]);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 403);
+    crm.until("SELECT bool_and(status = 'done' AND attempts = 1) FROM crm.flow_delivery").await;
+    assert!(flowman.is_quiet());
+}
+
+/// Прежние значения — какими они были до первой правки, которую подписка заметила.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn old_values_are_from_before_the_transaction(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let acme = crm.account("Acme").await;
+    crm.phone(&acme, "1").await;
+    crm.flow("account", flowman.flow(json!({ "sent_fields": ["phone", "website"], "watched_fields": ["phone"] }))).await;
+    let _worker = Worker::new(&db);
+    let change = |set: &str| format!("UPDATE crm.account SET {set} WHERE id = '{acme}'");
+    crm.transaction("dana", &[change("website = 'a.example'"), change("phone = '2'"), change("phone = '3', website = 'b.example'")].join(";")).await;
+    let call = flowman.next().await;
+    let record = &call.body["records"][0];
+    assert_eq!((&record["old"], &record["record"]), (&json!({ "phone": "1", "website": "a.example" }), &json!({ "phone": "3", "website": "b.example" })));
+    call.accept(1);
+    crm.status(&acme, "done").await;
+    // Побывала в корзине и вернулась — прежние те же.
+    crm.transaction("dana", &[change("is_deleted = true"), change("is_deleted = false"), change("phone = '4'")].join(";")).await;
+    let call = flowman.next().await;
+    assert_eq!((call.about().1.as_str(), &call.body["records"][0]["old"]["phone"]), ("changed", &json!("3")));
+    call.accept(2);
+}
+
+/// Запись, у которой впереди недоставленное событие, в вызов не входит: остальных она не держит и уходит потом своим.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_record_with_an_earlier_event_misses_the_call(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.flow("account", flowman.flow(json!({}))).await;
+    let ids = crm.batch((0..3).map(|n| json!({ "name": format!("A{n}") })).collect()).await;
+    crm.sql("DELETE FROM crm.flow_delivery").await;
+    let _worker = Worker::new(&db);
+    crm.phone(&ids[1], "early").await;
+    let early = flowman.next().await;
+    crm.batch(ids.iter().map(|id| json!({ "id": id, "phone": "late" })).collect()).await;
+    let call = flowman.next().await;
+    assert_eq!(call.records(), [ids[0].clone(), ids[2].clone()]);
+    let indexes: Vec<&Value> = call.body["records"].as_array().unwrap().iter().map(|record| &record["index"]).collect();
+    assert_eq!(indexes, [&json!(0), &json!(1)], "the place in this call");
+    // Ранняя ждёт повтора — поздняя всё ещё за ней.
+    early.reply(503, "busy");
+    call.accept(1);
+    let early = flowman.next().await;
+    assert_eq!(early.body["records"][0]["record"]["phone"], "early");
+    assert!(flowman.is_quiet());
+    early.accept(2);
+    let late = flowman.next().await;
+    assert_eq!((late.about(), &late.body["records"][0]["record"]["phone"]), ((ids[1].clone(), "changed".into()), &json!("late")));
+    late.accept(3);
+    crm.until("SELECT count(*) = 4 AND bool_and(status = 'done') FROM crm.flow_delivery").await;
+}
+
+/// Повтор — тот же номер и те же записи. Retry одной строки возвращает весь вызов, но без окончательно удалённой записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_call_is_repeated_whole(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let flow = crm.flow("account", flowman.flow(json!({}))).await;
+    let _worker = Worker::new(&db);
+    let ids = crm.batch((0..3).map(|n| json!({ "name": format!("A{n}") })).collect()).await;
+    let first = flowman.next().await;
+    let (id, body) = (first.body["id"].clone(), first.body.clone());
+    crm.phone(&ids[0], "1").await;
+    first.reply(503, "busy");
+    crm.until("SELECT count(*) = 4 FROM crm.flow_delivery WHERE status = 'pending'").await;
+
+    // Одну строку держит чужая транзакция: без неё вызов не уйдёт, а прочие её не ждут.
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.flow_delivery WHERE record_id = $1 AND event = 'created' FOR UPDATE").bind(&ids[2]).execute(&mut *held).await.unwrap();
+    crm.sql(&format!("UPDATE crm.flow_delivery SET next_try_at = now() WHERE record_id <> '{}'", ids[2])).await;
+    crm.sql("SELECT pg_notify('crm_flows', '')").await;
+    let other = crm.account("Other").await;
+    let call = flowman.next().await;
+    assert_eq!(call.about().0, other);
+    call.accept(1);
+    crm.status(&other, "done").await;
+    assert!(flowman.is_quiet(), "a part of a call is not sent");
+    held.rollback().await.unwrap();
+    crm.hurry("next_try_at = now()").await;
+    let again = flowman.next().await;
+    assert_eq!(again.body, body, "the same records under the same number");
+    again.reply(404, "no such flow");
+    // Следующее событие записи неудача не держит.
+    let next = flowman.next().await;
+    assert_eq!(next.about(), (ids[0].clone(), "changed".into()));
+    next.accept(2);
+    crm.until("SELECT count(*) = 3 FROM crm.flow_delivery WHERE status = 'failed' AND error LIKE '%404%' AND attempts = 2").await;
+
+    crm.ok("dana", "DELETE", &format!("records/account/{}", ids[1]), None).await;
+    let binned = flowman.next().await;
+    assert_eq!(binned.about().1, "deleted");
+    binned.accept(3);
+    crm.until("SELECT count(*) = 3 FROM crm.flow_delivery WHERE status = 'done'").await;
+    crm.transaction("root", &format!("SELECT crm.purge_record('{}')", ids[1])).await;
+    let failed = crm.ok("root", "GET", &format!("{flow}/deliveries?status=failed"), None).await["rows"].clone();
+    assert_eq!((failed.as_array().unwrap().len(), &failed[0]["call_id"], &failed[1]["call_id"]), (2, &id, &id));
+    crm.ok("root", "POST", &format!("{flow}/deliveries/{}/retry", failed[0]["id"].as_str().unwrap()), None).await;
+    let call = flowman.next().await;
+    assert_eq!((&call.body["id"], call.records()), (&id, vec![ids[0].clone(), ids[2].clone()]));
+    call.accept(4);
+    crm.until("SELECT bool_and(status = 'done') FROM crm.flow_delivery").await;
+    assert!(flowman.is_quiet());
+}
+
+/// Одна занятая строка не отбирает аренду у вызова: он ещё идёт, и второй раз его не шлют.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_call_keeps_its_lease_while_a_row_is_busy(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.flow("account", flowman.flow(json!({}))).await;
+    let _worker = Worker::with(&db, Vec::new(), Duration::from_secs(3));
+    let ids = crm.batch((0..2).map(|n| json!({ "name": format!("A{n}") })).collect()).await;
+    let call = flowman.next().await;
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.flow_delivery WHERE record_id = $1 FOR UPDATE").bind(&ids[1]).execute(&mut *held).await.unwrap();
+    crm.until(&format!("SELECT leased_until < now() FROM crm.flow_delivery WHERE record_id = '{}'", ids[1])).await;
+    held.rollback().await.unwrap();
+    crm.sql("SELECT pg_notify('crm_flows', '')").await;
+    // Работник посмотрел в очередь: новую запись он отправил.
+    let next = crm.account("Next").await;
+    let other = flowman.next().await;
+    assert_eq!(other.about().0, next, "the call is not sent twice");
+    other.accept(1);
+    call.accept(2);
+    crm.until("SELECT count(*) = 3 AND bool_and(status = 'done' AND attempts = 1) FROM crm.flow_delivery").await;
+}
+
+/// Вызов — до четырёх мегабайт; запись больше этого идёт одна.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_large_transaction_is_several_calls(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "story", "type": "textarea", "label": "Story" }))).await;
+    crm.flow("account", flowman.flow(json!({ "sent_fields": ["name", "story"] }))).await;
+    let made = "INSERT INTO crm.account (name, story, owner_id)
+                SELECT 'A' || n, repeat('x', size), crm.system_user_id() FROM unnest(ARRAY[1500000, 1500000, 1500000, 5000000, 10, 10]) WITH ORDINALITY s (size, n) ORDER BY n";
+    crm.transaction("root", made).await;
+    let _worker = Worker::new(&db);
+    let mut calls = Vec::new();
+    for run in 0..4 {
+        let call = flowman.next().await;
+        let names: Vec<String> = call.body["records"].as_array().unwrap().iter().map(|r| r["record"]["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.len() == 1 || call.text.len() <= (4 << 20) + 1000, "{names:?}: {}", call.text.len());
+        calls.push(names.join(" "));
+        call.accept(run);
+    }
+    calls.sort();
+    assert_eq!(calls, ["A1 A2", "A3", "A4", "A5 A6"]);
 }

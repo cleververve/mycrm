@@ -394,7 +394,7 @@ pub async fn deliveries(
         "SELECT jsonb_build_object(
             'total', (SELECT count(*) FROM crm.flow_delivery WHERE subscription_id = $1::uuid AND status <> 'skipped' AND ($2::text IS NULL OR status = $2)),
             'rows', (SELECT coalesce(jsonb_agg(jsonb_build_object(
-                                'id', d.id, 'event', d.event, 'record_id', d.record_id, 'record_name', t.name, 'status', d.status,
+                                'id', d.id, 'call_id', d.call_id, 'event', d.event, 'record_id', d.record_id, 'record_name', t.name, 'status', d.status,
                                 'attempts', d.attempts, 'next_try_at', CASE WHEN d.status = 'pending' THEN greatest(d.next_try_at, (SELECT paused_until FROM crm.flow_subscription WHERE id = $1::uuid)) END,
                                 'error', d.error, 'run_id', d.run_id, 'run_status', {RUN_STATUS}, 'run_error', d.run_error, 'run_ended_at', d.run_ended_at,
                                 'created_date', d.created_date, 'finished_date', d.finished_date)
@@ -426,7 +426,11 @@ const REQUEUE: &str = "status = 'pending', finished_date = NULL, next_try_at = n
 /// Дольше Flowman мог забыть ключ повтора, и флоу начался бы второй раз.
 const TOO_OLD: &str = "first_try_at < now() - interval '6 days'";
 
-/// `POST /api/objects/{object}/flows/{id}/deliveries/{delivery}/retry`.
+fn not_failed() -> ApiError {
+    ApiError::conflict("not_failed", "only a failed delivery can be retried")
+}
+
+/// `POST /api/objects/{object}/flows/{id}/deliveries/{delivery}/retry` — повторяет весь вызов, в котором ушла доставка.
 pub async fn retry(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -438,7 +442,7 @@ pub async fn retry(
     read_one(&mut tx, &obj, &id).await?;
     let found: Option<(bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT status = 'failed', record_gone, coalesce({TOO_OLD}, false) FROM crm.flow_delivery
-          WHERE id::text = $1 AND subscription_id = $2::uuid AND status <> 'skipped' FOR UPDATE"
+          WHERE id::text = $1 AND subscription_id = $2::uuid AND status <> 'skipped'"
     )))
     .bind(&delivery)
     .bind(&id)
@@ -446,7 +450,7 @@ pub async fn retry(
     .await?;
     match found {
         None => return Err(ApiError::not_found(format!("delivery \"{delivery}\" not found"))),
-        Some((false, ..)) => return Err(ApiError::conflict("not_failed", "only a failed delivery can be retried")),
+        Some((false, ..)) => return Err(not_failed()),
         Some((_, true, _)) => {
             let text = "the record was deleted for good, and its values are not kept: this delivery cannot be retried";
             return Err(ApiError::conflict("record_gone", text));
@@ -457,7 +461,16 @@ pub async fn retry(
         }
         Some(_) => {}
     }
-    sqlx::query(AssertSqlSafe(format!("UPDATE crm.flow_delivery SET {REQUEUE} WHERE id = $1::uuid"))).bind(&delivery).execute(&mut *tx).await?;
+    let sql = format!(
+        "UPDATE crm.flow_delivery SET {REQUEUE}
+          WHERE id IN (SELECT o.id FROM crm.flow_delivery d JOIN crm.flow_delivery o ON o.call_id = d.call_id
+                        WHERE d.id = $1::uuid AND o.status = 'failed' AND NOT o.record_gone ORDER BY o.record_id FOR NO KEY UPDATE OF o)"
+    );
+    let requeued = sqlx::query(AssertSqlSafe(sql)).bind(&delivery).execute(&mut *tx).await?.rows_affected();
+    if requeued == 0 {
+        // Тем временем её повторил другой запрос.
+        return Err(not_failed());
+    }
     wake(&mut tx).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -473,7 +486,11 @@ pub async fn retry_failed(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &name).await?;
     read_one(&mut tx, &obj, &id).await?;
-    let sql = format!("UPDATE crm.flow_delivery SET {REQUEUE} WHERE subscription_id = $1::uuid AND status = 'failed' AND NOT record_gone AND NOT {TOO_OLD}");
+    let sql = format!(
+        "UPDATE crm.flow_delivery SET {REQUEUE}
+          WHERE id IN (SELECT id FROM crm.flow_delivery
+                        WHERE subscription_id = $1::uuid AND status = 'failed' AND NOT record_gone AND NOT {TOO_OLD} ORDER BY record_id FOR NO KEY UPDATE)"
+    );
     let retried = sqlx::query(AssertSqlSafe(sql)).bind(&id).execute(&mut *tx).await?.rows_affected();
     wake(&mut tx).await?;
     tx.commit().await?;

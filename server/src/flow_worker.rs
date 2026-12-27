@@ -1,6 +1,6 @@
 //! Отправка событий записей и нажатых кнопок во Flowman (MC-64, `docs/flows.md`, «Доставка»). Очередь — таблица `crm.flow_delivery`: работник
-//! берёт доставку в аренду, вызывает флоу без соединения с базой и записывает исход. Повторы и сроки ведёт база, поэтому
-//! остановка сервера посреди отправки ничего не теряет.
+//! собирает из доставок одной транзакции вызов, берёт его в аренду, вызывает флоу без соединения с базой и записывает исход. Повторы
+//! и сроки ведёт база, поэтому остановка сервера посреди отправки ничего не теряет.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,7 +13,7 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde_json::value::RawValue;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 use tokio::task::{Id, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -27,7 +27,11 @@ const TICK: Duration = Duration::from_secs(15);
 const CLEANING: Duration = Duration::from_secs(3600);
 const AFTER_FAILURE: Duration = Duration::from_secs(5);
 const BLOCKED: Duration = Duration::from_secs(1);
-/// Сколько доставка ждёт работника, который её взял и пропал. У начатой отправки аренду продлевают трижды за это время.
+/// Записей в одном вызове.
+const MAX_RECORDS: i64 = 200;
+/// Байт в записях одного вызова; запись больше этого идёт одна.
+const MAX_BYTES: i64 = 4 << 20;
+/// Сколько вызов ждёт работника, который его взял и пропал. У начатой отправки аренду продлевают трижды за это время.
 pub const LEASE: Duration = Duration::from_secs(30);
 /// Сколько остановка сервера ждёт начатых отправок.
 pub const GRACE: Duration = Duration::from_secs(5);
@@ -36,9 +40,9 @@ pub(crate) const NOT_ACCEPTED: &str = "the flow answers with its output: set res
 /// Срок вышел раньше, чем кто-нибудь ответил.
 pub(crate) const OUT_OF_TIME: &str = "Flowman could not be reached in time";
 
-/// Доставка в аренде. Без `Debug`: в ней адрес и секрет.
-#[derive(sqlx::FromRow)]
+/// Вызов в аренде: доставки одной транзакции, подписки, события и пользователя. Без `Debug`: в нём адрес и секрет.
 struct Taken {
+    /// Номер вызова, он же ключ повтора.
     id: String,
     /// Номер попытки, он же признак аренды: исход прежней запишется, только пока номер тот же.
     attempts: i32,
@@ -51,6 +55,24 @@ struct Taken {
     /// JSON текстом базы: через `serde_json::Value` длинные числа потеряли бы точность.
     body: String,
 }
+
+/// Первая готовая доставка очереди: с ней уйдут остальные из её транзакции.
+#[derive(sqlx::FromRow)]
+struct Lead {
+    /// Номер вызова: у ещё не отправленной — новый.
+    call: String,
+    is_repeat: bool,
+    starts_series: bool,
+    subscription: String,
+    xid: String,
+    event: String,
+    user_id: String,
+    created_date: String,
+    number: i64,
+}
+
+/// Вызовы в пути: номер вызова и номер попытки.
+type Held = HashMap<Id, (String, i32)>;
 
 enum Outcome {
     Done { run: Option<i64>, warning: Option<&'static str> },
@@ -103,8 +125,7 @@ async fn send_all(db: &PgPool, roots: Vec<Vec<u8>>, lease: Duration, stop: impl 
     let own = PgPoolOptions::new().max_connections(1).max_lifetime(None).idle_timeout(None).connect_lazy_with((*db.connect_options()).clone());
     let mut listener = None;
     let mut sending = JoinSet::new();
-    // Взятые доставки с номерами попыток.
-    let mut held: HashMap<Id, (String, i32)> = HashMap::new();
+    let mut held: Held = HashMap::new();
     let mut renewal = tokio::time::interval_at(Instant::now() + lease / 3, lease / 3);
     renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut stop = pin!(stop);
@@ -124,9 +145,9 @@ async fn send_all(db: &PgPool, roots: Vec<Vec<u8>>, lease: Duration, stop: impl 
         };
         let wait = match taken {
             Ok((taken, wait)) => {
-                for delivery in taken {
-                    let hold = (delivery.id.clone(), delivery.attempts);
-                    held.insert(sending.spawn(deliver(db.clone(), Arc::clone(&roots), delivery)).id(), hold);
+                for call in taken {
+                    let hold = (call.id.clone(), call.attempts);
+                    held.insert(sending.spawn(deliver(db.clone(), Arc::clone(&roots), call)).id(), hold);
                 }
                 wait
             }
@@ -139,7 +160,7 @@ async fn send_all(db: &PgPool, roots: Vec<Vec<u8>>, lease: Duration, stop: impl 
             biased;
             () = &mut stop => break,
             _ = renewal.tick(), if !held.is_empty() => if let Err(error) = renew(db, &held, lease).await {
-                // Не продлили — доставка уйдёт ещё раз с тем же ключом.
+                // Не продлили — вызов уйдёт ещё раз с тем же ключом.
                 tracing::warn!("flows, leases: {error}");
             },
             Some(ended) = sending.join_next_with_id() => forget(&mut held, ended),
@@ -163,28 +184,28 @@ async fn send_all(db: &PgPool, roots: Vec<Vec<u8>>, lease: Duration, stop: impl 
     }
 }
 
-fn forget(held: &mut HashMap<Id, (String, i32)>, ended: Result<(Id, ()), tokio::task::JoinError>) {
+fn forget(held: &mut Held, ended: Result<(Id, ()), tokio::task::JoinError>) {
     let id = match ended {
         Ok((id, ())) => id,
         Err(error) => {
-            // Аренда кончится сама, и доставка уйдёт снова.
-            tracing::error!("a flow delivery was cut short: {error}");
+            // Аренда кончится сама, и вызов уйдёт снова.
+            tracing::error!("a call of a flow was cut short: {error}");
             error.id()
         }
     };
     held.remove(&id);
 }
 
-fn columns(held: &HashMap<Id, (String, i32)>) -> (Vec<&str>, Vec<i32>) {
+fn columns(held: &Held) -> (Vec<&str>, Vec<i32>) {
     held.values().map(|(id, attempts)| (id.as_str(), *attempts)).unzip()
 }
 
 /// Начатые отправки ещё идут. Строку, занятую другой транзакцией, не ждут: за ней встали бы и остальные.
-async fn renew(db: &PgPool, held: &HashMap<Id, (String, i32)>, lease: Duration) -> Result<(), sqlx::Error> {
+async fn renew(db: &PgPool, held: &Held, lease: Duration) -> Result<(), sqlx::Error> {
     let (ids, attempts) = columns(held);
     sqlx::query(
         "UPDATE crm.flow_delivery SET leased_until = now() + make_interval(secs => $3)
-          WHERE id IN (SELECT d.id FROM crm.flow_delivery d JOIN unnest($1::text[], $2::int4[]) h (id, attempts) ON d.id = h.id::uuid
+          WHERE id IN (SELECT d.id FROM crm.flow_delivery d JOIN unnest($1::text[], $2::int4[]) h (id, attempts) ON d.call_id = h.id::uuid
                         WHERE d.status = 'sending' AND d.attempts = h.attempts FOR UPDATE OF d SKIP LOCKED)",
     )
     .bind(ids)
@@ -195,12 +216,12 @@ async fn renew(db: &PgPool, held: &HashMap<Id, (String, i32)>, lease: Duration) 
     Ok(())
 }
 
-async fn release(db: &PgPool, held: &HashMap<Id, (String, i32)>) -> Result<(), sqlx::Error> {
+async fn release(db: &PgPool, held: &Held) -> Result<(), sqlx::Error> {
     let (ids, attempts) = columns(held);
     sqlx::query(
         "UPDATE crm.flow_delivery d SET status = 'pending', leased_until = NULL
            FROM unnest($1::text[], $2::int4[]) h (id, attempts)
-          WHERE d.id = h.id::uuid AND d.attempts = h.attempts AND d.status = 'sending'",
+          WHERE d.call_id = h.id::uuid AND d.attempts = h.attempts AND d.status = 'sending'",
     )
     .bind(ids)
     .bind(attempts)
@@ -214,54 +235,42 @@ async fn clean(db: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Берёт в аренду до `free` доставок: они взяты, когда транзакция зафиксирована. Последним — через сколько подойдёт следующий
+/// У записи впереди нет ни более раннего события, ни того, что отправляется сейчас: повтор прежнего (Retry) бывает и позже
+/// следующего. `delivery` — имя строки, о которой речь.
+fn in_turn(delivery: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM crm.flow_delivery o
+                      WHERE o.record_id = {delivery}.record_id AND o.subscription_id = {delivery}.subscription_id AND o.id <> {delivery}.id
+                        AND o.status IN ('pending', 'sending') AND (o.status = 'sending' OR o.number < {delivery}.number))"
+    )
+}
+
+/// Берёт в аренду до `free` вызовов: они взяты, когда транзакция зафиксирована. Последним — через сколько подойдёт следующий
 /// срок: доставки, паузы или аренды.
 async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Transaction<'static, Postgres>, Vec<Taken>, Duration), sqlx::Error> {
     let mut tx = db.begin().await?;
+    // Работники берут по очереди: вдвоём они разделили бы одну транзакцию на два вызова.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('crm.flow_delivery', 0))").execute(&mut *tx).await?;
+    // Аренда вызова кончилась, когда не продлена ни у одной его доставки: занятую строку продление обходит.
     sqlx::query(
         "UPDATE crm.flow_delivery SET status = 'pending', leased_until = NULL
-          WHERE id IN (SELECT id FROM crm.flow_delivery WHERE status = 'sending' AND leased_until <= now() FOR UPDATE SKIP LOCKED)",
+          WHERE id IN (SELECT d.id FROM crm.flow_delivery d
+                        WHERE d.status = 'sending' AND d.leased_until <= now()
+                          AND NOT EXISTS (SELECT 1 FROM crm.flow_delivery o WHERE o.call_id = d.call_id AND o.leased_until > now())
+                          FOR UPDATE SKIP LOCKED)",
     )
     .execute(&mut *tx)
     .await?;
-    // Меньше занятые подписки — первыми: зависший флоу с длинной очередью не займёт все места. У записи впереди нет ни
-    // более раннего события, ни того, что отправляется сейчас: повтор прежнего (Retry) бывает и позже следующего.
-    let taken: Vec<Taken> = sqlx::query_as(
-        "WITH picked AS MATERIALIZED (
-            SELECT w.id, w.starts_series
-              FROM crm.flow_subscription s
-             CROSS JOIN LATERAL (SELECT count(*) AS n FROM crm.flow_delivery o WHERE o.subscription_id = s.id AND o.status = 'sending') busy
-             -- Предел — постоянный: по нему очередь из тысяч доставок читается с начала, а не вся.
-             CROSS JOIN LATERAL (
-                    SELECT x.id, x.next_try_at, x.starts_series, row_number() OVER (ORDER BY x.next_try_at, x.number) AS place
-                      FROM (SELECT d.id, d.next_try_at, d.number, d.series_from IS NULL AS starts_series
-                              FROM crm.flow_delivery d
-                             WHERE d.subscription_id = s.id AND d.status = 'pending' AND d.next_try_at <= now()
-                               AND NOT EXISTS (SELECT 1 FROM crm.flow_delivery o
-                                                WHERE o.record_id = d.record_id AND o.subscription_id = d.subscription_id AND o.id <> d.id
-                                                  AND o.status IN ('pending', 'sending') AND (o.status = 'sending' OR o.number < d.number))
-                             ORDER BY d.next_try_at, d.number
-                             LIMIT 2
-                               FOR UPDATE SKIP LOCKED) x) w
-             WHERE busy.n + w.place <= 2 AND (s.paused_until IS NULL OR s.paused_until <= now())
-             ORDER BY busy.n, w.next_try_at
-             LIMIT $1)
-         UPDATE crm.flow_delivery d
-            SET status = 'sending', attempts = d.attempts + 1, leased_until = now() + make_interval(secs => $2),
-                first_try_at = coalesce(d.first_try_at, now()), series_from = coalesce(d.series_from, now())
-           FROM picked, crm.flow_subscription s
-          WHERE d.id = picked.id AND s.id = d.subscription_id
-         RETURNING d.id::text, d.attempts, crm.flow_give_up_at(d) <= now() AS is_late, picked.starts_series, s.url, s.secret,
-                   jsonb_build_object(
-                       'id', d.id, 'object', (SELECT relname FROM pg_class WHERE oid = d.object_rel), 'event', d.event,
-                       'record_id', d.record_id, 'changed', CASE WHEN d.event = 'changed' THEN d.changed ELSE '{}' END,
-                       'record', d.payload, 'user_id', d.user_id,
-                       'at', to_char(d.created_date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))::text AS body",
-    )
-    .bind(free as i64)
-    .bind(lease.as_secs_f64())
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut taken = Vec::new();
+    let mut set_aside: Vec<String> = Vec::new();
+    while taken.len() < free {
+        let Some(lead) = next(&mut tx, &set_aside).await? else { break };
+        if !gather(&mut tx, &lead).await? {
+            set_aside.push(lead.call);
+            continue;
+        }
+        taken.push(lease_call(&mut tx, lead, lease).await?);
+    }
     let soonest: Option<f64> = sqlx::query_scalar(
         "SELECT extract(epoch FROM min(at) - now())::float8
            FROM (SELECT greatest(d.next_try_at, s.paused_until) AS at
@@ -281,18 +290,126 @@ async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Transaction<
     Ok((tx, taken, wait))
 }
 
-async fn deliver(db: PgPool, roots: Arc<Vec<Vec<u8>>>, delivery: Taken) {
-    let outcome = if delivery.is_late { Outcome::Failed { error: None } } else { send(&delivery, &roots).await };
-    if let Err(error) = finish(&db, &delivery, outcome).await {
-        tracing::error!("flow delivery {}: its result is not saved, it will be sent again: {error}", delivery.id);
+/// Первая доставка следующего вызова. Меньше занятые подписки — первыми: зависший флоу с длинной очередью не займёт все места.
+/// `set_aside` — вызовы, которые сейчас не взять.
+async fn next(conn: &mut PgConnection, set_aside: &[String]) -> Result<Option<Lead>, sqlx::Error> {
+    // Повтор вызова начинает первая из его доставок, и только когда свободны все: шлют тот же состав.
+    let sql = format!(
+        "SELECT coalesce(w.call_id, gen_random_uuid())::text AS call, w.call_id IS NOT NULL AS is_repeat, w.series_from IS NULL AS starts_series,
+                s.id::text AS subscription, w.xid::text, w.event, w.user_id::text, w.created_date::text, w.number
+           FROM crm.flow_subscription s
+          CROSS JOIN LATERAL (SELECT count(DISTINCT o.call_id) AS n FROM crm.flow_delivery o WHERE o.subscription_id = s.id AND o.status = 'sending') busy
+          -- Предел — постоянный: по нему очередь из тысяч доставок читается с начала, а не вся. OFFSET 0 — чтобы и повторяемый
+          -- вызов проверялся по своим строкам, а не по всей таблице разом.
+          CROSS JOIN LATERAL (
+                 SELECT d.* FROM crm.flow_delivery d
+                  WHERE d.subscription_id = s.id AND d.status = 'pending' AND d.next_try_at <= now()
+                    AND CASE WHEN d.call_id IS NULL THEN {}
+                             ELSE d.call_id <> ALL ($1::text[]::uuid[])
+                              AND NOT EXISTS (SELECT 1 FROM crm.flow_delivery m
+                                               WHERE m.call_id = d.call_id AND (m.status = 'sending' OR m.status = 'pending' AND m.number < d.number))
+                              AND NOT EXISTS (SELECT 1 FROM crm.flow_delivery m WHERE m.call_id = d.call_id AND m.status = 'pending' AND NOT ({}) OFFSET 0) END
+                  ORDER BY d.next_try_at, d.number
+                  LIMIT 1
+                    FOR UPDATE SKIP LOCKED) w
+          WHERE busy.n < 2 AND (s.paused_until IS NULL OR s.paused_until <= now())
+          ORDER BY busy.n, w.next_try_at
+          LIMIT 1",
+        in_turn("d"),
+        in_turn("m")
+    );
+    sqlx::query_as(AssertSqlSafe(sql)).bind(set_aside).fetch_optional(conn).await
+}
+
+/// Запись вызова: то, что уйдёт в `records`, без номера.
+const RECORD: &str = "jsonb_build_object('record_id', d.record_id, 'changed', CASE WHEN d.event = 'changed' THEN d.changed ELSE '{}' END,
+                                         'record', d.payload, 'old', CASE WHEN d.event = 'changed' THEN d.payload_before END)";
+
+/// Собирает доставки вызова под его номером. `false` — часть повторяемого вызова занята другой транзакцией.
+async fn gather(conn: &mut PgConnection, lead: &Lead) -> Result<bool, sqlx::Error> {
+    if lead.is_repeat {
+        return sqlx::query_scalar(
+            "SELECT count(*) = (SELECT count(*) FROM crm.flow_delivery WHERE call_id = $1::uuid AND status = 'pending')
+               FROM (SELECT 1 FROM crm.flow_delivery WHERE call_id = $1::uuid AND status = 'pending' FOR UPDATE SKIP LOCKED) x",
+        )
+        .bind(&lead.call)
+        .fetch_one(conn)
+        .await;
+    }
+    // Запись, у которой впереди другое недоставленное событие, уйдёт потом своим вызовом.
+    let sql = format!(
+        "WITH ready AS MATERIALIZED (
+            SELECT d.id, d.number, octet_length({RECORD}::text) AS size
+              FROM crm.flow_delivery d
+             WHERE d.subscription_id = $2::uuid AND d.xid = $3::text::xid8 AND d.event = $4 AND d.user_id = $5 AND d.created_date = $6::timestamptz
+               AND d.number >= $7 AND d.status = 'pending' AND d.call_id IS NULL AND d.next_try_at <= now() AND {}
+             ORDER BY d.number
+             LIMIT {MAX_RECORDS}
+               FOR UPDATE SKIP LOCKED)
+         UPDATE crm.flow_delivery d SET call_id = $1::uuid
+           FROM (SELECT id, row_number() OVER w AS place, sum(size) OVER w AS size FROM ready WINDOW w AS (ORDER BY number)) r
+          WHERE d.id = r.id AND (r.place = 1 OR r.size <= {MAX_BYTES})",
+        in_turn("d")
+    );
+    let gathered = sqlx::query(AssertSqlSafe(sql))
+        .bind(&lead.call)
+        .bind(&lead.subscription)
+        .bind(&lead.xid)
+        .bind(&lead.event)
+        .bind(&lead.user_id)
+        .bind(&lead.created_date)
+        .bind(lead.number)
+        .execute(conn)
+        .await?;
+    Ok(gathered.rows_affected() > 0)
+}
+
+/// Отдаёт собранный вызов в аренду.
+async fn lease_call(conn: &mut PgConnection, lead: Lead, lease: Duration) -> Result<Taken, sqlx::Error> {
+    sqlx::query(
+        "UPDATE crm.flow_delivery
+            SET status = 'sending', attempts = attempts + 1, leased_until = now() + make_interval(secs => $2),
+                first_try_at = coalesce(first_try_at, now()), series_from = coalesce(series_from, now())
+          WHERE call_id = $1::uuid AND status = 'pending'",
+    )
+    .bind(&lead.call)
+    .bind(lease.as_secs_f64())
+    .execute(&mut *conn)
+    .await?;
+    let (attempts, is_late, url, secret, body): (i32, bool, String, String, String) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT c.attempts, c.is_late, s.url, s.secret,
+                jsonb_build_object('id', $1::uuid, 'object', (SELECT relname FROM pg_class WHERE oid = s.object_rel), 'event', $3::text, 'moment', 'after',
+                                   'user_id', $4::text, 'at', to_char($5::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                                   'records', c.records)::text
+           FROM crm.flow_subscription s,
+                (SELECT max(d.attempts) AS attempts, bool_or(d.give_up_at <= now()) AS is_late,
+                        jsonb_agg({RECORD} || jsonb_build_object('index', d.place - 1) ORDER BY d.place) AS records
+                   FROM (SELECT x.*, crm.flow_give_up_at(x) AS give_up_at, row_number() OVER (ORDER BY x.number) AS place FROM crm.flow_delivery x
+                          WHERE x.call_id = $1::uuid AND x.status = 'sending') d) c
+          WHERE s.id = $2::uuid"
+    )))
+    .bind(&lead.call)
+    .bind(&lead.subscription)
+    .bind(&lead.event)
+    .bind(&lead.user_id)
+    .bind(&lead.created_date)
+    .fetch_one(conn)
+    .await?;
+    Ok(Taken { id: lead.call, attempts, is_late, starts_series: lead.starts_series, url, secret, body })
+}
+
+async fn deliver(db: PgPool, roots: Arc<Vec<Vec<u8>>>, call: Taken) {
+    let outcome = if call.is_late { Outcome::Failed { error: None } } else { send(&call, &roots).await };
+    if let Err(error) = finish(&db, &call, outcome).await {
+        tracing::error!("flow call {}: its result is not saved, it will be sent again: {error}", call.id);
     }
 }
 
-async fn send(delivery: &Taken, roots: &[Vec<u8>]) -> Outcome {
+async fn send(call: &Taken, roots: &[Vec<u8>]) -> Outcome {
     // `call`, а не `deliver`: ключ повтора в теле уже есть, а `deliver` пропускает тело через `serde_json::Value`.
     let called = async {
-        let body = RawValue::from_string(delivery.body.clone()).map_err(|_| Error::Invalid("the body".to_string()))?;
-        webhook(&delivery.url, &delivery.secret, settings(roots.to_vec()))?.call(&body).await
+        let body = RawValue::from_string(call.body.clone()).map_err(|_| Error::Invalid("the body".to_string()))?;
+        webhook(&call.url, &call.secret, settings(roots.to_vec()))?.call(&body).await
     };
     let called = called.await;
     // Запуск уже начат, и повторять нечего, но настройка не та.
@@ -307,7 +424,7 @@ async fn send(delivery: &Taken, roots: &[Vec<u8>]) -> Outcome {
         Ok(_) => return Outcome::Done { run: None, warning },
         Err(error) => error,
     };
-    let text = shown(&error, delivery);
+    let text = shown(&error, call);
     match error {
         Error::Refused { status: 425 | 429, retry_after, .. } => Outcome::Busy { error: text, after: retry_after.unwrap_or_default() },
         // 500 — не здесь: чаще всего это упавший флоу, и ключ его запуска Flowman уже забыл — повтор начал бы флоу заново.
@@ -319,17 +436,17 @@ async fn send(delivery: &Taken, roots: &[Vec<u8>]) -> Outcome {
 
 /// Причина без адреса и секрета: ответивший мог их процитировать. Управляющие знаки убраны первыми — ими можно было бы
 /// разорвать и секрет, а NUL база не примет.
-fn shown(error: &Error, delivery: &Taken) -> String {
-    let id = delivery.url.rsplit('/').next().unwrap_or_default();
+fn shown(error: &Error, call: &Taken) -> String {
+    let id = call.url.rsplit('/').next().unwrap_or_default();
     let text: String = error.to_string().chars().filter(|c| !c.is_control()).collect();
-    [id, &delivery.secret].iter().filter(|hidden| !hidden.is_empty()).fold(text, |text, hidden| text.replace(*hidden, "…"))
+    [id, &call.secret].iter().filter(|hidden| !hidden.is_empty()).fold(text, |text, hidden| text.replace(*hidden, "…"))
 }
 
-/// Записывает исход, если аренда всё ещё эта.
-async fn finish(db: &PgPool, delivery: &Taken, outcome: Outcome) -> Result<(), sqlx::Error> {
+/// Записывает исход всем доставкам вызова, если аренда всё ещё эта.
+async fn finish(db: &PgPool, call: &Taken, outcome: Outcome) -> Result<(), sqlx::Error> {
     let (status, error, run) = match outcome {
         Outcome::Done { run, warning } => ("done", warning.map(str::to_string), run),
-        Outcome::Busy { error, after } => return pause(db, delivery, &error, after).await,
+        Outcome::Busy { error, after } => return pause(db, call, &error, after).await,
         Outcome::Again { error } => ("pending", Some(error), None),
         Outcome::Failed { error } => ("failed", error, None),
     };
@@ -343,15 +460,17 @@ async fn finish(db: &PgPool, delivery: &Taken, outcome: Outcome) -> Result<(), s
                 run_ended_at = CASE WHEN $5 IS NULL OR d.run_id = $5 THEN d.run_ended_at END,
                 error = CASE WHEN n.status = 'done' THEN $4 ELSE coalesce($4, d.error, $6) END,
                 payload = CASE WHEN n.status = 'done' OR (n.status = 'failed' AND d.record_gone) THEN '{}' ELSE d.payload END,
+                payload_before = CASE WHEN n.status = 'pending' OR (n.status = 'failed' AND NOT d.record_gone) THEN d.payload_before END,
                 finished_date = CASE WHEN n.status <> 'pending' THEN now() END,
                 next_try_at = now() + n.wait, pause = least(d.pause * 2, interval '1 hour')
            FROM (SELECT w.id, w.wait, CASE WHEN $3 = 'pending' AND now() + w.wait > w.give_up_at THEN 'failed' ELSE $3 END AS status
+                   -- По записям: в том же порядке их берёт окончательное удаление.
                    FROM (SELECT o.id, crm.flow_give_up_at(o) AS give_up_at, o.pause AS wait
-                           FROM crm.flow_delivery o WHERE o.id = $1::uuid) w) n
+                           FROM crm.flow_delivery o WHERE o.call_id = $1::uuid ORDER BY o.record_id FOR NO KEY UPDATE) w) n
           WHERE d.id = n.id AND d.status = 'sending' AND d.attempts = $2",
     )
-    .bind(&delivery.id)
-    .bind(delivery.attempts)
+    .bind(&call.id)
+    .bind(call.attempts)
     .bind(status)
     .bind(error)
     .bind(run)
@@ -361,29 +480,30 @@ async fn finish(db: &PgPool, delivery: &Taken, outcome: Outcome) -> Result<(), s
     Ok(())
 }
 
-/// Возвращает доставку в очередь, а подписку останавливает: предел у Flowman — на адрес, и следующая получила бы тот же ответ.
-/// Самой доставке это не в счёт — ни в паузу, ни в трое суток.
-async fn pause(db: &PgPool, delivery: &Taken, error: &str, after: Duration) -> Result<(), sqlx::Error> {
-    // Сначала пауза: иначе доставку тут же взяли бы снова. Не дольше часа, что бы ни велел чужой узел: потом спросят ещё раз.
+/// Возвращает вызов в очередь, а подписку останавливает: предел у Flowman — на адрес, и следующая получила бы тот же ответ.
+/// Самому вызову это не в счёт — ни в паузу, ни в трое суток.
+async fn pause(db: &PgPool, call: &Taken, error: &str, after: Duration) -> Result<(), sqlx::Error> {
+    // Сначала пауза: иначе вызов тут же взяли бы снова. Не дольше часа, что бы ни велел чужой узел: потом спросят ещё раз.
     // Адрес тем временем сменили — прежний новому не указ.
     sqlx::query(
         "UPDATE crm.flow_subscription s SET paused_until = greatest(s.paused_until, now() + make_interval(secs => $2))
-           FROM crm.flow_delivery d WHERE d.id = $1::uuid AND s.id = d.subscription_id AND s.url = $3",
+          WHERE s.id = (SELECT subscription_id FROM crm.flow_delivery WHERE call_id = $1::uuid LIMIT 1) AND s.url = $3",
     )
-    .bind(&delivery.id)
+    .bind(&call.id)
     .bind(after.as_secs_f64().clamp(1.0, 3600.0))
-    .bind(&delivery.url)
+    .bind(&call.url)
     .execute(db)
     .await?;
     sqlx::query(
         "UPDATE crm.flow_delivery
             SET status = 'pending', leased_until = NULL, error = $3, series_from = CASE WHEN NOT $4 THEN series_from END
-          WHERE id = $1::uuid AND status = 'sending' AND attempts = $2",
+          WHERE id IN (SELECT id FROM crm.flow_delivery WHERE call_id = $1::uuid AND status = 'sending' AND attempts = $2
+                        ORDER BY record_id FOR NO KEY UPDATE)",
     )
-    .bind(&delivery.id)
-    .bind(delivery.attempts)
+    .bind(&call.id)
+    .bind(call.attempts)
     .bind(error)
-    .bind(delivery.starts_series)
+    .bind(call.starts_series)
     .execute(db)
     .await?;
     Ok(())
