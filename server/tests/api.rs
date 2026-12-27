@@ -24243,6 +24243,18 @@ async fn an_account_is_reminded_of_what_is_overdue(db: PgPool) {
     assert_eq!((&listed["total"], &first["name"], &first["invoices"], &first["paused"], &first["days"], &first["last"]), (&json!(1), &json!("Acme"), &json!(3), &json!(0), &json!(30), &Value::Null), "{listed}");
     assert_eq!((first["debts"][0]["currency"].as_str().unwrap(), first["debts"][0]["amount"].as_str().unwrap().parse::<f64>().unwrap()), ("EUR", 157.0));
 
+    // Какой сегодня день, решает пояс биллинга, а не того, кто смотрит: между этими поясами всегда больше суток.
+    let last = format!("records/invoice/{}", ids[3]);
+    let due = u.ok("root", "GET", &last, None).await["due_date"].clone();
+    let west = sql_text(&db, "SELECT (now() AT TIME ZONE 'Etc/GMT+12')::date::text").await;
+    u.ok("root", "PATCH", &last, Some(json!({ "due_date": west }))).await;
+    for (zone, late) in [("Etc/GMT+12", 3), ("Pacific/Kiritimati", 4)] {
+        sqlx::query("UPDATE crm.billing_settings SET time_zone = $1").bind(zone).execute(&db).await.unwrap();
+        assert_eq!(u.ok("root", "GET", "overdue", None).await["accounts"][0]["invoices"], late, "{zone}");
+    }
+    sqlx::query("UPDATE crm.billing_settings SET time_zone = NULL").execute(&db).await.unwrap();
+    u.ok("root", "PATCH", &last, Some(json!({ "due_date": due }))).await;
+
     // Пауза — у выставленного счёта; до её конца он стоит отдельно.
     u.ok("root", "PATCH", &format!("records/invoice/{}", ids[2]), Some(json!({ "remind_after": "2999-01-01", "remind_note": "Disputes it" }))).await;
     u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "invoice_email": "pay@acme.test", "language": "uk" }))).await;
@@ -24268,6 +24280,14 @@ async fn an_account_is_reminded_of_what_is_overdue(db: PgPool) {
     own["reminders"][1] = json!({ "subject": "{company} to {account}", "body": "{total}:\n{invoices}" });
     own["seller"] = json!("Our Company");
     u.ok("root", "PUT", &format!("quote-templates/{template}"), Some(own.clone())).await;
+    // Прежний клиент API о напоминаниях не знает и не стирает их.
+    let mut old = own.clone();
+    old.as_object_mut().unwrap().remove("reminders");
+    assert_eq!(u.ok("root", "PUT", &format!("quote-templates/{template}"), Some(old)).await["reminders"], own["reminders"]);
+    // Текст перевели, а потом очистили: письмо — стандартное, а не прежний перевод.
+    sqlx::query("INSERT INTO crm.translation (language, kind, owner, part, source, text) VALUES ('uk', 'template', $1, 'reminder_3_subject', 'Mine', 'Мій')").bind(&template).execute(&db).await.unwrap();
+    let standard = u.ok("root", "GET", &format!("{path}?step=3"), None).await;
+    assert!(standard["subject"].as_str().unwrap().starts_with("Останнє"), "{standard}");
     own["reminders"][2]["subject"] = json!("a\nb");
     assert_eq!(u.refused("root", "PUT", &format!("quote-templates/{template}"), Some(own), "invalid_body").await, "reminder_3_subject");
     let second = u.ok("root", "GET", &format!("{path}?step=2"), None).await;
@@ -24314,6 +24334,13 @@ async fn an_account_is_reminded_of_what_is_overdue(db: PgPool) {
     let draft = u.ok("root", "GET", &path, None).await;
     assert_eq!((&draft["step"], &draft["invoices"][0]["reminders"], &draft["emails"][0]["invoices"]), (&json!(2), &json!(1), &json!(["INV-000001", "INV-000002"])), "{draft}");
     assert_eq!(u.ok("root", "GET", "overdue", None).await["accounts"][0]["last"]["step"], 1);
+    // Повтор первой ступени — не вторая, а после последней вторую не предлагают.
+    for (step, next) in [(1, 2), (3, 3)] {
+        sqlx::query("WITH r AS (INSERT INTO crm.payment_reminder (account_id, step, status, recipients, subject, body) VALUES ($1, $2, 'sent', '{x@x.test}', 'S', 'B') RETURNING id)
+                     INSERT INTO crm.payment_reminder_invoice SELECT id, $3, 1 FROM r").bind(&account).bind(step as i16).bind(a).execute(&db).await.unwrap();
+        assert_eq!(u.ok("root", "GET", &path, None).await["next_step"], next);
+    }
+    sqlx::query("DELETE FROM crm.payment_reminder WHERE subject = 'S'").execute(&db).await.unwrap();
 
     // Заплатили — и о счёте не напоминают; пауза кончилась — напоминают снова, с первой ступени.
     u.create("root", "payment", json!({ "invoice_id": a, "amount": 100, "paid_on": sql_text(&db, "SELECT crm.local_date(now())::text").await })).await;
@@ -24328,6 +24355,14 @@ async fn an_account_is_reminded_of_what_is_overdue(db: PgPool) {
     let (_, refused) = u.call("dana", "GET", &path, None).await;
     assert_eq!(refused["error"]["message"], "your roles do not allow you to view Invoice Line records", "{refused}");
     sqlx::query("INSERT INTO crm.object_permission (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all) VALUES ($1, 'crm.invoice_line'::regclass, true, false, false, false, true, false) ON CONFLICT (role_id, object_rel) DO UPDATE SET can_read = true, view_all = true").bind(&clerk).execute(&db).await.unwrap();
+    // Видит один счёт из двух: чужое письмо о них — без текста, и второй в нём не назван.
+    u.share("invoice", "private").await;
+    sqlx::query("UPDATE crm.object_permission SET view_all = false, modify_all = false WHERE role_id = $1 AND object_rel = 'crm.invoice'::regclass").bind(&clerk).execute(&db).await.unwrap();
+    let dana = sql_text(&db, "SELECT id::text FROM crm.app_user WHERE username = 'dana'").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{b}"), Some(json!({ "owner_id": dana }))).await;
+    let seen = u.ok("dana", "GET", &path, None).await;
+    assert_eq!((&seen["chosen"], &seen["emails"][0]["invoices"], &seen["emails"][0]["subject"], &seen["emails"][0]["body"]), (&json!([b]), &json!(["INV-000002"]), &Value::Null, &Value::Null), "{seen}");
+    sqlx::query("UPDATE crm.object_permission SET view_all = true, modify_all = true WHERE role_id = $1 AND object_rel = 'crm.invoice'::regclass").bind(&clerk).execute(&db).await.unwrap();
     sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1 AND column_name IN ('invoice_email', 'remind_note')").bind(&clerk).execute(&db).await.unwrap();
     let seen = u.ok("dana", "GET", &path, None).await;
     assert_eq!((&seen["to"], &seen["emails"][0]["recipients"], &seen["emails"][0]["subject"], &seen["invoices"][1]["remind_note"]), (&Value::Null, &json!([]), &json!("Hi"), &Value::Null), "{seen}");

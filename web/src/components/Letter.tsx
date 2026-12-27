@@ -25,15 +25,19 @@ interface FieldsProps {
   /** Поле, которое не приняли. */
   field: string | null;
   rows?: number;
+  /** Перевести ли сюда курсор: не нужно, если над письмом есть что прочитать. */
+  focus?: boolean;
   onChange: (part: Partial<LetterText>) => void;
   /** Подсказка под текстом: что приложено и от кого письмо. */
   children: ReactNode;
 }
 
 /** Кому, тема и текст письма клиенту. */
-export function LetterFields({ letter: { to, subject, body }, draft, field, rows = 8, onChange, children }: FieldsProps) {
+export function LetterFields({ letter: { to, subject, body }, draft, field, rows = 8, focus = true, onChange, children }: FieldsProps) {
   const first = useRef<HTMLInputElement>(null);
-  useEffect(() => first.current?.focus(), []);
+  useEffect(() => {
+    if (focus) first.current?.focus();
+  }, [focus]);
   return (
     <>
       <div className="field">

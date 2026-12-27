@@ -369,7 +369,8 @@ impl Document {
 
     /// Текст шаблона, который написал администратор, — условия и реквизиты.
     pub fn template(&self, id: &str, part: &str, source: &str) -> String {
-        self.texts.setup("template", id, part, source)
+        // Текст очистили, а перевод прежнего остался: пустой — это «стандартный», а не прежний.
+        if source.trim().is_empty() { String::new() } else { self.texts.setup("template", id, part, source) }
     }
 }
 

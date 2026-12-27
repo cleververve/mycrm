@@ -56,15 +56,16 @@ test('own words outlive another step until the prepared text is taken', async ()
   expect([step.value, step.selectedOptions[0]?.textContent]).toEqual(['2', 'Second reminder (next)']);
   expect(screen.getByText(/^Last reminded on .*: First reminder\.$/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Text'), { target: { value: 'Mine' } });
-  mocks.reminder.mockResolvedValue(draft({ step: 3, next_step: 2, body: 'The last one', emails: [reminder()] }));
+  expect(screen.queryByRole('button', { name: 'Take the prepared text' })).toBeNull();
+  mocks.reminder.mockResolvedValue(draft({ step: 3, next_step: 2, subject: 'Final', body: 'The last one', emails: [reminder()] }));
   fireEvent.change(step, { target: { value: '3' } });
   await waitFor(() => expect(mocks.reminder).toHaveBeenLastCalledWith('A1', { step: 3, invoices: null }, expect.anything()));
-  expect(screen.getByLabelText<HTMLTextAreaElement>('Text').value).toBe('Mine');
+  expect([screen.getByLabelText<HTMLInputElement>('Subject').value, screen.getByLabelText<HTMLTextAreaElement>('Text').value]).toEqual(['Reminder', 'Mine']);
   await waitFor(() => expect(button('Send the reminder').disabled).toBe(false));
-  fireEvent.click(button('Take the prepared text'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Take the prepared text' }));
   await screen.findByDisplayValue('The last one');
   fireEvent.click(button('Send the reminder'));
-  await waitFor(() => expect(mocks.sendReminder).toHaveBeenCalledWith('A1', expect.objectContaining({ step: 3, body: 'The last one', after: 7 })));
+  await waitFor(() => expect(mocks.sendReminder).toHaveBeenCalledWith('A1', expect.objectContaining({ step: 3, subject: 'Final', body: 'The last one', after: 7 })));
 });
 
 test('a paid invoice sends the reader back to the letter', async () => {
@@ -72,11 +73,13 @@ test('a paid invoice sends the reader back to the letter', async () => {
   open();
   fireEvent.click(await check('INV-2'));
   await waitFor(() => expect(button('Send the reminder').disabled).toBe(false));
-  mocks.reminder.mockResolvedValue(draft({ chosen: ['INV-2'], invoices: [invoice('INV-2')] }));
+  mocks.reminder.mockResolvedValue(draft({ chosen: [], invoices: [invoice('INV-2')] }));
   fireEvent.click(button('Send the reminder'));
   await screen.findByText(/these invoices have changed/);
-  await waitFor(() => expect(mocks.reminder).toHaveBeenLastCalledWith('A1', { step: null, invoices: null }, expect.anything()));
   await waitFor(() => expect(screen.queryByText('INV-1')).toBeNull());
+  // Снятый счёт сам в письмо не возвращается.
+  expect((await check('INV-2')).checked).toBe(false);
+  expect(button('Send the reminder').disabled).toBe(true);
 });
 
 test('it says why the reminder cannot be sent', async () => {

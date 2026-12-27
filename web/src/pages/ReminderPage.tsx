@@ -27,6 +27,8 @@ function Reminder({ id }: { id: string }) {
   const loaded = useAsync((signal) => api.reminder(id, choice, signal), [id, choice], { keep: true });
   /** Что набрали сами; остальное подготовила CRM. */
   const [own, setOwn] = useState<Partial<LetterText>>({});
+  /** Что было подготовлено, когда текст начали править. */
+  const [prepared, setPrepared] = useState<Pick<LetterText, 'subject' | 'body'> | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [sentTo, setSentTo] = useState<string | null>(null);
@@ -55,13 +57,21 @@ function Reminder({ id }: { id: string }) {
   }
 
   const letter: LetterText = { to: draft.to ?? '', subject: draft.subject, body: draft.body, ...own };
-  const chosen = choice.invoices ?? draft.chosen;
+  // Оплаченный или поставленный на паузу счёт из выбора уходит, снятый в него не возвращается.
+  const chosen = draft.invoices.filter((one) => (choice.invoices ?? draft.chosen).includes(one.id) && one.may_remind && !one.is_paused).map((one) => one.id);
   const step = choice.step ?? draft.step;
   const field = error instanceof ApiError ? error.field : null;
   const last = draft.emails[0];
   const isSending = last?.status === 'sending';
   const before = draft.emails.find((email) => email.status === 'sent' || email.status === 'unknown');
-  const ownWords = own.subject !== undefined || own.body !== undefined;
+  // Свои слова — о прежнем выборе: подготовленные с тех пор стали другими.
+  const isStale = prepared !== null && (prepared.subject !== draft.subject || prepared.body !== draft.body);
+  const change = (part: Partial<LetterText>) => {
+    if (part.to !== undefined) return setOwn({ ...own, ...part });
+    // Тема и текст — об одном и том же: поправили что-то одно — остаются оба.
+    setOwn({ ...own, subject: letter.subject, body: letter.body, ...part });
+    if (prepared === null) setPrepared({ subject: draft.subject, body: draft.body });
+  };
   const toggle = (invoice: OverdueInvoice, on: boolean) =>
     setChoice({ ...choice, invoices: draft.invoices.map((one) => one.id).filter((one) => (one === invoice.id ? on : chosen.includes(one))) });
 
@@ -77,9 +87,7 @@ function Reminder({ id }: { id: string }) {
       setSentTo(letter.to);
     } catch (e) {
       setError(letterError(e));
-      // Выбранное могли уже оплатить: снова предлагает CRM.
-      if (e instanceof ApiError && e.code === 'reminder_changed') setChoice({ step: choice.step, invoices: null });
-      else loaded.reload();
+      loaded.reload();
     } finally {
       setBusy(false);
     }
@@ -147,15 +155,21 @@ function Reminder({ id }: { id: string }) {
               ))}
             </select>
           </div>
-          {ownWords && (
+          {isStale && (
             <p className="notice">
               {t('You have changed the text, so it stays the same when you choose other invoices or another reminder: check what it says.')}{' '}
-              <button type="button" onClick={() => setOwn(own.to === undefined ? {} : { to: own.to })}>
+              <button
+                type="button"
+                onClick={() => {
+                  setOwn(own.to === undefined ? {} : { to: own.to });
+                  setPrepared(null);
+                }}
+              >
                 {t('Take the prepared text')}
               </button>
             </p>
           )}
-          <LetterFields letter={letter} draft={draft} field={field} rows={16} onChange={(part) => setOwn((current) => ({ ...current, ...part }))}>
+          <LetterFields letter={letter} draft={draft} field={field} rows={16} focus={false} onChange={change}>
             {t('{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}', { count: chosen.length })}
             {draft.from !== null && ` ${t('The letter goes from {from}.', { from: draft.from })}`}
           </LetterFields>

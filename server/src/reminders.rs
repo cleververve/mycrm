@@ -29,9 +29,9 @@ const MAX_INVOICES: usize = 20;
 const MAX_BYTES: usize = 15 << 20;
 const MAX_ACCOUNTS: i64 = 500;
 
-/// Просроченный счёт `t` на день `d.today`.
+/// Просроченный счёт `t` на день `d.today` — по часам биллинга, как и срок оплаты: у смотрящего издалека день уже может быть другой.
 const LATE: &str = "NOT t.is_deleted AND t.status = 'Issued' AND t.balance > 0 AND t.due_date < d.today";
-const TODAY: &str = "(SELECT crm.local_date(now()) AS today) d";
+pub const TODAY: &str = "(SELECT (now() AT TIME ZONE coalesce((SELECT time_zone FROM crm.billing_settings), 'UTC'))::date AS today) d";
 /// На паузе: до назначенного дня о счёте не напоминают.
 const PAUSED: &str = "coalesce(t.remind_after > d.today, false)";
 
@@ -66,7 +66,7 @@ fn require_debts(access: &Access, action: Action) -> Result<(), ApiError> {
 
 /// Показать ли кнопку напоминания.
 pub fn may_remind(access: &Access) -> bool {
-    require_debts(access, Action::Edit).is_ok()
+    require_debts(access, Action::Edit).is_ok() && access.can(INVOICE_LINE_OBJECT, Action::Read)
 }
 
 /// `GET /api/overdue` → `{"accounts": [...], "total", "may_remind"}`: клиенты, которые просрочили, самые давние впереди. У клиента — долг по валютам,
@@ -115,8 +115,10 @@ struct Late {
     is_paused: bool,
     remind_after: Option<String>,
     remind_note: Option<String>,
-    /// Сколько раз о нём уже писали.
+    /// Сколько раз о нём уже писали и до какой ступени дошли.
     reminders: i64,
+    #[serde(skip)]
+    step: i16,
     /// Напоминает тот, кто может менять счёт.
     may_remind: bool,
 }
@@ -126,9 +128,12 @@ async fn late(conn: &mut PgConnection, access: &Access, account: &str) -> Result
     let sql = format!(
         "SELECT t.id::text, t.name::text, t.currency, t.total::text, t.balance::text, t.due_date::text, d.today - t.due_date AS days, {PAUSED} AS is_paused,
                 {} AS remind_after, {} AS remind_note,
-                (SELECT count(*) FROM crm.payment_reminder_invoice x JOIN crm.payment_reminder r ON r.id = x.reminder_id WHERE x.invoice_id = t.id AND r.status <> 'failed') AS reminders,
+                r.reminders, r.step,
                 coalesce({}, false) AS may_remind
-           FROM crm.invoice t CROSS JOIN {TODAY} WHERE t.account_id = $1 AND {LATE} AND {} ORDER BY t.due_date, t.id",
+           FROM crm.invoice t CROSS JOIN {TODAY}
+          CROSS JOIN LATERAL (SELECT count(*) AS reminders, coalesce(max(r.step), 0::smallint) AS step FROM crm.payment_reminder_invoice x
+                                JOIN crm.payment_reminder r ON r.id = x.reminder_id WHERE x.invoice_id = t.id AND r.status <> 'failed') r
+          WHERE t.account_id = $1 AND {LATE} AND {} ORDER BY t.due_date, t.id",
         open("remind_after"),
         open("remind_note"),
         access.row_condition(INVOICE_OBJECT, Action::Edit),
@@ -171,7 +176,7 @@ pub async fn draft(
     let named: Option<HashSet<&str>> = params.invoices.as_deref().map(|ids| ids.split(',').collect());
     let chosen: Vec<&Late> =
         late.iter().filter(|one| one.may_remind && !one.is_paused && named.as_ref().is_none_or(|ids| ids.contains(one.id.as_str()))).take(MAX_INVOICES).collect();
-    let next = chosen.iter().map(|one| one.reminders).max().unwrap_or(0).min(2) as u8 + 1;
+    let next = chosen.iter().map(|one| one.step).max().unwrap_or(0).clamp(0, 2) as u8 + 1;
     let step = params.step.unwrap_or(next).clamp(1, 3);
 
     let sees_address = !access.field_hidden(ACCOUNT_OBJECT, "invoice_email");
@@ -340,11 +345,20 @@ async fn deliver(state: AppState, user: String, reminder: i64, invoices: Vec<Str
     let (status, error) = outcome(&sent);
     sqlx::query("UPDATE crm.payment_reminder SET status = $2, error = $3 WHERE id = $1").bind(reminder).bind(status).bind(error).execute(&state.db).await?;
     sent.map_err(|failure| failed(failure, |problem| format!("the reminder was not sent: {problem}")))?;
-    let mut tx = begin_as(&state.db, &user).await?;
-    system_update(&mut tx).await?;
-    sqlx::query("UPDATE crm.invoice SET reminded_date = now() WHERE id IN (SELECT id FROM crm.invoice WHERE id = ANY ($1) ORDER BY id FOR UPDATE)").bind(&invoices).execute(&mut *tx).await?;
-    tx.commit().await?;
+    // Письмо ушло: не записалась отметка на счетах — отправителю это не отказ, журнал писем верен и без неё.
+    if let Err(error) = mark(&state, &user, &invoices).await {
+        tracing::error!("reminder {reminder} is sent, but its invoices are not marked: {error:?}");
+    }
     Ok((StatusCode::CREATED, Json(json!({ "id": reminder, "status": "sent" }))))
+}
+
+/// Ставит счетам Reminded On.
+async fn mark(state: &AppState, user: &str, invoices: &[String]) -> Result<(), ApiError> {
+    let mut tx = begin_as(&state.db, user).await?;
+    system_update(&mut tx).await?;
+    sqlx::query("UPDATE crm.invoice SET reminded_date = now() WHERE id IN (SELECT id FROM crm.invoice WHERE id = ANY ($1) ORDER BY id FOR UPDATE)").bind(invoices).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Тема и текст ступени на языке клиента: свои из шаблона счёта или стандартные.
@@ -421,6 +435,7 @@ mod tests {
             remind_after: None,
             remind_note: None,
             reminders: 0,
+            step: 0,
             may_remind: true,
         };
         let (a, b, c) = (late("INV-1", "1000", "EUR"), late("INV-2", "0.5", "EUR"), late("INV-3", "7", "USD"));

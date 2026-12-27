@@ -25,7 +25,7 @@ use crate::error::ApiError;
 const TLS_PORT: u16 = 465;
 /// Соединение, шифрование и вход.
 const CONNECTING: Duration = Duration::from_secs(40);
-const SENDING: Duration = Duration::from_secs(120);
+const SENDING: Duration = Duration::from_secs(200);
 
 /// Настроена ли почта и как. Ошибка в настройке запуску CRM не мешает: её покажет страница биллинга.
 #[derive(Clone, Default)]

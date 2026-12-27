@@ -81,9 +81,9 @@ pub struct TemplateBody {
     email_subject: String,
     #[serde(default)]
     email_body: String,
-    /// Напоминания о долге (`docs/reminders.md`), по одному на ступень; пусто — стандартные.
+    /// Напоминания о долге (`docs/reminders.md`), по одному на ступень; пусто — стандартные, нет — остаются прежние.
     #[serde(default)]
-    reminders: Reminders,
+    reminders: Option<Reminders>,
 }
 
 /// Письмо ступени.
@@ -147,7 +147,7 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
     if body.email_subject.contains(['\r', '\n']) {
         return Err(ApiError::bad_request("invalid_body", "the subject is one line").with_field("email_subject"));
     }
-    for (n, letter) in body.reminders.iter().enumerate() {
+    for (n, letter) in body.reminders.iter().flatten().enumerate() {
         for (part, value, most) in [("subject", &letter.subject, 200), ("body", &letter.body, 10_000)] {
             let wrong = |text: String| Err(ApiError::bad_request("invalid_body", text).with_field(format!("reminder_{}_{part}", n + 1)));
             if value.chars().count() > most {
@@ -158,7 +158,9 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
             }
         }
     }
-    let reminders = body.reminders.clone().map(|letter| Wording { subject: letter.subject.trim().to_string(), body: letter.body.trim().to_string() });
+    let reminders = body.reminders.clone().map(|letters| {
+        sqlx::types::Json(letters.map(|letter| Wording { subject: letter.subject.trim().to_string(), body: letter.body.trim().to_string() }))
+    });
     let label = body.label.trim();
     if label.is_empty() {
         return Err(ApiError::bad_request("invalid_body", "enter the name of the template").with_field("label"));
@@ -184,12 +186,12 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
     let sql = match id {
         None => {
             "INSERT INTO crm.quote_template (label, is_default, seller, terms, body, last_modified_by_id, document, email_subject, email_body, reminders)
-             VALUES ($1, $2, $3, $4, $5, $6, $8, $9, $10, $11) RETURNING id::text, $7::text"
+             VALUES ($1, $2, $3, $4, $5, $6, $8, $9, $10, coalesce($11, $12)) RETURNING id::text, $7::text"
         }
         Some(_) => {
             "UPDATE crm.quote_template
                 SET label = $1, is_default = $2, seller = $3, terms = $4, body = $5, last_modified_by_id = $6, last_modified_date = now(),
-                    email_subject = $9, email_body = $10, reminders = $11
+                    email_subject = $9, email_body = $10, reminders = coalesce($11, reminders, $12)
               WHERE id::text = $7 AND document = $8 RETURNING id::text, $7::text"
         }
     };
@@ -204,7 +206,8 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
         .bind(body.document.name())
         .bind(body.email_subject.trim())
         .bind(body.email_body.trim())
-        .bind(sqlx::types::Json(reminders))
+        .bind(reminders)
+        .bind(sqlx::types::Json(Reminders::default()))
         .fetch_one(&mut *conn)
         .await?;
     read(conn, &id).await
