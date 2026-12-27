@@ -1177,5 +1177,7 @@
  "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "te faktury zmieniły się od otwarcia tej strony: któraś została opłacona, wstrzymana lub ma inną kwotę do zapłaty. Sprawdź wiadomość jeszcze raz przed wysłaniem",
  "this account has been reminded since you opened this page: see the letters below before you send another one": "temu klientowi przypomniano już po otwarciu tej strony: zobacz wiadomości poniżej, zanim wyślesz kolejną",
  "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "aby widzieć, kto zalega z płatnością, musisz widzieć klienta, kwoty i termin płatności faktur",
- "enter three numbers of days from 1 to 365, each greater than the one before": "podaj trzy liczby dni od 1 do 365, każda większa od poprzedniej"
+ "enter three numbers of days from 1 to 365, each greater than the one before": "podaj trzy liczby dni od 1 do 365, każda większa od poprzedniej",
+ "another user has signed in since this page was opened, so nothing more is sent: reload the page": "od otwarcia tej strony zalogował się inny użytkownik, więc nic więcej nie zostanie wysłane: odśwież stronę",
+ "this invoice is marked Do Not Email": "ta faktura jest oznaczona „Nie wysyłaj e-mailem”"
 }

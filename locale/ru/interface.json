@@ -2864,7 +2864,6 @@
  "See the letter": "Посмотреть письмо",
  "See the letter about {invoice}": "Посмотреть письмо о {invoice}",
  "Send a reminder to {account}": "Отправить напоминание: {account}",
- "Send every invoice that can be sent": "Отправить все счета, которые можно",
  "Send letters ({count})": "Отправить письма ({count})",
  "Send reminders ({count})": "Отправить напоминания ({count})",
  "Send the letters?": "Отправить письма?",
@@ -2898,5 +2897,14 @@
  "{letters, plural, one {# letter} other {# letters}} to {customers, plural, one {# customer} other {# customers}} will be sent. A letter that is sent cannot be taken back.": "Будет отправлено: {letters, plural, one {# письмо} few {# письма} many {# писем} other {# письма}}, {customers, plural, one {# клиенту} few {# клиентам} many {# клиентам} other {# клиента}}. Отправленное письмо вернуть нельзя.",
  "{step}: due on {date}": "{step}: пора будет {date}",
  "{step}: due since {date}": "{step}: пора с {date}",
- "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "С тех пор как открыта страница, ушло другое письмо, или оно отправляется прямо сейчас: это не отправлено."
+ "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "С тех пор как открыта страница, ушло другое письмо, или оно отправляется прямо сейчас: это не отправлено.",
+ "Cancelled by a credit note": "Отменён кредит-нотой",
+ "Cancelled by credit note <link>{number}</link>": "Отменён кредит-нотой <link>{number}</link>",
+ "Cancels another invoice": "Отменяет другой счёт",
+ "Cancels invoice <link>{number}</link>": "Отменяет счёт <link>{number}</link>",
+ "Nothing is left on this credit note": "На этой кредит-ноте ничего не осталось",
+ "Paid": "Оплачено",
+ "Send every invoice that is neither paid nor cancelled": "Отправить все счета, кроме оплаченных и отменённых",
+ "The address of this customer has changed since this page was loaded: look at the row again.": "С тех пор как открыта страница, адрес этого клиента изменился: посмотрите строку ещё раз.",
+ "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "С тех пор как открыта страница, этот счёт оплатили или отменили: посмотрите строку ещё раз."
 }

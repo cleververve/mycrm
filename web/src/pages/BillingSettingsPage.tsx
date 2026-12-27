@@ -15,7 +15,9 @@ export function BillingSettingsPage() {
   return (
     <>
       <SettingsForm loaded={loaded.data} />
-      <MailStatus />
+      <div className="page">
+        <MailStatus />
+      </div>
     </>
   );
 }

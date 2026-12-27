@@ -16,7 +16,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::billing::{ACCOUNT_OBJECT, INVOICE_LINE_OBJECT, INVOICE_OBJECT};
 use crate::error::{ApiError, ApiJson, internal};
-use crate::invoice_email::{MAX_LISTED, STATUS, contacts, day, failed, filled, hides_part, is_partial, money, outcome, partial, recipients, unrecorded, without_hidden, words};
+use crate::invoice_email::{MAX_LISTED, STATUS, contacts, day, failed, filled, hides_part, is_partial, money, outcome, partial, recipients, require_sender, unrecorded, without_hidden, words};
 use crate::language::Cache;
 use crate::mail::Letter;
 use crate::meta::load_object;
@@ -71,23 +71,24 @@ pub fn may_remind(access: &Access) -> bool {
     require_debts(access, Action::Edit).is_ok() && access.can(INVOICE_LINE_OBJECT, Action::Read)
 }
 
-/// Когда пора писать клиентам: Id → `{"next_step", "remind_on", "is_due", "remindable"}`. Ступень — следующая после самой высокой, до которой дошли
+/// Когда пора писать клиентам: Id → `{"next_step", "remind_on", "is_due", "remindable", "letter"}`. Ступень — следующая после самой высокой, до которой дошли
 /// по счетам письма; пусто — последняя уже была. Пора — на заданный день просрочки самого давнего счёта, но не раньше, чем после прошлого напоминания
 /// пройдёт столько же, сколько между ступенями. `chosen` — счета письма; нет — те же, что предложит черновик. Кому писать не о чем, того в ответе нет.
-/// `remindable` — о скольких счетах можно написать, вместе с теми, что в письмо не поместились.
+/// `letter` — счета письма с остатками, `remindable` — о скольких можно написать, вместе с теми, что в него не поместились.
 async fn schedule(conn: &mut PgConnection, access: &Access, accounts: &[String], chosen: Option<&[String]>) -> Result<Value, ApiError> {
     let sql = format!(
         "WITH letter AS (
-             SELECT x.account_id, min(x.zone) AS zone, min(x.today) AS today, min(x.due_date) AS since, min(x.remindable) AS remindable, coalesce(max(r.step), 0) AS step
-               FROM (SELECT t.id, t.account_id, t.due_date, d.zone, d.today, count(*) OVER (PARTITION BY t.account_id) AS remindable,
+             SELECT x.account_id, min(x.zone) AS zone, min(x.today) AS today, min(x.due_date) AS since, min(x.remindable) AS remindable, coalesce(max(r.step), 0) AS step,
+                    jsonb_agg(jsonb_build_object('id', x.id, 'balance', x.balance::text) ORDER BY x.due_date, x.id) AS invoices
+               FROM (SELECT t.id, t.account_id, t.due_date, t.balance, d.zone, d.today, count(*) OVER (PARTITION BY t.account_id) AS remindable,
                             row_number() OVER (PARTITION BY t.account_id ORDER BY t.due_date, t.id) AS place
                        FROM crm.invoice t CROSS JOIN {TODAY}
                       WHERE t.account_id = ANY ($1) AND ($2::text[] IS NULL OR t.id = ANY ($2)) AND {LATE} AND NOT {PAUSED} AND {} AND {}) x
-               LEFT JOIN crm.payment_reminder_invoice i ON i.invoice_id = x.id
-               LEFT JOIN crm.payment_reminder r ON r.id = i.reminder_id AND r.status <> 'failed'
+               LEFT JOIN LATERAL (SELECT max(r.step) AS step FROM crm.payment_reminder_invoice i JOIN crm.payment_reminder r ON r.id = i.reminder_id
+                                   WHERE i.invoice_id = x.id AND r.status <> 'failed') r ON true
               WHERE x.place <= {MAX_INVOICES} GROUP BY x.account_id)
          SELECT coalesce(jsonb_object_agg(l.account_id, jsonb_build_object('next_step', n.step, 'remind_on', o.day, 'is_due', coalesce(o.day <= l.today, false),
-                                                                          'remindable', l.remindable)), '{{}}')
+                                                                          'remindable', l.remindable, 'letter', l.invoices)), '{{}}')
            FROM letter l CROSS JOIN (SELECT reminder_days AS days FROM crm.billing_settings) s
           CROSS JOIN LATERAL (SELECT CASE WHEN l.step < 3 THEN l.step + 1 END AS step) n
           CROSS JOIN LATERAL (SELECT max((r.created_date AT TIME ZONE l.zone)::date) AS day FROM crm.payment_reminder r
@@ -115,16 +116,18 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
                FROM (SELECT account_id, min(due_date) AS since, max(today - due_date) AS days, count(*) AS invoices, count(*) FILTER (WHERE is_paused) AS paused,
                             CASE WHEN $1 THEN min(remind_after) FILTER (WHERE is_paused) END AS paused_until
                        FROM late GROUP BY account_id) l
-               JOIN crm.account t ON t.id = l.account_id AND NOT t.is_deleted AND {})
+               JOIN crm.account t ON t.id = l.account_id AND NOT t.is_deleted AND {}),
+         debt AS (
+             SELECT account_id, jsonb_agg(jsonb_build_object('currency', currency, 'amount', amount::text) ORDER BY currency) AS debts
+               FROM (SELECT account_id, currency, sum(balance) AS amount FROM late GROUP BY account_id, currency) c GROUP BY account_id)
          SELECT jsonb_build_object('total', (SELECT count(*) FROM debtor), 'accounts', coalesce(jsonb_agg(
                     to_jsonb(x) - 'account_id' || jsonb_build_object(
-                        'debts', (SELECT jsonb_agg(jsonb_build_object('currency', c.currency, 'amount', c.amount::text) ORDER BY c.currency)
-                                    FROM (SELECT currency, sum(balance) AS amount FROM late WHERE account_id = x.account_id GROUP BY currency) c),
+                        'debts', debt.debts,
                         'last', (SELECT jsonb_build_object('id', id, 'step', step, 'status', {STATUS}, 'created_date', created_date)
                                    FROM crm.payment_reminder WHERE account_id = x.account_id ORDER BY id DESC LIMIT 1),
                         'has_credit', EXISTS (SELECT 1 FROM crm.invoice t WHERE t.account_id = x.account_id AND {CREDIT} AND {}))
                     ORDER BY x.since, lower(x.name), x.id), '[]'))
-           FROM (SELECT * FROM debtor ORDER BY since, lower(name), id LIMIT {MAX_LISTED}) x",
+           FROM (SELECT * FROM debtor ORDER BY since, lower(name), id LIMIT {MAX_LISTED}) x JOIN debt ON debt.account_id = x.account_id",
         access.row_condition(INVOICE_OBJECT, Action::Read),
         access.row_condition(ACCOUNT_OBJECT, Action::Read),
         access.row_condition(INVOICE_OBJECT, Action::Read)
@@ -140,6 +143,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
         account["remind_on"] = due["remind_on"].clone();
         account["is_due"] = json!(due["is_due"] == true);
         account["remindable"] = json!(due["remindable"].as_i64().unwrap_or(0));
+        account["letter"] = if due["letter"].is_array() { due["letter"].clone() } else { json!([]) };
     }
     found["from"] = json!(state.mail.from());
     found["is_partial"] = json!(hides_part(&access));
@@ -217,8 +221,9 @@ pub async fn draft(
     let account = debtor(&mut tx, &access, &id).await?;
     let late = late(&mut tx, &access, &id).await?;
     let named: Option<HashSet<&str>> = params.invoices.as_deref().map(|ids| ids.split(',').collect());
-    let chosen: Vec<&Late> =
-        late.iter().filter(|one| one.may_remind && !one.is_paused && named.as_ref().is_none_or(|ids| ids.contains(one.id.as_str()))).take(MAX_INVOICES).collect();
+    let open = || late.iter().filter(|one| one.may_remind && !one.is_paused);
+    let offered: Vec<&str> = open().take(MAX_INVOICES).map(|one| one.id.as_str()).collect();
+    let chosen: Vec<&Late> = open().filter(|one| named.as_ref().is_none_or(|ids| ids.contains(one.id.as_str()))).take(MAX_INVOICES).collect();
     let ids: Vec<String> = chosen.iter().map(|one| one.id.clone()).collect();
     let due = &schedule(&mut tx, &access, std::slice::from_ref(&id), Some(&ids)).await?[id.as_str()];
     // Последняя уже была — предлагают её же.
@@ -261,6 +266,7 @@ pub async fn draft(
         "subject": subject,
         "body": body,
         "chosen": ids,
+        "offered": offered,
         "invoices": late,
         "credit": credit,
         "contacts": contacts,
@@ -286,6 +292,9 @@ pub struct SendBody {
     invoices: Vec<Named>,
     /// Последнее напоминание, которое отправитель видел; `null` — их не было.
     after: Option<i64>,
+    /// Кто отправляет, по мнению страницы.
+    #[serde(default)]
+    sender: Option<String>,
 }
 
 /// Названные счета всё ещё просрочены на ту же сумму, и паузы у них нет: письмо называет суммы, а клиент мог успеть заплатить.
@@ -306,6 +315,7 @@ pub async fn send(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<SendBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    require_sender(&user, body.sender.as_deref())?;
     let to = recipients(&body.to)?;
     let (subject, text) = words(&body.subject, &body.body)?;
     let wrong = |field: &str, text: String| Err(ApiError::bad_request("validation_failed", text).with_field(field));

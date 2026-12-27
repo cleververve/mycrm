@@ -31,6 +31,9 @@ export function reminderDue(step: ReminderStep | null, day: string | null, isDue
   return isDue ? t('{step}: due since {date}', params) : t('{step}: due on {date}', params);
 }
 
+/** Адрес клиента теперь другой, чем показан в строке: `prepare` обеих очередей писем. */
+export const isMoved = (draft: string | null, shown: string | null): boolean => (draft ?? '').trim() !== (shown ?? '').trim();
+
 export const isDraft = (invoice: RecordData): boolean => invoice.status === 'Draft';
 export const isCreditNote = (invoice: RecordData): boolean => invoice.kind === 'Credit note';
 

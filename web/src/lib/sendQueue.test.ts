@@ -49,7 +49,7 @@ test('letters go one by one, and a refusal of one does not stop the others', asy
 });
 
 test('it stops when the rest would end the same way', async () => {
-  for (const error of [refusal('mail_not_configured', 409), refusal('unauthorized', 401), refusal('unavailable', 503)]) {
+  for (const error of [refusal('mail_not_configured', 409), refusal('sender_changed', 409), refusal('unauthorized', 401), refusal('unavailable', 503)]) {
     expect(await run([null, error, null]), error.code).toEqual({ outcomes: 'sent refused', sent: 2, halted: error.message });
   }
   // До отправки дело не дошло: ничего не ушло.
@@ -68,8 +68,16 @@ test('three refusals of the mail server without a letter between them are enough
   const no = refusal('mail_failed');
   expect(await run([no, no, no, null])).toEqual({ outcomes: 'refused refused refused', sent: 3, halted: no.message });
   expect((await run([no, no, null, no, no, null])).outcomes).toBe('refused refused sent refused refused sent');
+  expect((await run([no, refusal('template_failed'), no, null])).sent).toBe(3);
   // Отказ, до почты не дошедший, их не отменяет.
   expect((await run([no, refusal('already_emailed', 409), no, no, null])).sent).toBe(4);
+});
+
+test('stopped while a letter was being prepared, it does not send that one', async () => {
+  let isStopped = false;
+  const [send, note] = [vi.fn(async () => {}), vi.fn()];
+  await sendEach([1, 2], async () => { isStopped = true; return send; }, () => isStopped, vi.fn(), note);
+  expect([send.mock.calls.length, note.mock.calls.length]).toEqual([0, 0]);
 });
 
 test('stopped, it sends no more', async () => {

@@ -24549,6 +24549,20 @@ async fn an_account_is_reminded_of_what_is_overdue(db: PgPool) {
     let first = &listed["accounts"][0];
     assert_eq!((&listed["total"], &first["name"], &first["invoices"], &first["paused"], &first["days"], &first["last"]), (&json!(1), &json!("Acme"), &json!(3), &json!(0), &json!(30), &Value::Null), "{listed}");
     assert_eq!((first["debts"][0]["currency"].as_str().unwrap(), first["debts"][0]["amount"].as_str().unwrap().parse::<f64>().unwrap()), ("EUR", 157.0));
+    // Долги разных клиентов и валют не смешиваются.
+    let other = u.create("root", "account", json!({ "name": "Globex" })).await;
+    let mut dollars = Vec::new();
+    for (currency, amount) in [("USD", 5.0), ("EUR", 2.0), ("USD", 4.0)] {
+        let id = u.create("root", "invoice", json!({ "account_id": other, "currency": currency })).await;
+        u.create("root", "invoice_line", json!({ "invoice_id": id, "description": "Work", "quantity": 1, "unit_price": amount })).await;
+        issue(&u, &id).await;
+        u.ok("root", "PATCH", &format!("records/invoice/{id}"), Some(json!({ "due_date": "2020-01-01" }))).await;
+        dollars.push(id);
+    }
+    let listed = u.ok("root", "GET", "overdue", None).await;
+    let debts = |n: usize| listed["accounts"][n]["debts"].as_array().unwrap().iter().map(|one| (one["currency"].as_str().unwrap(), one["amount"].as_str().unwrap().parse::<f64>().unwrap())).collect::<Vec<_>>();
+    assert_eq!((debts(0), debts(1), &listed["total"]), (vec![("EUR", 2.0), ("USD", 9.0)], vec![("EUR", 157.0)], &json!(2)), "{listed}");
+    for id in dollars { u.ok("root", "PATCH", &format!("records/invoice/{id}"), Some(json!({ "due_date": "2999-01-01" }))).await; }
 
     // Какой сегодня день, решает пояс биллинга, а не того, кто смотрит: между этими поясами всегда больше суток.
     let last = format!("records/invoice/{}", ids[3]);
@@ -24710,7 +24724,7 @@ async fn issued_invoices_wait_to_be_emailed(db: PgPool) {
     let today = sql_text(&db, "SELECT crm.local_date(now())::text").await;
     let due = sql_text(&db, "SELECT (crm.local_date(now()) + 30)::text").await;
     assert_eq!(listed["invoices"][1], json!({ "id": ids[0], "name": "INV-000001", "kind": "Invoice", "account": { "id": account, "name": "Acme" }, "to": "pay@acme.test", "total": "100", "currency": "EUR",
-        "issue_date": today, "due_date": due, "last": null, "may_send": true }));
+        "issue_date": today, "due_date": due, "credited_by": null, "credits": null, "is_paid": false, "last": null, "may_send": true }));
     assert_eq!((&listed["invoices"][2]["to"], &listed["invoices"][2]["may_send"]), (&json!(""), &json!(true)));
 
     // Отмеченные уходят из списка и возвращаются — и у выставленного счёта.
@@ -24728,7 +24742,13 @@ async fn issued_invoices_wait_to_be_emailed(db: PgPool) {
     let list = |who: &'static str| { let u = &u; async move { u.ok(who, "GET", "unsent-invoices", None).await } };
     let path = format!("invoices/{}/email", ids[0]);
     let letter = |to: &str, after: Value| json!({ "to": to, "subject": "Hi", "body": "Text", "after": after });
-    u.refused("root", "POST", &path, Some(letter("nobody@acme.test", Value::Null)), "mail_failed").await;
+    // В соседней вкладке вошёл другой: от его имени не отправляют.
+    let mut foreign = letter("pay@acme.test", Value::Null);
+    foreign["sender"] = json!("someone else");
+    u.refused("root", "POST", &path, Some(foreign.clone()), "sender_changed").await;
+    foreign["to"] = json!("nobody@acme.test");
+    foreign["sender"] = json!(sql_text(&db, "SELECT id::text FROM crm.app_user WHERE username = 'root'").await);
+    u.refused("root", "POST", &path, Some(foreign), "mail_failed").await;
     let listed = list("root").await;
     let failed = listed["invoices"][1]["last"].clone();
     assert_eq!((&listed["from"], &failed["status"], &failed["error"]), (&json!("Our Company <billing@us.test>"), &json!("failed"), &json!("550 5.1.1 no such user")), "{listed}");
@@ -24763,6 +24783,18 @@ async fn issued_invoices_wait_to_be_emailed(db: PgPool) {
     let credit = u.ok("root", "POST", &format!("invoices/{draft}/credit"), Some(json!({ "again": false }))).await["id"].clone();
     let listed = list("root").await;
     assert_eq!((&listed["invoices"][1]["id"], &listed["invoices"][1]["kind"], &listed["invoices"][1]["total"]), (&credit, &json!("Credit note"), &json!("-105")), "{listed}");
+    // Кредит-нота и отменённый ею счёт называют друг друга — и в списке, и в письме.
+    let number = |id: &Value| { let (u, id) = (&u, id.as_str().unwrap().to_string()); async move { u.ok("root", "GET", &format!("records/invoice/{id}"), None).await["name"].clone() } };
+    let said = |one: &Value| json!([one["credited_by"], one["credits"], one["is_paid"]]);
+    let cancels = json!([null, { "id": draft, "name": number(&json!(draft)).await }, true]);
+    let cancelled = json!([{ "id": credit, "name": number(&credit).await }, null, true]);
+    let credit_path = format!("invoices/{}/email", credit.as_str().unwrap());
+    let draft_path = format!("invoices/{draft}/email");
+    assert_eq!((said(&listed["invoices"][1]), said(&u.ok("root", "GET", &credit_path, None).await)), (cancels.clone(), cancels));
+    assert_eq!(said(&u.ok("root", "GET", &draft_path, None).await), cancelled);
+    u.ok("root", "PATCH", &format!("records/invoice/{draft}"), Some(json!({ "skip_email": false }))).await;
+    assert_eq!(said(list("root").await["invoices"].as_array().unwrap().iter().find(|one| one["id"] == draft.as_str()).unwrap()), cancelled);
+    u.ok("root", "PATCH", &format!("records/invoice/{draft}"), Some(json!({ "skip_email": true }))).await;
 
     // Читателю — список без права отправить; скрытые отметки его не ломают.
     let read = list("dana").await;
@@ -24777,6 +24809,29 @@ async fn issued_invoices_wait_to_be_emailed(db: PgPool) {
     sqlx::query("UPDATE crm.invoice_email SET status = 'failed', error = '550 x@x.test' WHERE invoice_id = $1").bind(&ids[1]).execute(&db).await.unwrap();
     let seen = list("dana").await;
     assert_eq!((&seen["may_skip"], &seen["invoices"][0]["may_send"], &seen["invoices"][0]["to"], &seen["invoices"][0]["last"]["error"]), (&json!(false), &json!(true), &Value::Null, &Value::Null), "{seen}");
+    // Отметку закрыли ролью, но очередь её слышит — и в черновике, и при отправке; письму с карточки она не мешает.
+    assert_eq!(u.ok("dana", "GET", &draft_path, None).await["skip_email"], true);
+    let mut queued = letter("pay@acme.test", Value::Null);
+    queued["unless_skipped"] = json!(true);
+    u.refused("dana", "POST", &draft_path, Some(queued), "do_not_email").await;
+    u.ok("dana", "POST", &draft_path, Some(letter("pay@acme.test", Value::Null))).await;
+    // Остаток закрыт — о том же говорит статус; закрыт и он — неизвестно. Чужой документ не назван.
+    let standing = || async { said(&u.ok("dana", "GET", &draft_path, None).await) };
+    let whole = |yes: bool| { let (db, clerk) = (&db, &clerk); async move {
+        sqlx::query("UPDATE crm.object_permission SET view_all = $2, modify_all = $2 WHERE role_id = $1 AND object_rel = 'crm.invoice'::regclass").bind(clerk).bind(yes).execute(db).await.unwrap();
+    } };
+    u.share("invoice", "private").await;
+    let dana = sql_text(&db, "SELECT id::text FROM crm.app_user WHERE username = 'dana'").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{draft}"), Some(json!({ "owner_id": dana }))).await;
+    whole(false).await;
+    assert_eq!(standing().await[0], json!({ "id": null, "name": null }));
+    whole(true).await;
+    hide("balance").await;
+    assert_eq!(standing().await, cancelled);
+    hide("status").await;
+    assert_eq!(standing().await[2], Value::Null);
+    hide("credited_invoice_id").await;
+    assert_eq!(standing().await[0], json!({ "id": null, "name": null }));
     hide("total").await;
     let seen = list("dana").await;
     assert_eq!((&seen["is_partial"], &seen["invoices"][0]["may_send"], &seen["invoices"][0]["total"]), (&json!(true), &json!(false), &Value::Null), "{seen}");
@@ -24825,6 +24880,11 @@ async fn a_reminder_is_due_by_the_settings(db: PgPool) {
     let first = &listed["accounts"][0];
     assert_eq!((&listed["from"], &listed["is_partial"], &first["to"], &first["has_credit"], &first["last"], &first["remindable"]),
         (&json!("Our Company <billing@us.test>"), &json!(false), &json!("pay@acme.test"), &json!(false), &Value::Null, &json!(2)), "{listed}");
+    // Счета письма — в строке; черновик о части из них всё равно говорит, какие предложил бы сам.
+    let balances: Vec<_> = first["letter"].as_array().unwrap().iter().map(|one| (one["id"].as_str().unwrap(), one["balance"].as_str().unwrap().parse::<f64>().unwrap())).collect();
+    assert_eq!(balances, [(ids[0].as_str(), 10.0), (ids[1].as_str(), 10.0)]);
+    let part = u.ok("root", "GET", &format!("{path}?invoices={}", ids[1]), None).await;
+    assert_eq!((&part["chosen"], &part["offered"], &part["invoices"][0]["balance"]), (&json!([ids[1]]), &json!(ids), &first["letter"][0]["balance"]));
 
     // Прошлое напоминание — о втором счёте; оно на `ago` дней раньше.
     let remind = |step: i16, status: &'static str, invoice: &str, ago: i32| { let (db, account, invoice) = (&db, &account, invoice.to_string()); async move {
@@ -24840,6 +24900,9 @@ async fn a_reminder_is_due_by_the_settings(db: PgPool) {
     let named: Vec<Value> = draft["invoices"].as_array().unwrap().iter().map(|one| json!({ "id": one["id"], "balance": one["balance"] })).collect();
     let letter = |after: &Value| json!({ "to": "pay@acme.test", "subject": "Hi", "body": "Text", "step": 1, "invoices": named, "after": after });
     u.refused("root", "POST", &path, Some(letter(&Value::Null)), "already_reminded").await;
+    let mut foreign = letter(&listed["last"]["id"]);
+    foreign["sender"] = json!("someone else");
+    u.refused("root", "POST", &path, Some(foreign), "sender_changed").await;
     u.ok("root", "POST", &path, Some(letter(&listed["last"]["id"]))).await;
     // Срок по просрочке прошёл шесть дней назад, а письмо было сегодня: между первой и второй ступенью — 11 дней.
     assert_eq!(due("root").await, json!([2, day(11).await, false]));
@@ -24891,6 +24954,9 @@ async fn a_reminder_is_due_by_the_settings(db: PgPool) {
     assert_eq!((&listed["remindable"], &listed["has_credit"], &listed["next_step"]), (&json!(21), &json!(true), &json!(1)), "{listed}");
     remind(2, "sent", &last, 9).await;
     assert_eq!(due("root").await[0], 1);
+    // И в строке — те же двадцать, что в письме.
+    let listed: Vec<Value> = u.ok("root", "GET", "overdue", None).await["accounts"][0]["letter"].as_array().unwrap().iter().map(|one| one["id"].clone()).collect();
+    assert_eq!((listed.len(), json!(listed)), (20, u.ok("root", "GET", &path, None).await["chosen"].clone()));
     remind(1, "sent", &ids[1], 9).await;
     assert_eq!(due("root").await[0], 2);
 
@@ -24903,6 +24969,7 @@ async fn a_reminder_is_due_by_the_settings(db: PgPool) {
     sqlx::raw_sql("SELECT set_config('crm.user_id', crm.system_user_id(), true); UPDATE crm.invoice SET remind_after = '2999-01-01' WHERE balance > 0").execute(&db).await.unwrap();
     let paused = u.ok("root", "GET", "overdue", None).await["accounts"][0].clone();
     assert_eq!((&paused["remindable"], &paused["next_step"], &paused["is_due"], &paused["paused"]), (&json!(0), &Value::Null, &json!(false), &json!(21)), "{paused}");
+    assert_eq!(paused["letter"], json!([]));
 }
 
 /// CSV без BOM построчно, без колонок Id.

@@ -2864,7 +2864,6 @@
  "See the letter": "Se brevet",
  "See the letter about {invoice}": "Se brevet om {invoice}",
  "Send a reminder to {account}": "Send en påmindelse til {account}",
- "Send every invoice that can be sent": "Send alle fakturaer, der kan sendes",
  "Send letters ({count})": "Send breve ({count})",
  "Send reminders ({count})": "Send påmindelser ({count})",
  "Send the letters?": "Send brevene?",
@@ -2898,5 +2897,14 @@
  "{letters, plural, one {# letter} other {# letters}} to {customers, plural, one {# customer} other {# customers}} will be sent. A letter that is sent cannot be taken back.": "{letters, plural, one {# brev} other {# breve}} til {customers, plural, one {# kunde} other {# kunder}} bliver sendt. Et brev, der er sendt, kan ikke trækkes tilbage.",
  "{step}: due on {date}": "{step}: skal sendes {date}",
  "{step}: due since {date}": "{step}: burde være sendt {date}",
- "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "Et andet brev er sendt, siden siden blev indlæst, eller sendes netop nu: dette blev ikke sendt."
+ "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "Et andet brev er sendt, siden siden blev indlæst, eller sendes netop nu: dette blev ikke sendt.",
+ "Cancelled by a credit note": "Annulleret af en kreditnota",
+ "Cancelled by credit note <link>{number}</link>": "Annulleret af kreditnota <link>{number}</link>",
+ "Cancels another invoice": "Annullerer en anden faktura",
+ "Cancels invoice <link>{number}</link>": "Annullerer faktura <link>{number}</link>",
+ "Nothing is left on this credit note": "Der er intet tilbage på denne kreditnota",
+ "Paid": "Betalt",
+ "Send every invoice that is neither paid nor cancelled": "Send alle fakturaer, undtagen betalte og annullerede",
+ "The address of this customer has changed since this page was loaded: look at the row again.": "Kundens adresse er ændret, siden siden blev indlæst: se på rækken igen.",
+ "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Denne faktura er betalt eller annulleret, siden siden blev indlæst: se på rækken igen."
 }

@@ -1,5 +1,7 @@
 //! Счёт по почте (MC-70, контракт — `docs/invoice-email.md`). Письмо отправляет человек; что ушло, помнит `crm.invoice_email`.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -65,6 +67,24 @@ async fn require_issued(conn: &mut PgConnection, id: &str) -> Result<(), ApiErro
     Ok(())
 }
 
+/// Почему письмо о счёте может быть лишним: Id → `{"credited_by", "credits", "is_paid"}`. `credited_by` — кредит-нота, которая его отменила, `credits` —
+/// счёт, который отменяет эта кредит-нота: `{"id", "name"}`, пустые, если пользователь его не видит. `is_paid` — остатка нет; `null` — закрыт и остаток, и статус.
+async fn standing(conn: &mut PgConnection, access: &Access, ids: &[String]) -> Result<HashMap<String, Value>, ApiError> {
+    let sees = |field: &str| !access.field_hidden(INVOICE_OBJECT, field);
+    let other = format!(
+        "jsonb_build_object('id', CASE WHEN {0} THEN t.id END, 'name', CASE WHEN {0} THEN t.name END) FROM crm.invoice t WHERE",
+        format!("{} AND coalesce(NOT t.is_deleted AND {}, false)", sees("credited_invoice_id"), access.row_condition(INVOICE_OBJECT, Action::Read))
+    );
+    let paid = if sees("balance") { "(i.balance = 0)" } else if sees("status") { "(i.status = 'Paid')" } else { "NULL::boolean" };
+    let sql = format!(
+        "SELECT i.id::text, jsonb_build_object('is_paid', {paid}, 'credited_by', (SELECT {other} t.credited_invoice_id = i.id AND NOT t.is_deleted),
+                                               'credits', (SELECT {other} t.id = i.credited_invoice_id))
+           FROM crm.invoice i WHERE i.id = ANY ($1)"
+    );
+    let rows: Vec<(String, Value)> = sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(conn).await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// `GET /api/unsent-invoices` → `{"from", "is_partial", "may_skip", "invoices", "total"}`: выставленные счета и кредит-ноты, которые клиенту ещё не
 /// отправляли, давние впереди. `may_skip` — вправе ли пользователь отметить счёт как не отправляемый.
 pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
@@ -90,6 +110,7 @@ pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<
     let ids: Vec<String> = found.iter().map(|(id, ..)| id.clone()).collect();
     // Счёт и клиент — какими их видит пользователь, как и в самом письме.
     let invoices = quote_templates::visible(&mut tx, &access, INVOICE_OBJECT, &ids).await?;
+    let mut standing = standing(&mut tx, &access, &ids).await?;
     let ids: Vec<String> = invoices.values().filter_map(|one| one["account_id"].as_str()).map(str::to_string).collect();
     let accounts = quote_templates::visible(&mut tx, &access, ACCOUNT_OBJECT, &ids).await?;
     let is_partial = hides_part(&access);
@@ -102,6 +123,7 @@ pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<
             without_hidden(&mut last, &access, &user, true, sees_address);
             json!({ "id": last["id"], "status": last["status"], "error": last["error"] })
         });
+        let standing = standing.remove(&id).unwrap_or_default();
         Some(json!({
             "id": id,
             "name": invoice["name"],
@@ -112,6 +134,9 @@ pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<
             "currency": invoice["currency"],
             "issue_date": invoice["issue_date"],
             "due_date": invoice["due_date"],
+            "credited_by": standing["credited_by"],
+            "credits": standing["credits"],
+            "is_paid": standing["is_paid"],
             "last": last,
             "may_send": may_edit && !is_partial && account.is_some(),
         }))
@@ -152,6 +177,9 @@ pub async fn draft(
     for email in emails.as_array_mut().into_iter().flatten() {
         without_hidden(email, &access, &user, sees_text, sees_address);
     }
+    let standing = standing(&mut tx, &access, std::slice::from_ref(&id)).await?.remove(&id).unwrap_or_default();
+    // Прямо со счёта: закрытое ролью поле всё равно говорит, что письма не ждут.
+    let skip_email: Option<bool> = sqlx::query_scalar("SELECT skip_email FROM crm.invoice WHERE id = $1").bind(&id).fetch_one(&mut *tx).await?;
     Ok(Json(json!({
         "from": state.mail.from(),
         "to": sees_address.then(|| account["invoice_email"].as_str().unwrap_or_default()),
@@ -159,7 +187,10 @@ pub async fn draft(
         "subject": subject,
         "body": body,
         "file": quote_templates::file_name(Document::Invoice, &data),
-        "skip_email": data["invoice"]["skip_email"] == true,
+        "skip_email": skip_email == Some(true),
+        "credited_by": standing["credited_by"],
+        "credits": standing["credits"],
+        "is_paid": standing["is_paid"],
         "contacts": contacts,
         "emails": emails,
     })))
@@ -205,6 +236,20 @@ pub struct SendBody {
     body: String,
     /// Последнее письмо, которое отправитель видел; `null` — писем не было. Есть новее — отказ: его только что отправили.
     after: Option<i64>,
+    /// Отказать, если счёт отмечен Do Not Email: пачка отметку уважает, а в форме одного письма её видят и решают сами.
+    #[serde(default)]
+    unless_skipped: bool,
+    /// Кто отправляет, по мнению страницы.
+    #[serde(default)]
+    sender: Option<String>,
+}
+
+/// Страница начала отправлять от одного имени, а в соседней вкладке вошёл другой: от его имени не продолжать.
+pub(crate) fn require_sender(user: &CurrentUser, sender: Option<&str>) -> Result<(), ApiError> {
+    if sender.is_some_and(|sender| sender != user.id) {
+        return Err(ApiError::conflict("sender_changed", "another user has signed in since this page was opened, so nothing more is sent: reload the page"));
+    }
+    Ok(())
 }
 
 /// `POST /api/invoices/{id}/email` — отправить счёт и записать письмо. Ответ — оно же.
@@ -215,6 +260,7 @@ pub async fn send(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<SendBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    require_sender(&user, body.sender.as_deref())?;
     let to = recipients(&body.to)?;
     let (subject, text) = words(&body.subject, &body.body)?;
 
@@ -235,7 +281,10 @@ pub async fn send(
 
     // Счёт заблокирован: из двух нажатий кнопки второе увидит письмо первого.
     let mut tx = begin_as(&state.db, &user.id).await?;
-    sqlx::query("SELECT 1 FROM crm.invoice WHERE id = $1 FOR UPDATE").bind(&id).execute(&mut *tx).await?;
+    let skipped: Option<bool> = sqlx::query_scalar("SELECT skip_email FROM crm.invoice WHERE id = $1 FOR UPDATE").bind(&id).fetch_one(&mut *tx).await?;
+    if body.unless_skipped && skipped == Some(true) {
+        return Err(ApiError::conflict("do_not_email", "this invoice is marked Do Not Email"));
+    }
     require_issued(&mut tx, &id).await?;
     let (last, is_sending): (Option<i64>, bool) = sqlx::query_as(
         "SELECT max(id), coalesce(bool_or(status = 'sending' AND created_date >= now() - interval '5 minutes'), false) FROM crm.invoice_email WHERE invoice_id = $1",

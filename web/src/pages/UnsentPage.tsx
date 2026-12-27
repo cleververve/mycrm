@@ -1,26 +1,33 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
-import { api, type UnsentInvoice } from '../api';
+import { api, type InvoiceStanding, type UnsentInvoice } from '../api';
+import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LoadError } from '../components/LoadError';
 import { Check, CheckAll, SendMany, SendResult } from '../components/SendMany';
 import { useAsync } from '../hooks';
 import { formatDate } from '../lib/fields';
 import { rich, t } from '../lib/i18n';
-import { INVOICE_OBJECT, letterPath } from '../lib/invoices';
+import { INVOICE_OBJECT, isMoved, letterPath } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
 import { Outdated, useChoice, useSendQueue, type Offer } from '../lib/sendQueue';
 
 /** Столько записей берёт одно пакетное сохранение. */
 const BATCH = 200;
 
-/** Письмо, которое подготовила CRM, на показанный в строке адрес. */
-async function prepare(invoice: UnsentInvoice) {
+/** Отменён, отменяет другой или оплачен: письмо может быть лишним, и сам счёт не отмечен. */
+const isSettled = (one: InvoiceStanding) => one.credited_by !== null || one.credits !== null || one.is_paid === true;
+const standingOf = (one: InvoiceStanding) => [one.credited_by !== null, one.credits !== null, one.is_paid].join();
+
+/** Письмо, которое подготовила CRM, — если счёт всё ещё тот, что в строке. */
+async function prepare(invoice: UnsentInvoice, sender: string | undefined) {
   const draft = await api.invoiceEmail(invoice.id);
   if (draft.skip_email) throw new Outdated(t('This invoice has been marked Do Not Email since this page was loaded.'));
+  if (isMoved(draft.to, invoice.to)) throw new Outdated(t('The address of this customer has changed since this page was loaded: look at the row again.'));
+  if (standingOf(draft) !== standingOf(invoice)) throw new Outdated(t('This invoice has been paid or cancelled since this page was loaded: look at the row again.'));
   const { subject, body } = draft;
-  return () => api.sendInvoice(invoice.id, { to: invoice.to ?? '', subject, body, after: invoice.last?.id ?? null });
+  return () => api.sendInvoice(invoice.id, { to: invoice.to ?? '', subject, body, after: invoice.last?.id ?? null, unless_skipped: true, sender });
 }
 
 const isOpen = (invoice: UnsentInvoice) => invoice.last?.status === 'unknown' || invoice.last?.status === 'sending';
@@ -28,15 +35,21 @@ const isOpen = (invoice: UnsentInvoice) => invoice.last?.status === 'unknown' ||
 /** Выставленные счета, которые клиентам ещё не отправляли (docs/invoice-email.md). */
 export function UnsentPage() {
   const { data, error, loading, reload } = useAsync((signal) => api.unsentInvoices(signal), [], { keep: true });
-  const queue = useSendQueue(prepare, (sent) => {
+  const { me } = useObjects();
+  const queue = useSendQueue((invoice: UnsentInvoice) => prepare(invoice, me?.id), (sent) => {
     choice.forget(sent);
     reload();
   });
   const invoices = data?.invoices ?? [];
-  const choice = useChoice(invoices, (invoice): Offer => {
-    const outcome = queue.outcomes.get(invoice.id)?.state;
-    return invoice.may_send && invoice.to && !isOpen(invoice) && outcome !== 'sent' && outcome !== 'unknown' ? 'yes' : 'never';
-  });
+  const choice = useChoice(
+    invoices,
+    (invoice): Offer => {
+      const outcome = queue.outcomes.get(invoice.id)?.state;
+      if (!invoice.may_send || !invoice.to || isOpen(invoice) || outcome === 'sent' || outcome === 'unknown') return 'never';
+      return isSettled(invoice) ? 'no' : 'yes';
+    },
+    (invoice) => JSON.stringify([invoice.last?.id, invoice.last?.status, invoice.to, standingOf(invoice)]),
+  );
   const isSending = queue.run?.isRunning === true;
 
   const [busy, setBusy] = useState(false);
@@ -99,15 +112,15 @@ export function UnsentPage() {
       {data && (invoices.length > 0 || queue.run) && (
         <SendMany
           queue={queue}
-          chosen={choice.chosen}
-          customers={new Set(choice.chosen.map((invoice) => invoice.account?.id)).size}
+          choice={choice}
+          customerOf={(invoice) => invoice.account?.id}
           label={t('Send letters ({count})', { count: choice.chosen.length })}
-          disabled={busy || data.from === null || data.is_partial}
+          disabled={busy || loading || error !== null || data.from === null || data.is_partial}
           listed={invoices}
           nameOf={(invoice) => invoice.name}
         >
           {data.may_skip && (
-            <button type="button" disabled={busy || choice.chosen.length === 0} onClick={() => void mark(choice.chosen.map((invoice) => invoice.id), true)}>
+            <button type="button" disabled={busy || loading || choice.chosen.length === 0} onClick={() => void mark(choice.chosen.map((invoice) => invoice.id), true)}>
               {t('Do not email ({count})', { count: choice.chosen.length })}
             </button>
           )}
@@ -118,7 +131,7 @@ export function UnsentPage() {
           <table className="plain">
             <thead>
               <tr>
-                <CheckAll choice={choice} rows={invoices} disabled={isSending || busy} label={t('Send every invoice that can be sent')} />
+                <CheckAll choice={choice} rows={invoices} disabled={isSending || busy} label={t('Send every invoice that is neither paid nor cancelled')} />
                 <th>{t('Invoice')}</th>
                 <th>{t('Account')}</th>
                 <th>{t('To', {}, 'email')}</th>
@@ -147,6 +160,7 @@ export function UnsentPage() {
                   <td>{invoice.due_date && formatDate(invoice.due_date)}</td>
                   <td>
                     {queue.outcomes.has(invoice.id) || queue.run?.current === invoice.id ? <SendResult queue={queue} id={invoice.id} /> : <Before invoice={invoice} />}
+                    <Settled invoice={invoice} />
                     <div className="row-links">
                       {invoice.may_send && (
                         <Link to={letterPath(invoice.id)} aria-label={t('See the letter about {invoice}', { invoice: invoice.name })}>
@@ -184,6 +198,18 @@ function Address({ invoice }: { invoice: UnsentInvoice }) {
       })}
     </span>
   );
+}
+
+/** Почему письмо о счёте может быть лишним. */
+function Settled({ invoice }: { invoice: UnsentInvoice }) {
+  const { credited_by: by, credits, is_paid } = invoice;
+  const other = by ?? credits;
+  const link = (inside: ReactNode) => <Link to={`/o/${INVOICE_OBJECT}/${other?.id}`}>{inside}</Link>;
+  let said: ReactNode;
+  if (by) said = by.id ? rich('Cancelled by credit note <link>{number}</link>', { link, number: by.name }) : t('Cancelled by a credit note');
+  else if (credits) said = credits.id ? rich('Cancels invoice <link>{number}</link>', { link, number: credits.name }) : t('Cancels another invoice');
+  else if (is_paid) said = invoice.kind === 'Credit note' ? t('Nothing is left on this credit note') : t('Paid');
+  return said ? <div className="hint">{said}</div> : null;
 }
 
 /** Чем кончилась прежняя попытка и почему строку не выбрать. */

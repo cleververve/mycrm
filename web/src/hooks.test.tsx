@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { useRef } from 'react';
 import { afterEach, expect, it } from 'vitest';
 
-import { useFocusAfter } from './hooks';
+import { useAsync, useFocusAfter } from './hooks';
 
 afterEach(cleanup);
 
@@ -29,4 +29,18 @@ it('takes the focus only from the page around the control', () => {
   screen.getByTestId('page').focus();
   rerender(<Form editing />);
   expect(document.activeElement).toBe(screen.getByRole('button'));
+});
+
+it('a list that is being read again says so at once', async () => {
+  const seen: boolean[] = [];
+  const { result } = renderHook(() => {
+    const state = useAsync(async () => 'list', []);
+    seen.push(state.loading);
+    return state;
+  });
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  seen.length = 0;
+  await act(async () => result.current.reload());
+  // Первая же отрисовка: по прежним данным нажать уже нечего.
+  expect([seen[0], seen.at(-1)]).toEqual([true, false]);
 });

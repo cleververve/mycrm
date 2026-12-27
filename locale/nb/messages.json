@@ -1177,5 +1177,7 @@
  "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "disse fakturaene er endret siden du åpnet siden: en er betalt, satt på pause eller har en annen restsaldo. Se gjennom e-posten igjen før du sender den",
  "this account has been reminded since you opened this page: see the letters below before you send another one": "denne kunden er blitt påminnet siden du åpnet siden: se e-postene nedenfor før du sender en til",
  "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "for å se hvem som ligger etter med betalingen, må du kunne se kunden, beløpene og forfallsdatoen på fakturaer",
- "enter three numbers of days from 1 to 365, each greater than the one before": "oppgi tre antall dager fra 1 til 365, hvert større enn det forrige"
+ "enter three numbers of days from 1 to 365, each greater than the one before": "oppgi tre antall dager fra 1 til 365, hvert større enn det forrige",
+ "another user has signed in since this page was opened, so nothing more is sent: reload the page": "en annen bruker har logget inn etter at denne siden ble åpnet, så det sendes ikke mer: last siden på nytt",
+ "this invoice is marked Do Not Email": "denne fakturaen er merket «Ikke send på e-post»"
 }

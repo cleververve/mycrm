@@ -57,7 +57,11 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: rea
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, version]);
 
-  const reload = useCallback(() => setVersion((v) => v + 1), []);
+  // `loading` — сразу, а не эффектом: до него по прежним данным успели бы нажать кнопку.
+  const reload = useCallback(() => {
+    setState((s) => ({ ...s, loading: true }));
+    setVersion((v) => v + 1);
+  }, []);
   const setData = useCallback((data: T) => setState({ data, error: null, loading: false }), []);
   return { ...state, reload, setData };
 }

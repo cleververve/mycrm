@@ -1177,5 +1177,7 @@
  "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "ці рахунки змінилися, відколи ви відкрили сторінку: якийсь оплачено, поставлено на паузу або він має інший залишок. Перегляньте лист ще раз, перш ніж надсилати",
  "this account has been reminded since you opened this page: see the letters below before you send another one": "цьому клієнту вже нагадали, відколи ви відкрили сторінку: перегляньте листи нижче, перш ніж надсилати ще один",
  "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "щоб бачити, хто прострочив оплату, вам мають бути видні клієнт, суми й термін оплати рахунків",
- "enter three numbers of days from 1 to 365, each greater than the one before": "введіть три числа днів від 1 до 365, кожне більше за попереднє"
+ "enter three numbers of days from 1 to 365, each greater than the one before": "введіть три числа днів від 1 до 365, кожне більше за попереднє",
+ "another user has signed in since this page was opened, so nothing more is sent: reload the page": "відколи відкрито цю сторінку, увійшов інший користувач, тому більше нічого не надсилається: оновіть сторінку",
+ "this invoice is marked Do Not Email": "цей рахунок позначено «Не надсилати поштою»"
 }

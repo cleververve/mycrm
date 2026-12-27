@@ -1,25 +1,29 @@
 import { Link } from 'react-router-dom';
 
 import { api, type OverdueAccount } from '../api';
+import { useObjects } from '../App';
 import { LoadError } from '../components/LoadError';
 import { Check, CheckAll, SendMany, SendResult } from '../components/SendMany';
 import { useAsync } from '../hooks';
 import { formatDate, formatDateTime } from '../lib/fields';
 import { rich, t } from '../lib/i18n';
-import { REMINDER_INVOICES, reminderDue, reminderPath, reminderSteps } from '../lib/invoices';
+import { isMoved, REMINDER_INVOICES, reminderDue, reminderPath, reminderSteps } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
 import { Outdated, useChoice, useSendQueue, type Choice, type Offer, type SendQueue } from '../lib/sendQueue';
 
-/** Письмо, которое подготовила CRM, на показанный в строке адрес. */
-async function prepare(account: OverdueAccount) {
-  const { step, chosen, credit, invoices, subject, body } = await api.reminder(account.id, { step: null, invoices: null });
-  if (chosen.length === 0) throw new Outdated(t('There is nothing left to remind this customer of.'));
-  // Соглашались на другое: ступень сменилась или есть что зачесть.
-  if (step !== (account.next_step ?? 3) || (credit.length > 0 && !account.has_credit)) {
+/** Письмо, которое подготовила CRM, — если долг, ступень и адрес всё ещё те, что в строке: соглашались на них. */
+async function prepare(account: OverdueAccount, sender: string | undefined) {
+  const { letter } = account;
+  const draft = await api.reminder(account.id, { step: null, invoices: letter.map((one) => one.id) });
+  if (draft.offered.length === 0) throw new Outdated(t('There is nothing left to remind this customer of.'));
+  if (isMoved(draft.to, account.to)) throw new Outdated(t('The address of this customer has changed since this page was loaded: look at the row again.'));
+  const isSame = [draft.chosen, draft.offered].every((ids) => ids.join() === letter.map((one) => one.id).join());
+  const isPaid = letter.some(({ id, balance }) => draft.invoices.find((one) => one.id === id)?.balance !== balance);
+  const { step, subject, body } = draft;
+  if (!isSame || isPaid || step !== (account.next_step ?? 3) || draft.is_due !== account.is_due || (draft.credit.length > 0 && !account.has_credit)) {
     throw new Outdated(t('What this customer owes has changed since this page was loaded: look at the row again.'));
   }
-  const named = invoices.filter((one) => chosen.includes(one.id)).map(({ id, balance }) => ({ id, balance }));
-  return () => api.sendReminder(account.id, { to: account.to ?? '', subject, body, step, invoices: named, after: account.last?.id ?? null });
+  return () => api.sendReminder(account.id, { to: account.to ?? '', subject, body, step, invoices: letter, after: account.last?.id ?? null, sender });
 }
 
 const isUnclear = (account: OverdueAccount) => account.last?.status === 'unknown' || account.last?.status === 'sending';
@@ -30,15 +34,20 @@ export function OverduePage() {
   const isPaused = (account: OverdueAccount) => account.paused === account.invoices;
   const open = data?.accounts.filter((account) => !isPaused(account)) ?? [];
   const paused = data?.accounts.filter(isPaused) ?? [];
-  const queue = useSendQueue(prepare, (sent) => {
+  const { me } = useObjects();
+  const queue = useSendQueue((account: OverdueAccount) => prepare(account, me?.id), (sent) => {
     choice.forget(sent);
     reload();
   });
-  const choice = useChoice(open, (account): Offer => {
-    const outcome = queue.outcomes.get(account.id)?.state;
-    if (!account.to || account.remindable === 0 || isUnclear(account) || outcome === 'sent' || outcome === 'unknown') return 'never';
-    return account.is_due && !account.has_credit ? 'yes' : 'no';
-  });
+  const choice = useChoice(
+    open,
+    (account): Offer => {
+      const outcome = queue.outcomes.get(account.id)?.state;
+      if (!account.to || account.remindable === 0 || isUnclear(account) || outcome === 'sent' || outcome === 'unknown') return 'never';
+      return account.is_due && !account.has_credit ? 'yes' : 'no';
+    },
+    ({ last, to, next_step, is_due, has_credit, remindable, letter }) => JSON.stringify([last?.id, last?.status, to, next_step, is_due, has_credit, remindable, letter]),
+  );
   return (
     <div className="page overdue-list">
       <header className="page-header">
@@ -55,10 +64,10 @@ export function OverduePage() {
       {data?.may_remind && (open.length > 0 || queue.run) && (
         <SendMany
           queue={queue}
-          chosen={choice.chosen}
-          customers={choice.chosen.length}
+          choice={choice}
+          customerOf={(account) => account.id}
           label={t('Send reminders ({count})', { count: choice.chosen.length })}
-          disabled={data.from === null || data.is_partial}
+          disabled={loading || error !== null || data.from === null || data.is_partial}
           listed={data.accounts}
           nameOf={(account) => account.name}
         />

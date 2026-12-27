@@ -18,7 +18,7 @@ const reminder = (extra: Partial<PaymentReminder> = {}): PaymentReminder => ({
 });
 const draft = (extra: Partial<ReminderDraft> = {}): ReminderDraft => ({
   account: { id: 'A1', name: 'Acme' }, from: 'Us <billing@us.test>', to: 'pay@acme.test', is_partial: false, step: 1, next_step: 1, remind_on: '2026-12-04', is_due: true, subject: 'Reminder', body: 'Please pay', contacts: [], credit: [], emails: [],
-  chosen: ['INV-1', 'INV-2'], invoices: [invoice('INV-1'), invoice('INV-2'), invoice('INV-3', { is_paused: true, remind_after: '2027-02-01', remind_note: 'Disputes it' })], ...extra,
+  chosen: ['INV-1', 'INV-2'], offered: ['INV-1', 'INV-2'], invoices: [invoice('INV-1'), invoice('INV-2'), invoice('INV-3', { is_paused: true, remind_after: '2027-02-01', remind_note: 'Disputes it' })], ...extra,
 });
 const open = (path = '/overdue/A1') => {
   const routes = [{ path: '/overdue', element: <OverduePage /> }, { path: '/overdue/:id', element: <ReminderPage /> }, { path: '*', element: <p>elsewhere</p> }];
@@ -102,7 +102,7 @@ test('it says why the reminder cannot be sent', async () => {
 
 test('debtors are listed, those on pause apart', async () => {
   const account = (name: string, extra: Partial<OverdueAccount> = {}): OverdueAccount => ({
-    id: name, name, debts: [{ currency: 'EUR', amount: '10' }, { currency: 'USD', amount: '5' }], since: '2026-12-01', days: 26, invoices: 2, paused: 0, paused_until: null, last: null, to: 'pay@acme.test', has_credit: false, remindable: 2, next_step: 1, remind_on: '2026-12-04', is_due: true, ...extra,
+    id: name, name, debts: [{ currency: 'EUR', amount: '10' }, { currency: 'USD', amount: '5' }], since: '2026-12-01', days: 26, invoices: 2, paused: 0, paused_until: null, last: null, to: 'pay@acme.test', has_credit: false, remindable: 2, letter: [], next_step: 1, remind_on: '2026-12-04', is_due: true, ...extra,
   });
   mocks.overdue.mockResolvedValue({
     from: 'Us <billing@us.test>', is_partial: false, accounts: [account('Acme', { paused: 1, paused_until: '2027-02-01', last: { id: 7, status: 'sent', step: 1, created_date: '2026-12-10T10:00:00Z' } }), account('Globex', { paused: 2, paused_until: '2027-03-01' })], total: 700, may_remind: true,

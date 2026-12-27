@@ -1177,5 +1177,7 @@
  "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "bu faturalar siz sayfayı açtığınızdan beri değişti: biri ödendi, duraklatıldı veya kalan tutarı farklı. Göndermeden önce iletiye yeniden bakın",
  "this account has been reminded since you opened this page: see the letters below before you send another one": "siz sayfayı açtıktan sonra bu müşteriye hatırlatma yapıldı: bir tane daha göndermeden önce aşağıdaki iletilere bakın",
  "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "ödemesi gecikenleri görmek için faturaların müşterisini, tutarlarını ve vade tarihini görebilmeniz gerekir",
- "enter three numbers of days from 1 to 365, each greater than the one before": "1 ile 365 arasında üç gün sayısı girin, her biri öncekinden büyük olsun"
+ "enter three numbers of days from 1 to 365, each greater than the one before": "1 ile 365 arasında üç gün sayısı girin, her biri öncekinden büyük olsun",
+ "another user has signed in since this page was opened, so nothing more is sent: reload the page": "bu sayfa açıldığından beri başka bir kullanıcı oturum açtı, bu yüzden artık hiçbir şey gönderilmiyor: sayfayı yenileyin",
+ "this invoice is marked Do Not Email": "bu fatura “E-postayla gönderme” olarak işaretli"
 }

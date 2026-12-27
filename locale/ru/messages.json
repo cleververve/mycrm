@@ -1177,5 +1177,7 @@
  "these invoices have changed since you opened this page: one is paid, paused or has another balance. Look at the letter again before you send it": "эти счета изменились с тех пор, как вы открыли страницу: какой-то оплачен, поставлен на паузу или у него другой остаток. Просмотрите письмо ещё раз, прежде чем отправлять",
  "this account has been reminded since you opened this page: see the letters below before you send another one": "этому клиенту уже напомнили с тех пор, как вы открыли страницу: просмотрите письма ниже, прежде чем отправлять ещё одно",
  "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "чтобы видеть, кто просрочил оплату, вам должны быть видны клиент, суммы и срок оплаты счетов",
- "enter three numbers of days from 1 to 365, each greater than the one before": "введите три числа дней от 1 до 365, каждое больше предыдущего"
+ "enter three numbers of days from 1 to 365, each greater than the one before": "введите три числа дней от 1 до 365, каждое больше предыдущего",
+ "another user has signed in since this page was opened, so nothing more is sent: reload the page": "с тех пор как открыта эта страница, вошёл другой пользователь, поэтому больше ничего не отправляется: обновите страницу",
+ "this invoice is marked Do Not Email": "этот счёт отмечен «Не отправлять по почте»"
 }

@@ -9,8 +9,10 @@ import { OverduePage } from './OverduePage';
 const mocks = vi.hoisted(() => ({ overdue: vi.fn(), reminder: vi.fn(), sendReminder: vi.fn() }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
+vi.mock('../App', () => ({ useObjects: () => ({ me: { id: 'U1' } }) }));
+
 const account = (name: string, extra: Partial<OverdueAccount> = {}): OverdueAccount => ({
-  id: name, name, debts: [{ currency: 'EUR', amount: '10' }], since: '2026-12-01', days: 26, invoices: 2, paused: 0, paused_until: null, last: null, to: `pay@${name}.test`, has_credit: false, remindable: 2, next_step: 1, remind_on: '2026-12-04', is_due: true, ...extra,
+  id: name, name, debts: [{ currency: 'EUR', amount: '10' }], since: '2026-12-01', days: 26, invoices: 2, paused: 0, paused_until: null, last: null, to: `pay@${name}.test`, has_credit: false, remindable: 2, letter: [{ id: 'X1', balance: '10.0' }], next_step: 1, remind_on: '2026-12-04', is_due: true, ...extra,
 });
 const last = (status: 'sent' | 'failed' | 'unknown' | 'sending', step: 1 | 2 | 3 = 1) => ({ id: 7, step, status, created_date: '2026-12-10T10:00:00Z' });
 const show = (accounts: OverdueAccount[], extra = {}) => mocks.overdue.mockResolvedValue({ from: 'Us <billing@us.test>', is_partial: false, may_remind: true, accounts, total: accounts.length, ...extra });
@@ -22,11 +24,11 @@ const send = async (count: number) => {
   fireEvent.click(screen.getByRole('button', { name: count === 1 ? 'Send 1 letter' : `Send ${count} letters` }));
 };
 const draft = (extra = {}) => ({
-  step: 1, chosen: ['X1'], credit: [], subject: 'Reminder', body: 'Please pay', emails: [{ id: 99 }], invoices: [{ id: 'X1', balance: '10.0' }, { id: 'X2', balance: '5.0' }], ...extra,
+  step: 1, chosen: ['X1'], offered: ['X1'], is_due: true, credit: [], subject: 'Reminder', body: 'Please pay', emails: [{ id: 99 }], invoices: [{ id: 'X1', balance: '10.0' }, { id: 'X2', balance: '5.0' }], ...extra,
 });
 
 beforeEach(() => {
-  mocks.reminder.mockResolvedValue(draft());
+  mocks.reminder.mockImplementation(async (id: string) => draft({ to: `pay@${id}.test`, is_due: id !== 'Globex' }));
   mocks.sendReminder.mockResolvedValue({ id: 8, status: 'sent' });
 });
 afterEach(() => {
@@ -83,9 +85,9 @@ test('each customer gets the letter CRM prepared, and the list learns of it', as
   show([account('Acme', { is_due: false, next_step: 2, last: last('sent') }), account('Globex', { is_due: false, next_step: 2, last: last('sent') }), account('Third')]);
   fireEvent.click(screen.getByRole('button', { name: 'Send 3 letters' }));
   await screen.findByText('Sent 2 of 3. 1 letter was not sent.');
-  expect(mocks.reminder).toHaveBeenCalledWith('Acme', { step: null, invoices: null });
+  expect(mocks.reminder).toHaveBeenCalledWith('Acme', { step: null, invoices: ['X1'] });
   expect(mocks.sendReminder.mock.calls.slice(0, 2)).toEqual([
-    ['Acme', { to: 'pay@Acme.test', subject: 'Reminder', body: 'Please pay', step: 1, invoices: [{ id: 'X1', balance: '10.0' }], after: 7 }],
+    ['Acme', { to: 'pay@Acme.test', subject: 'Reminder', body: 'Please pay', step: 1, invoices: [{ id: 'X1', balance: '10.0' }], after: 7, sender: 'U1' }],
     ['Globex', expect.objectContaining({ after: null })],
   ]);
   expect(row('Third')).toContain('Another letter has been sent since');
@@ -98,18 +100,55 @@ test('each customer gets the letter CRM prepared, and the list learns of it', as
 });
 
 test('a letter that is no longer the one that was agreed to is not sent', async () => {
-  show([account('Paid'), account('Step', { next_step: 2 }), account('Credit'), account('Final', { next_step: null, is_due: true })]);
-  mocks.reminder
-    .mockResolvedValueOnce(draft({ chosen: [] }))
-    .mockResolvedValueOnce(draft({ step: 1 }))
-    .mockResolvedValueOnce(draft({ credit: [{ currency: 'EUR', amount: '5' }] }))
-    .mockResolvedValueOnce(draft({ step: 3 }));
+  const changes: [string, object][] = [
+    ['Paid', { offered: [], chosen: [], invoices: [] }],
+    ['Moved', { to: 'new@Moved.test' }],
+    ['Step', { step: 2 }],
+    ['Early', { is_due: false }],
+    ['Credit', { credit: [{ currency: 'EUR', amount: '5' }] }],
+    // Часть оплатили; один счёт оплатили целиком; просрочен ещё один.
+    ['Less', { invoices: [{ id: 'X1', balance: '4.0' }] }],
+    ['Fewer', { chosen: [], offered: ['X2'], invoices: [{ id: 'X2', balance: '5.0' }] }],
+    ['More', { offered: ['X1', 'X2'] }],
+  ];
+  show([...changes.map(([name]) => account(name)), account('Final', { next_step: null })]);
+  const drafts = new Map(changes);
+  mocks.reminder.mockImplementation(async (id: string) => draft({ to: `pay@${id}.test`, ...(id === 'Final' ? { step: 3 } : drafts.get(id)) }));
   open();
-  await send(4);
-  await screen.findByText('Sent 1 of 4. 3 letters were not sent.');
+  await send(9);
+  await screen.findByText('Sent 1 of 9. 8 letters were not sent.');
   expect(mocks.sendReminder.mock.calls.map(([id, body]) => [id, body.step])).toEqual([['Final', 3]]);
   expect(row('Paid')).toContain('nothing left to remind');
-  for (const name of ['Step', 'Credit']) expect(row(name)).toContain('has changed since this page was loaded');
+  expect(row('Moved')).toContain('The address of this customer has changed');
+  for (const name of ['Step', 'Early', 'Credit', 'Less', 'Fewer', 'More']) expect(row(name), name).toContain('has changed since this page was loaded');
+});
+
+test('a mark is for what the row said, and does not outlive it', async () => {
+  show([account('Acme'), account('Globex'), account('Hold', { is_due: false }), account('Off')]);
+  open();
+  const all = screen.findByRole('checkbox', { name: 'Remind everybody who is due' });
+  fireEvent.click(await all);
+  fireEvent.click(await all);
+  fireEvent.click(await check('Globex'));
+  fireEvent.click(await check('Globex'));
+  fireEvent.click(await check('Hold'));
+  fireEvent.click(await check('Off'));
+  // Globex тем временем напомнил коллега: вторая ступень ему ещё не пора. У Hold сменился долг, у Off — тоже.
+  mocks.sendReminder.mockImplementation(async (id: string) => {
+    if (id === 'Globex') throw new ApiError(409, 'already_reminded', 'see below', null);
+  });
+  mocks.reminder.mockImplementation(async (id: string) => draft({ to: `pay@${id}.test`, is_due: id !== 'Hold' }));
+  const later = { is_due: false, next_step: 2 as const, last: last('sent') };
+  const debt = { letter: [{ id: 'X1', balance: '3.0' }] };
+  show([account('Acme', later), account('Globex', later), account('Hold', { is_due: false, ...debt }), account('Off', debt)]);
+  await send(3);
+  await screen.findByText('Sent 2 of 3. 1 letter was not sent.');
+  await waitFor(() => expect(row('Globex')).toContain('Second reminder'));
+  const states: Record<string, boolean> = {};
+  for (const name of ['Globex', 'Hold', 'Off']) states[name] = (await check(name)).checked;
+  // Снятое пользователем остаётся снятым, что бы ни сменилось.
+  expect(states).toEqual({ Globex: false, Hold: false, Off: false });
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send reminders (0)' }).disabled).toBe(true);
 });
 
 test('without mail or a part of the invoices nothing can be sent', async () => {

@@ -7,12 +7,11 @@ import { LeaveGuard } from './LeaveGuard';
 
 interface Props<T> {
   queue: SendQueue<T>;
-  chosen: readonly T[];
-  /** Скольким клиентам эти письма. */
-  customers: number;
+  choice: Choice<T>;
+  customerOf: (item: T) => string | undefined;
   /** Кнопка: «Send letters (3)». */
   label: string;
-  /** Слать нечем или нельзя: об этом страница говорит сама. */
+  /** Слать нечем, нельзя или список ещё перечитывается: об этом страница говорит сама. */
   disabled: boolean;
   /** Строки, которые сейчас в списке: у них исход виден на месте. */
   listed: readonly T[];
@@ -22,10 +21,14 @@ interface Props<T> {
 }
 
 /** Отправка отмеченных писем: вопрос, ход с кнопкой Stop, итог. Настоящих писем обратно не вернуть, поэтому сначала вопрос. */
-export function SendMany<T extends { id: string }>({ queue, chosen, customers, label, disabled, listed, nameOf, children }: Props<T>) {
+export function SendMany<T extends { id: string }>({ queue, choice, customerOf, label, disabled, listed, nameOf, children }: Props<T>) {
   const { run, outcomes, start, stop } = queue;
-  const [asking, setAsking] = useState(false);
-  const phase = run?.isRunning ? 'sending' : asking ? 'asking' : run ? 'done' : 'idle';
+  const { chosen, keyOf } = choice;
+  /** О каких письмах спросили: число в вопросе не меняется, а перестала хоть одна строка быть той же — вопрос закрыт. */
+  const [asked, setAsked] = useState<readonly T[] | null>(null);
+  const keys = new Map(chosen.map((item) => [item.id, keyOf(item)]));
+  const isSame = asked !== null && asked.every((item) => keys.get(item.id) === keyOf(item));
+  const phase = run?.isRunning ? 'sending' : isSame ? 'asking' : run ? 'done' : 'idle';
   const open = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const halt = useRef<HTMLButtonElement>(null);
@@ -38,8 +41,8 @@ export function SendMany<T extends { id: string }>({ queue, chosen, customers, l
     return answered.current ? summary.current : open.current;
   });
   useEffect(() => {
-    if (chosen.length === 0) setAsking(false);
-  }, [chosen.length]);
+    if (asked && !isSame) setAsked(null);
+  }, [asked, isSame]);
 
   const ended = run?.items.filter((item) => outcomes.has(item.id)) ?? [];
   const count = (state: Outcome['state']) => ended.filter((item) => outcomes.get(item.id)?.state === state).length;
@@ -79,10 +82,10 @@ export function SendMany<T extends { id: string }>({ queue, chosen, customers, l
             {run?.isStopping ? t('Stopping after this letter…') : t('Stop')}
           </button>
         </div>
-      ) : phase === 'asking' ? (
+      ) : asked && isSame ? (
         <div key="ask" className="card leave-question" role="alertdialog" aria-label={t('Send the letters?')}>
           <span>
-            {t('{letters, plural, one {# letter} other {# letters}} to {customers, plural, one {# customer} other {# customers}} will be sent. A letter that is sent cannot be taken back.', { letters: chosen.length, customers })}
+            {t('{letters, plural, one {# letter} other {# letters}} to {customers, plural, one {# customer} other {# customers}} will be sent. A letter that is sent cannot be taken back.', { letters: asked.length, customers: new Set(asked.map(customerOf)).size })}
           </span>
           <button
             type="button"
@@ -90,14 +93,14 @@ export function SendMany<T extends { id: string }>({ queue, chosen, customers, l
             disabled={disabled}
             onClick={() => {
               answered.current = true;
-              setAsking(false);
-              start(chosen);
+              setAsked(null);
+              start(asked);
             }}
           >
-            {t('{count, plural, one {Send # letter} other {Send # letters}}', { count: chosen.length })}
+            {t('{count, plural, one {Send # letter} other {Send # letters}}', { count: asked.length })}
           </button>
           {/* Фокус здесь: удержанный Enter не должен отправить письма. */}
-          <button ref={cancel} type="button" onClick={() => setAsking(false)}>
+          <button ref={cancel} type="button" onClick={() => setAsked(null)}>
             {t('Cancel')}
           </button>
         </div>
@@ -110,7 +113,7 @@ export function SendMany<T extends { id: string }>({ queue, chosen, customers, l
             disabled={disabled || chosen.length === 0}
             onClick={() => {
               answered.current = false;
-              setAsking(true);
+              setAsked(chosen);
             }}
           >
             {label}

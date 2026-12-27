@@ -2864,7 +2864,6 @@
  "See the letter": "Переглянути лист",
  "See the letter about {invoice}": "Переглянути лист про {invoice}",
  "Send a reminder to {account}": "Надіслати нагадування: {account}",
- "Send every invoice that can be sent": "Надіслати всі рахунки, які можна",
  "Send letters ({count})": "Надіслати листи ({count})",
  "Send reminders ({count})": "Надіслати нагадування ({count})",
  "Send the letters?": "Надіслати листи?",
@@ -2898,5 +2897,14 @@
  "{letters, plural, one {# letter} other {# letters}} to {customers, plural, one {# customer} other {# customers}} will be sent. A letter that is sent cannot be taken back.": "Буде надіслано: {letters, plural, one {# лист} few {# листи} many {# листів} other {# листа}}, {customers, plural, one {# клієнтові} few {# клієнтам} many {# клієнтам} other {# клієнта}}. Надісланий лист повернути не можна.",
  "{step}: due on {date}": "{step}: час настане {date}",
  "{step}: due since {date}": "{step}: час від {date}",
- "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "Відколи відкрито сторінку, пішов інший лист, або він надсилається просто зараз: цей не надіслано."
+ "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "Відколи відкрито сторінку, пішов інший лист, або він надсилається просто зараз: цей не надіслано.",
+ "Cancelled by a credit note": "Скасовано кредит-нотою",
+ "Cancelled by credit note <link>{number}</link>": "Скасовано кредит-нотою <link>{number}</link>",
+ "Cancels another invoice": "Скасовує інший рахунок",
+ "Cancels invoice <link>{number}</link>": "Скасовує рахунок <link>{number}</link>",
+ "Nothing is left on this credit note": "На цій кредит-ноті нічого не залишилося",
+ "Paid": "Сплачено",
+ "Send every invoice that is neither paid nor cancelled": "Надіслати всі рахунки, крім сплачених і скасованих",
+ "The address of this customer has changed since this page was loaded: look at the row again.": "Відколи відкрито сторінку, адреса цього клієнта змінилася: перегляньте рядок ще раз.",
+ "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Відколи відкрито сторінку, цей рахунок сплатили або скасували: перегляньте рядок ще раз."
 }

@@ -621,7 +621,17 @@ export interface InvoiceEmail {
   error: string | null;
 }
 
-export interface InvoiceEmailDraft {
+/** Почему письмо о счёте может быть лишним. Другой документ — без Id и номера, если пользователь его не видит. */
+export interface InvoiceStanding {
+  /** Кредит-нота, которая отменила счёт. */
+  credited_by: { id: string | null; name: string | null } | null;
+  /** Счёт, который отменяет эта кредит-нота. */
+  credits: { id: string | null; name: string | null } | null;
+  /** Остатка нет; `null` — пользователю это не видно. */
+  is_paid: boolean | null;
+}
+
+export interface InvoiceEmailDraft extends InvoiceStanding {
   /** От кого уйдёт письмо; `null` — почта не настроена. */
   from: string | null;
   /** Пусто — у клиента нет адреса для счетов; `null` — пользователю он не виден. */
@@ -639,7 +649,7 @@ export interface InvoiceEmailDraft {
 }
 
 /** Выставленный счёт, который клиенту ещё не отправляли; `null` — пользователю не видно. */
-export interface UnsentInvoice {
+export interface UnsentInvoice extends InvoiceStanding {
   id: string;
   name: string;
   kind: string | null;
@@ -702,6 +712,8 @@ export interface ReminderDraft extends Pick<InvoiceEmailDraft, 'from' | 'to' | '
   is_due: boolean;
   /** Id счетов, о которых письмо. */
   chosen: string[];
+  /** О каких письмо было бы, если не выбирать. */
+  offered: string[];
   /** Все просроченные, самые давние впереди. */
   invoices: OverdueInvoice[];
   /** Что осталось на кредит-нотах клиента. */
@@ -726,6 +738,8 @@ export interface OverdueAccount {
   has_credit: boolean;
   /** О скольких счетах можно написать: в одно письмо войдёт не больше `REMINDER_INVOICES`. */
   remindable: number;
+  /** Счета, о которых будет письмо, с остатками. */
+  letter: { id: string; balance: string }[];
   /** `null` — последнее напоминание уже было. */
   next_step: ReminderStep | null;
   /** С какого дня пора. */
@@ -3238,8 +3252,11 @@ export const api = {
 
   invoiceEmail: (id: string, signal?: AbortSignal) => request<InvoiceEmailDraft>('GET', `/invoices/${enc(id)}/email`, undefined, signal),
 
-  /** `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. */
-  sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null }) =>
+  /**
+   * `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. `unless_skipped` — не слать отмеченный Do Not Email;
+   * `sender` — кто отправляет: в сеансе уже другой — `sender_changed`.
+   */
+  sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null; unless_skipped?: boolean; sender?: string }) =>
     request<InvoiceEmail>('POST', `/invoices/${enc(id)}/email`, body),
 
   unsentInvoices: (signal?: AbortSignal) => request<UnsentList>('GET', '/unsent-invoices', undefined, signal),
@@ -3257,7 +3274,7 @@ export const api = {
   /** `balance` счетов и `after` — то, что видел отправитель: изменилось — отказ `reminder_changed` или `already_reminded`. */
   sendReminder: (
     account: string,
-    body: { to: string; subject: string; body: string; step: ReminderStep; invoices: { id: string; balance: string }[]; after: number | null },
+    body: { to: string; subject: string; body: string; step: ReminderStep; invoices: { id: string; balance: string }[]; after: number | null; sender?: string },
   ) => request<{ id: number; status: string }>('POST', `/accounts/${enc(account)}/reminder`, body),
 
   mailSettings: (signal?: AbortSignal) => request<MailSettings>('GET', '/mail', undefined, signal),

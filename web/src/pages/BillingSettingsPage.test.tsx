@@ -19,6 +19,8 @@ test('the days of the reminders are set here', async () => {
   mocks.billingSettings.mockResolvedValue(settings);
   mocks.mailSettings.mockResolvedValue({ configured: false });
   render(<RouterProvider router={createMemoryRouter([{ path: '/', element: <BillingSettingsPage /> }])} />);
+  // Почта — такая же страница, что и форма: с теми же полями по краям.
+  expect((await screen.findByRole('region', { name: 'Email for invoices' })).parentElement!.className).toBe('page');
   const group = await screen.findByRole('group', { name: 'When it is time to remind of an overdue invoice' });
   const days = [...group.querySelectorAll('input')];
   expect(days.map((day) => day.value)).toEqual(['3', '14', '30']);

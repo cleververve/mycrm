@@ -15,12 +15,15 @@ export type Prepare<T> = (item: T) => Promise<() => Promise<unknown>>;
 /** Письмо уже не то, на которое согласились: не отправлять его, а остальные — можно. */
 export class Outdated extends Error {}
 
-/** Столько отказов почтового сервера без единого принятого письма между ними — дело не в адресах. */
+/** Письмо не принял почтовый сервер или не собрался документ: у следующих счетов будет то же. */
+const REPEATED = ['mail_failed', 'template_failed'];
+/** Столько таких отказов без единого принятого письма между ними — дело не в адресах. */
 const MAX_REFUSALS = 3;
 
-/** Дальше будет то же самое: сервер не отвечает, сеанса или почты нет. */
+/** Дальше будет то же самое: сервер не отвечает, сеанса или почты нет, вошёл другой пользователь. */
+const FINAL = ['mail_not_configured', 'sender_changed'];
 const isHopeless = (e: unknown) =>
-  !(e instanceof Outdated) && (!(e instanceof ApiError) || e.status >= 500 || e.status === 401 || e.code === 'mail_not_configured');
+  !(e instanceof Outdated) && (!(e instanceof ApiError) || e.status >= 500 || e.status === 401 || FINAL.includes(e.code));
 
 /** Ответ сервера об обогнавшем письме отсылает к списку писем формы — здесь его нет. */
 const OVERTAKEN = ['already_emailed', 'already_reminded'];
@@ -39,6 +42,8 @@ export async function sendEach<T>(items: readonly T[], prepare: Prepare<T>, isSt
     let send: (() => Promise<unknown>) | null = null;
     try {
       send = await prepare(item);
+      // Остановили, пока письмо готовилось: оно не начато.
+      if (isStopped()) return null;
       await send();
       refusals = 0;
       onOutcome(item, { state: 'sent' });
@@ -51,7 +56,7 @@ export async function sendEach<T>(items: readonly T[], prepare: Prepare<T>, isSt
       }
       const reason = refusalOf(failed);
       onOutcome(item, { state: 'refused', reason });
-      if (failed instanceof ApiError && failed.code === 'mail_failed') refusals += 1;
+      if (failed instanceof ApiError && REPEATED.includes(failed.code)) refusals += 1;
       if (isHopeless(failed) || refusals === MAX_REFUSALS) return reason;
     }
   }
@@ -131,6 +136,7 @@ export type Offer = 'yes' | 'no' | 'never';
 export interface Choice<T> {
   chosen: T[];
   offer: (row: T) => Offer;
+  keyOf: (row: T) => string;
   isChosen: (row: T) => boolean;
   toggle: (row: T, on: boolean) => void;
   /** Выбрать всё, что предложено, или ничего. */
@@ -139,19 +145,26 @@ export interface Choice<T> {
   forget: (ids: readonly string[]) => void;
 }
 
-/** Строки, отмеченные для отправки. Что пользователь отметил или снял сам, остаётся и после обновления списка. */
-export function useChoice<T extends { id: string }>(rows: readonly T[], offer: (row: T) => Offer): Choice<T> {
-  const [own, setOwn] = useState<ReadonlyMap<string, boolean>>(new Map());
+/**
+ * Строки, отмеченные для отправки. Отметка — согласие на то, что было в строке: `keyOf` — всё, от чего зависит письмо; изменилось оно — отметки нет.
+ * Снятое пользователем остаётся снятым.
+ */
+export function useChoice<T extends { id: string }>(rows: readonly T[], offer: (row: T) => Offer, keyOf: (row: T) => string): Choice<T> {
+  /** Id → подпись строки, которую отметили, или `null` — сняли. */
+  const [own, setOwn] = useState<ReadonlyMap<string, string | null>>(new Map());
   const isChosen = (row: T) => {
     const offered = offer(row);
-    return offered !== 'never' && (own.get(row.id) ?? offered === 'yes');
+    const mark = own.get(row.id);
+    return offered !== 'never' && mark !== null && (mark === keyOf(row) || offered === 'yes');
   };
   return {
     chosen: rows.filter(isChosen),
     offer,
+    keyOf,
     isChosen,
-    toggle: (row, on) => setOwn((now) => new Map(now).set(row.id, on)),
+    toggle: (row, on) => setOwn((now) => new Map(now).set(row.id, on ? keyOf(row) : null)),
     forget: (ids) => setOwn((now) => new Map([...now].filter(([id]) => !ids.includes(id)))),
-    toggleAll: (on) => setOwn(new Map(rows.map((row) => [row.id, on && offer(row) === 'yes']))),
+    // «Все» — все предложенные: их и так выбрали бы, отдельная отметка им не нужна.
+    toggleAll: (on) => setOwn(new Map(on ? [] : rows.map((row) => [row.id, null]))),
   };
 }

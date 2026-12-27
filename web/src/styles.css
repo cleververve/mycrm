@@ -2632,6 +2632,15 @@ fieldset.events > label {
   gap: 2px 12px;
 }
 
+/* Почта — под формой настроек, с тем же шагом, что между карточками. */
+.billing-settings {
+  padding-bottom: 14px;
+}
+
+.billing-settings + .page {
+  padding-top: 0;
+}
+
 .reminder-days {
   display: flex;
   flex-wrap: wrap;

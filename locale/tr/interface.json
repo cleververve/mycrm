@@ -2864,7 +2864,6 @@
  "See the letter": "Mektubu gör",
  "See the letter about {invoice}": "{invoice} mektubunu gör",
  "Send a reminder to {account}": "Hatırlatma gönder: {account}",
- "Send every invoice that can be sent": "Gönderilebilecek tüm faturaları gönder",
  "Send letters ({count})": "Mektupları gönder ({count})",
  "Send reminders ({count})": "Hatırlatmaları gönder ({count})",
  "Send the letters?": "Mektuplar gönderilsin mi?",
@@ -2898,5 +2897,14 @@
  "{letters, plural, one {# letter} other {# letters}} to {customers, plural, one {# customer} other {# customers}} will be sent. A letter that is sent cannot be taken back.": "{customers, plural, one {# müşteriye} other {# müşteriye}} {letters, plural, one {# mektup} other {# mektup}} gönderilecek. Gönderilen mektup geri alınamaz.",
  "{step}: due on {date}": "{step}: zamanı {date}",
  "{step}: due since {date}": "{step}: {date} tarihinden beri zamanı geldi",
- "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "Sayfa yüklendiğinden beri başka bir mektup gönderildi ya da şu anda gönderiliyor: bu gönderilmedi."
+ "Another letter has been sent since this page was loaded, or is being sent right now: this one was not sent.": "Sayfa yüklendiğinden beri başka bir mektup gönderildi ya da şu anda gönderiliyor: bu gönderilmedi.",
+ "Cancelled by a credit note": "Bir alacak dekontuyla iptal edildi",
+ "Cancelled by credit note <link>{number}</link>": "<link>{number}</link> alacak dekontuyla iptal edildi",
+ "Cancels another invoice": "Başka bir faturayı iptal ediyor",
+ "Cancels invoice <link>{number}</link>": "<link>{number}</link> faturasını iptal ediyor",
+ "Nothing is left on this credit note": "Bu alacak dekontunda bakiye kalmadı",
+ "Paid": "Ödendi",
+ "Send every invoice that is neither paid nor cancelled": "Ödenmiş ve iptal edilmiş olanlar dışında tüm faturaları gönder",
+ "The address of this customer has changed since this page was loaded: look at the row again.": "Sayfa yüklendiğinden beri bu müşterinin adresi değişti: satıra yeniden bakın.",
+ "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Sayfa yüklendiğinden beri bu fatura ödendi ya da iptal edildi: satıra yeniden bakın."
 }
