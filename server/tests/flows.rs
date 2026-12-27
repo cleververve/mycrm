@@ -2977,6 +2977,26 @@ async fn a_bad_value_of_one_record_does_not_fail_the_others(db: PgPool) {
     assert_eq!(left, 3, "the condition does not suit two of them");
 }
 
+/// И когда негодных много, прочие доставлены.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn many_bad_values_do_not_fail_the_others(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "mood", "type": "integer", "label": "Mood" }))).await;
+    crm.flow("account", flowman.flow(json!({ "condition": only("mood", "gt", json!(0)) }))).await;
+    crm.transaction("dana", "INSERT INTO crm.account (name, mood, owner_id) SELECT 'A' || n, n, crm.system_user_id() FROM generate_series(1, 120) n").await;
+    let ids = async |rest: i32| -> Vec<String> {
+        sqlx::query_scalar("SELECT id::text FROM crm.account WHERE mood % 3 = $1 ORDER BY mood").bind(rest).fetch_all(&db).await.unwrap()
+    };
+    let spoiled = "UPDATE crm.flow_delivery SET unchecked = jsonb_set(unchecked, '{record,mood}', '\"many\"') WHERE record_id IN (SELECT id FROM crm.account WHERE mood % 3 <> 0)";
+    crm.sql(spoiled).await;
+    let _worker = Worker::new(&db);
+    let call = flowman.next().await;
+    assert_eq!(call.records(), ids(0).await);
+    call.accept(1);
+    crm.until("SELECT count(*) FILTER (WHERE status = 'failed') = 80 AND count(*) FILTER (WHERE status = 'done') = 40 FROM crm.flow_delivery").await;
+}
+
 /// Очередь почти пуста, и статистика это знает, — большая заливка всё равно не перечитывает её с каждой строкой: ни триггер, ни
 /// работник, чьё соединение запомнило план для маленькой очереди.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

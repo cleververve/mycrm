@@ -38,6 +38,8 @@ const AFTER_FAILURE: Duration = Duration::from_secs(5);
 const BLOCKED: Duration = Duration::from_secs(1);
 /// Сколько раз по [`MAX_RECORDS`] записей проверяют условия за один заход: всё это время стоят другие работники.
 const CHECKS: usize = 10;
+/// Сколько раз порцию, в которой условие падает, делят пополам: хватает, чтобы найти две негодные записи из двухсот.
+const HALVINGS: usize = 16;
 /// Записей в одном вызове.
 const MAX_RECORDS: i64 = 200;
 /// Байт в записях одного вызова; запись больше этого идёт одна.
@@ -421,16 +423,20 @@ async fn sift(conn: &mut PgConnection, lead: &Lead, checks: &mut usize) -> Resul
             let check = async |conn: &mut PgConnection, rows: Range<usize>| {
                 check(conn, lead, &object, condition, zone.as_deref(), &records[rows.clone()], &old[rows]).await
             };
-            let mut unsure = vec![0..ids.len()];
+            let mut unsure: Vec<_> = std::iter::once(0..ids.len()).collect();
+            let mut splits = 0;
             while let Some(rows) = unsure.pop() {
                 match check(conn, rows.clone()).await? {
                     Ok(matching) => verdicts[rows].iter_mut().zip(matching).for_each(|(verdict, matches)| *verdict = Some(matches)),
-                    // Дело в значениях какой-то из записей: прочие из-за неё не пропадут. Ищем её делением пополам.
+                    // Дело в значениях какой-то из записей: прочие из-за неё не пропадут. Ищем её делением пополам, а
+                    // когда негодных много (поле сменило тип) — уже по одной: пополам вышло бы вдвое дольше.
                     Err(error) if error.code == "invalid_value" && rows.len() > 1 => {
                         // Долго: другим работникам — очередь после этого.
                         *checks = 0;
-                        let middle = rows.start + rows.len() / 2;
-                        unsure.extend([middle..rows.end, rows.start..middle]);
+                        splits += 1;
+                        let size = if splits <= HALVINGS { rows.len().div_ceil(2) } else { 1 };
+                        let end = rows.end;
+                        unsure.extend(rows.step_by(size).map(|start| start..end.min(start + size)));
                     }
                     Err(_) => verdicts[rows].fill(None),
                 }
