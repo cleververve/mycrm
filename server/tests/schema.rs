@@ -876,3 +876,23 @@ async fn every_standard_name_is_in_the_catalog(db: PgPool) {
         }
     }
 }
+
+/// 0095: у отправляемой доставки есть номер вызова, даже если попыток ей ещё не насчитали.
+#[sqlx::test(migrations = false)]
+async fn migration_0095_keeps_a_delivery_that_is_being_sent(db: PgPool) {
+    migrate(&db, 1..=94).await;
+    let load = "SELECT set_config('crm.user_id', crm.system_user_id(), true);
+                INSERT INTO crm.flow_subscription (object_rel, label, kind, is_active, events, watched_fields, sent_fields, url, secret)
+                VALUES ('crm.account', 'x', 'events', true, '{created}', '{}', '{}', 'http://127.0.0.1/webhook/x', 'made-up secret for the test');
+                SELECT crm.set_flow_trigger('crm.account');
+                INSERT INTO crm.account (name) VALUES ('sent'), ('leased'), ('waits');
+                UPDATE crm.flow_delivery d SET status = 'sending', leased_until = now(), attempts = CASE a.name WHEN 'sent' THEN 1 ELSE 0 END
+                  FROM crm.account a WHERE a.id = d.record_id AND a.name <> 'waits';";
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(load).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    migrate(&db, 95..=95).await;
+    let numbered: Vec<(String, Option<bool>)> =
+        sqlx::query_as("SELECT a.name, d.call_id = d.id FROM crm.flow_delivery d JOIN crm.account a ON a.id = d.record_id ORDER BY 1").fetch_all(&db).await.unwrap();
+    assert_eq!(numbered, [("leased".to_string(), Some(true)), ("sent".to_string(), Some(true)), ("waits".to_string(), None)]);
+}

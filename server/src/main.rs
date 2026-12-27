@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use mycrm_server::flowman::Flowman;
 use mycrm_server::mail::Mail;
+use mycrm_server::seats::CONNECTIONS;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::{Client, Https, with_client};
 use mycrm_server::{AppState, MIGRATOR, app, auth, backups, flow_worker, print};
@@ -85,7 +86,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let database_url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
-    let db = PgPoolOptions::new().max_connections(10).connect_with(without_jit(database_url.parse()?)).await?;
+    let db = PgPoolOptions::new().max_connections(CONNECTIONS).connect_with(without_jit(database_url.parse()?)).await?;
     migrate(&db).await?;
 
     match args[..] {

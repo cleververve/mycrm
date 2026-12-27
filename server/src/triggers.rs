@@ -33,7 +33,7 @@ use crate::auth::CurrentUser;
 use crate::batch::{self, Entry};
 use crate::error::{ApiError, ApiJson, FieldError};
 use crate::filter::Filter;
-use crate::flowman::Flowman;
+use crate::flowman::{FLOWS_BUSY, Flowman};
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::{self, Selection};
 use crate::rules::ClientTimeZone;
@@ -166,8 +166,9 @@ pub struct Run {
     pub(crate) approved_objects: HashMap<String, bool>,
     /// Планы действий, которые сейчас создают задачи, см. [`crate::action_plans`].
     pub(crate) advancing: Vec<String>,
-    /// Обращение скрипта столкнулось с чужим сохранением: в отказе триггера код `conflict` уже не виден.
-    pub(crate) collided: bool,
+    /// Отказ обращения скрипта, который пройдёт сам: столкновение с чужим сохранением или молчащий флоу. В отказе самого триггера
+    /// его код уже не виден.
+    pub(crate) passing: Option<ApiError>,
 }
 
 tokio::task_local! {
@@ -215,7 +216,7 @@ impl Run {
             approval_processes: HashMap::new(),
             approved_objects: HashMap::new(),
             advancing: Vec::new(),
-            collided: false,
+            passing: None,
         }
     }
 
@@ -760,6 +761,8 @@ impl Run {
         while let Some((request, reply)) = requests.recv().await {
             let answer = match self.call(conn, trigger, &request).await {
                 Ok(value) => json!({ "value": value }),
+                // Повторить надо весь запрос: скрипту, который перехватил бы такой отказ, решать нечего. Без ответа он остановится.
+                Err(e) if e.code == FLOWS_BUSY => return Err(e),
                 Err(e) => json!({ "error": { "message": e.message, "code": e.code, "field": e.field, "index": e.index, "foreign": e.foreign_text() } }),
             };
             let _ = reply.send(answer.to_string());
@@ -811,7 +814,9 @@ impl Run {
                     savepoint.rollback().await?;
                     // Откатанные вложенные изменения не в счёт.
                     self.writes = writes;
-                    self.collided |= e.code == "conflict";
+                    if matches!(e.code.as_ref(), "conflict" | before_flows::UNAVAILABLE) {
+                        self.passing = Some(e.clone());
+                    }
                     // Скрипт видит код и поле отказа, но текст про поле, скрытое от пользователя
                     // запуска, получает общий: иначе он дошёл бы до пользователя в `trigger_failed`.
                     match object {

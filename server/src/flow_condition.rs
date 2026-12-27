@@ -7,6 +7,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::Access;
 use crate::error::ApiError;
 use crate::filter::{Filter, Moment, Saving};
+use crate::formula;
 use crate::meta::ObjectMeta;
 use crate::source::{Source, unsaved_rows};
 
@@ -38,7 +39,7 @@ pub async fn check(conn: &mut PgConnection, access: &Access, obj: &ObjectMeta, c
 }
 
 /// Каким из записей подходит условие, в том же порядке. `records` и `old` — массивы JSON одной длины: все колонки таблицы и
-/// прежние значения или `null`. Ошибка базы обрывает транзакцию: звать в точке сохранения.
+/// прежние значения или `null`; формулы считаются здесь и у тех, и у других. Ошибка базы обрывает транзакцию: звать в точке сохранения.
 #[allow(clippy::too_many_arguments)]
 pub async fn matching(
     conn: &mut PgConnection,
@@ -57,11 +58,14 @@ pub async fn matching(
     }
     let mut binds = vec![records, old];
     let sql = filter.to_rule_sql(&source, time_zone, &mut binds, &saving(moment))?;
+    // В прежних значениях события формул нет: его пишет триггер таблицы.
+    let formulas = formula::values(conn, &obj.name).await?.unwrap_or_else(|| "'{}'::jsonb".to_string());
     let sql = format!(
         "WITH saved AS MATERIALIZED ({})
          SELECT coalesce({sql}, false)
            FROM {} JOIN jsonb_array_elements($2::jsonb) WITH ORDINALITY AS x (item, n) ON x.n = t.\"$n\"
-          CROSS JOIN LATERAL jsonb_populate_record(NULL::{}, coalesce(nullif(x.item, 'null'::jsonb), '{{}}'::jsonb)) o
+          CROSS JOIN LATERAL (SELECT f.* FROM jsonb_populate_record(NULL::{}, coalesce(nullif(x.item, 'null'::jsonb), '{{}}'::jsonb)) t
+                               CROSS JOIN LATERAL jsonb_populate_record(t, {formulas}) f) o
           ORDER BY x.n",
         unsaved_rows(conn, obj).await?,
         source.from_sql(),

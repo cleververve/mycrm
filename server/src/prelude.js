@@ -43,7 +43,7 @@
       if (answer.error.index !== null && answer.error.index !== undefined) error.index = answer.error.index;
       // Отказ вложенного триггера остаётся отказом, а не ошибкой этого скрипта.
       if (error.code === 'trigger_rejected') error.rejected = { message: error.message, field: null };
-      error.nested = error.code === 'trigger_failed';
+      error.nested = ['trigger_failed', 'flow_unavailable'].includes(error.code);
       throw error;
     }
     return answer.value;

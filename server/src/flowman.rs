@@ -31,8 +31,10 @@ pub struct Flowman {
     places: Arc<Semaphore>,
 }
 
-/// Ожидающее сохранение держит соединение с базой, а их у сервера десять, и шагам флоу они тоже нужны.
-const PLACES: usize = 4;
+/// Ожидающее сохранение держит соединение с базой и замки записей; предел обрывает и цепочку, в которой флоу зовут друг друга.
+pub(crate) const PLACES: usize = 4;
+/// Код отказа, когда места среди ждущих флоу нет.
+pub(crate) const FLOWS_BUSY: &str = "flows_busy";
 const LONGEST_QUEUE: Duration = Duration::from_secs(1);
 
 tokio::task_local! {
@@ -69,7 +71,7 @@ impl Flowman {
         let place = timeout(LONGEST_QUEUE, Arc::clone(&self.places).acquire_owned()).await;
         place.ok().and_then(Result::ok).ok_or_else(|| {
             let text = "too many saves are waiting for flows: try again in a few seconds";
-            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "flows_busy", text)
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, FLOWS_BUSY, text)
         })
     }
 

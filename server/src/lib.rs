@@ -65,6 +65,7 @@ pub mod role_assignments;
 pub mod rules;
 pub mod script;
 pub mod search;
+pub mod seats;
 pub mod shares;
 pub mod source;
 pub mod subscriptions;
@@ -82,9 +83,10 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post, put};
 use sqlx::migrate::Migrator;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 
 use crate::error::ApiError;
+use crate::seats::Tx;
 
 /// Миграции из каталога `migrations/` в корне проекта.
 pub static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
@@ -306,6 +308,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
         .layer(axum::middleware::from_fn(rules::with_time_zone))
+        // Внутри входа программ: места у них свои.
+        .layer(axum::middleware::from_fn_with_state(seats::Seats::default(), seats::with_seats))
         // Внутри языка запроса: отказы токену переводятся, как и прочие.
         .layer(axum::middleware::from_fn_with_state(state.db.clone(), tokens::admit))
         .layer(axum::middleware::from_fn_with_state((state.db.clone(), texts.clone()), language::with_language))
@@ -338,11 +342,13 @@ pub async fn system_update(conn: &mut sqlx::PgConnection) -> Result<(), ApiError
 /// настройки `crm.user_id` автора изменений, представления — «чьи» просмотры, а
 /// формулы из `crm.time_zone` — пояс, в котором считать «сегодня», `crm.record_text` из
 /// `crm.language` — язык названий продуктов, `crm.entry_text` из `crm.entry_words` — слова названий записей прайс-листа.
+///
+/// Запрос, который пишет, сначала ждёт места ([`seats`]); второй транзакции рядом с первой он не открывает.
 pub async fn begin_as(
     db: &PgPool,
     user_id: &str,
-) -> Result<Transaction<'static, Postgres>, ApiError> {
-    let mut tx = db.begin().await?;
+) -> Result<Tx, ApiError> {
+    let mut tx = seats::begin(db, user_id).await?;
     let zone = rules::request_zone();
     let zone = rules::known_zone(&mut tx, &zone).await?;
     sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true),
