@@ -149,7 +149,7 @@ export function UnsentPage() {
                     <Link className="record-number" to={`/o/${INVOICE_OBJECT}/${invoice.id}`}>
                       {invoice.name}
                     </Link>
-                    {invoice.kind === 'Credit note' && <div className="hint">{t('Credit note')}</div>}
+                    {invoice.kind === 'Credit note' && <div className="hint record-kind">{t('Credit note')}</div>}
                   </td>
                   <td>{invoice.account ? <Link to={`/o/account/${invoice.account.id}`}>{invoice.account.name ?? t('Account')}</Link> : '—'}</td>
                   <td>

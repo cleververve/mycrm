@@ -67,26 +67,31 @@ async fn require_issued(conn: &mut PgConnection, id: &str) -> Result<(), ApiErro
     Ok(())
 }
 
+/// Нет ли у счёта `t` остатка: оплачен, отменён или кредит-нота уже зачтена. `NULL` — пользователю закрыты и остаток, и статус.
+fn settled(access: &Access) -> &'static str {
+    let sees = |field: &str| !access.field_hidden(INVOICE_OBJECT, field);
+    if sees("balance") { "(t.balance = 0)" } else if sees("status") { "(t.status = 'Paid')" } else { "NULL::boolean" }
+}
+
 /// Почему письмо о счёте может быть лишним: Id → `{"credited_by", "credits", "is_paid"}`. `credited_by` — кредит-нота, которая его отменила, `credits` —
 /// счёт, который отменяет эта кредит-нота: `{"id", "name"}`, пустые, если пользователь его не видит. `is_paid` — остатка нет; `null` — закрыт и остаток, и статус.
 async fn standing(conn: &mut PgConnection, access: &Access, ids: &[String]) -> Result<HashMap<String, Value>, ApiError> {
-    let sees = |field: &str| !access.field_hidden(INVOICE_OBJECT, field);
     let other = format!(
         "jsonb_build_object('id', CASE WHEN {0} THEN t.id END, 'name', CASE WHEN {0} THEN t.name END) FROM crm.invoice t WHERE",
-        format!("{} AND coalesce(NOT t.is_deleted AND {}, false)", sees("credited_invoice_id"), access.row_condition(INVOICE_OBJECT, Action::Read))
+        format!("{} AND coalesce(NOT t.is_deleted AND {}, false)", !access.field_hidden(INVOICE_OBJECT, "credited_invoice_id"), access.row_condition(INVOICE_OBJECT, Action::Read))
     );
-    let paid = if sees("balance") { "(i.balance = 0)" } else if sees("status") { "(i.status = 'Paid')" } else { "NULL::boolean" };
     let sql = format!(
-        "SELECT i.id::text, jsonb_build_object('is_paid', {paid}, 'credited_by', (SELECT {other} t.credited_invoice_id = i.id AND NOT t.is_deleted),
+        "SELECT i.id::text, jsonb_build_object('is_paid', (SELECT {} FROM crm.invoice t WHERE t.id = i.id), 'credited_by', (SELECT {other} t.credited_invoice_id = i.id AND NOT t.is_deleted),
                                                'credits', (SELECT {other} t.id = i.credited_invoice_id))
-           FROM crm.invoice i WHERE i.id = ANY ($1)"
+           FROM crm.invoice i WHERE i.id = ANY ($1)",
+        settled(access)
     );
     let rows: Vec<(String, Value)> = sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(conn).await?;
     Ok(rows.into_iter().collect())
 }
 
 /// `GET /api/unsent-invoices` → `{"from", "is_partial", "may_skip", "invoices", "total"}`: выставленные счета и кредит-ноты, которые клиенту ещё не
-/// отправляли, давние впереди. `may_skip` — вправе ли пользователь отметить счёт как не отправляемый.
+/// отправляли; без остатка — после остальных, иначе давние впереди. `may_skip` — вправе ли пользователь отметить счёт как не отправляемый.
 pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_snapshot(&state.db, &user.id, INVOICE_TABLES).await?;
     let access = Access::load(&mut tx, &user).await?;
@@ -94,14 +99,15 @@ pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<
     // Письмо могло уйти, а отметка на счёте — не записаться: смотрим и сами письма.
     let sql = format!(
         "WITH unsent AS MATERIALIZED (
-             SELECT t.id, t.issue_date FROM crm.invoice t
+             SELECT t.id, t.issue_date, {} IS TRUE AS is_settled FROM crm.invoice t
               WHERE t.emailed_date IS NULL AND t.skip_email IS NOT TRUE AND t.status <> 'Draft' AND NOT t.is_deleted
                 AND NOT EXISTS (SELECT 1 FROM crm.invoice_email e WHERE e.invoice_id = t.id AND e.status = 'sent') AND {})
          SELECT t.id::text, coalesce({}, false), (SELECT count(*) FROM unsent),
                 (SELECT jsonb_build_object('id', id, 'status', {STATUS}, 'error', error, 'sent_by_id', sent_by_id)
                    FROM crm.invoice_email WHERE invoice_id = t.id ORDER BY id DESC LIMIT 1)
-           FROM (SELECT * FROM unsent ORDER BY issue_date, id LIMIT {MAX_LISTED}) u JOIN crm.invoice t ON t.id = u.id
-          ORDER BY u.issue_date, u.id",
+           FROM (SELECT * FROM unsent ORDER BY is_settled, issue_date, id LIMIT {MAX_LISTED}) u JOIN crm.invoice t ON t.id = u.id
+          ORDER BY u.is_settled, u.issue_date, u.id",
+        settled(&access),
         access.condition(INVOICE_OBJECT, Action::Read),
         access.row_condition(INVOICE_OBJECT, Action::Edit)
     );

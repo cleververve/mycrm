@@ -24781,6 +24781,9 @@ async fn issued_invoices_wait_to_be_emailed(db: PgPool) {
     assert_eq!(issued["skip_email"], true);
     assert_eq!(names(&list("root").await), [ids[1].clone()]);
     let credit = u.ok("root", "POST", &format!("invoices/{draft}/credit"), Some(json!({ "again": false }))).await["id"].clone();
+    // Без остатка — после остальных, как бы давно ни выставили.
+    let aged = format!("ALTER TABLE crm.invoice DISABLE TRIGGER USER; UPDATE crm.invoice SET issue_date = '2019-01-01' WHERE id = '{}'; ALTER TABLE crm.invoice ENABLE TRIGGER USER", credit.as_str().unwrap());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(aged)).execute(&db).await.unwrap();
     let listed = list("root").await;
     assert_eq!((&listed["invoices"][1]["id"], &listed["invoices"][1]["kind"], &listed["invoices"][1]["total"]), (&credit, &json!("Credit note"), &json!("-105")), "{listed}");
     // Кредит-нота и отменённый ею счёт называют друг друга — и в списке, и в письме.

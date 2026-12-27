@@ -2568,7 +2568,7 @@ fieldset.events > label {
   grid-column: 1 / -1;
 }
 
-.reminder .record-number {
+:is(.overdue-list, .reminder) :is(.record-number, .record-kind) {
   white-space: nowrap;
 }
 
@@ -2600,6 +2600,7 @@ fieldset.events > label {
 
 :is(.overdue-list, .reminder) :is(td, th).number {
   text-align: end;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2621,7 +2622,7 @@ fieldset.events > label {
 }
 
 /* Причина отказа не сжимается в столбик по слову: на узком экране таблица прокручивается. */
-.overdue-list td > :is(div.hint, .email-problem) {
+.overdue-list td > :is(div.hint:not(.record-kind), .email-problem) {
   min-width: 14em;
   overflow-wrap: anywhere;
 }

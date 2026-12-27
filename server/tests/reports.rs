@@ -1450,15 +1450,18 @@ async fn subscriptions_in_effect_today_are_counted_once(db: PgPool) {
          SELECT '{account}', 'EUR', 1, 1, 'Month', x.quantity, x.status, d + x.a, d + x.b, d + x.c
            FROM (SELECT (now() AT TIME ZONE 'UTC')::date AS d) t,
                 (VALUES (1, 'Active', -400, -36, NULL), (2, 'Active', -35, 330, NULL), (4, 'Active', 5, 300, NULL), (8, 'Active', -9, NULL, NULL),
-                        (16, 'Active', -9, 0, NULL), (32, 'Active', 0, 9, NULL), (64, 'Cancelled', -9, 90, 0), (128, 'Cancelled', -9, 90, 3)) AS x (quantity, status, a, b, c); COMMIT"
+                        (16, 'Active', -9, 0, NULL), (32, 'Active', 0, 9, NULL), (0, 'Cancelled', -9, 90, 0), (0, 'Cancelled', -9, 90, 3)) AS x (quantity, status, a, b, c); COMMIT"
     ))).execute(&db).await.unwrap();
     let seats = |field: &str, value: Value| {
         json!({ "object": "subscription", "chart": "number", "measure": { "function": "sum", "field": "quantity" },
                 "filter": { "conditions": [{ "field": field, "op": "eq", "value": value }] } })
     };
-    let sum = async |definition: Value| u.run("root", definition).await["total"]["value"].as_str().unwrap().parse::<f64>().unwrap();
-    assert_eq!(sum(seats("status", json!("Active"))).await, 63.0);
-    assert_eq!(sum(seats("is_in_effect", json!(true))).await, f64::from(2 + 8 + 16 + 32 + 128));
+    let sum = async |definition: Value| {
+        let total = &u.run("root", definition).await["total"];
+        (total["value"].as_str().unwrap().parse::<f64>().unwrap(), total["count"].as_i64().unwrap())
+    };
+    assert_eq!(sum(seats("status", json!("Active"))).await, (63.0, 6));
+    assert_eq!(sum(seats("is_in_effect", json!(true))).await, (58.0, 5));
 
     // Готовой роли поле открыла миграция; закрывают его, как любое другое.
     u.run("sue", seats("is_in_effect", json!(true))).await;
