@@ -12,7 +12,7 @@ ALTER TABLE crm.flow_delivery
     ADD COLUMN unchecked      jsonb;
 
 -- Уже отправленные ушли под своим номером, и Flowman помнит его.
-UPDATE crm.flow_delivery SET call_id = id WHERE attempts > 0;
+UPDATE crm.flow_delivery SET call_id = id WHERE attempts > 0 OR status = 'sending';
 
 ALTER TABLE crm.flow_delivery
     ADD CONSTRAINT flow_delivery_call_check CHECK (status <> 'sending' OR call_id IS NOT NULL);
@@ -35,8 +35,11 @@ COMMENT ON COLUMN crm.flow_subscription.condition IS 'Каким записям 
 
 -- Как в 0092, и прежние значения. Условие подписки проверяет сервер (server/src/flow_worker.rs), а здесь для него остаётся вся
 -- запись: сохранение без условий ничего лишнего не пишет.
+--
+-- enable_seqscan = off: план запоминается на всё соединение, а статистику собирают и тогда, когда очередь почти пуста. По ней выгоднее
+-- прочесть всю таблицу, и в заливке, которая сама её наполняет, каждая следующая строка читала бы все прежние.
 CREATE OR REPLACE FUNCTION crm.tg_flow_event() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET enable_seqscan = off AS $$
 DECLARE
     v_user    crm.record_id := coalesce(nullif(current_setting('crm.user_id', true), ''), crm.system_user_id());
     v_new     jsonb := to_jsonb(NEW);

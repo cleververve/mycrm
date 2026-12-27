@@ -22,6 +22,7 @@ use mycrm_server::web::Https;
 use mycrm_server::{AppState, app, auth};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -559,7 +560,7 @@ async fn events_of_one_record_go_in_turn(db: PgPool) {
     let crm = Crm::new(&db).await;
     let mut flowman = Flowman::new().await;
     let flow = crm.flow("account", flowman.flow(json!({}))).await;
-    let one = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with((*db.connect_options()).clone()).await.unwrap();
+    let one = PgPoolOptions::new().max_connections(1).connect_with((*db.connect_options()).clone()).await.unwrap();
     let _worker = Worker::new(&one);
 
     let first = crm.account("First").await;
@@ -2856,4 +2857,122 @@ async fn a_flow_writes_back_all_it_got(db: PgPool) {
     assert_eq!(saved["results"].as_array().unwrap().iter().filter(|result| result["action"] == "updated").count(), 200);
     let (status, _) = crm.call("root", "POST", "records/account/batch", Some(json!({ "records": [{ "name": "x".repeat(5 << 20) }] }))).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// Прежнее значение формулы — посчитанное: событие хранит запись таблицы, а формулы в ней нет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_condition_sees_a_formula_change(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    // Пустой телефон — пустая и формула.
+    let next = json!({ "name": "next", "type": "formula", "label": "Next", "formula": { "expression": "phone", "result": "text" } });
+    crm.ok("root", "POST", "objects/account/fields", Some(next)).await;
+    let refused = crm.refused("POST", "objects/account/flows", Some(flowman.flow(json!({ "sent_fields": ["next"] })))).await;
+    assert_eq!(refused, (400, "validation_failed".into(), json!("sent_fields")), "a flow never gets a formula, so there is no old one to send");
+    crm.connect(&flowman.url).await;
+    crm.flow("account", flowman.flow(json!({ "events": ["changed"], "sent_fields": ["phone"], "condition": only("next", "changed", Value::Null) }))).await;
+    let acme = crm.ok("dana", "POST", "records/account", Some(json!({ "name": "Acme", "phone": "5" }))).await["id"].as_str().unwrap().to_string();
+    let path = format!("records/account/{acme}");
+    let _worker = Worker::new(&db);
+
+    crm.ok("dana", "PATCH", &path, Some(json!({ "website": "x" }))).await;
+    crm.until("SELECT count(*) = 0 FROM crm.flow_delivery").await;
+    for (n, phone) in [json!("6"), Value::Null, json!("7")].into_iter().enumerate() {
+        crm.ok("dana", "PATCH", &path, Some(json!({ "phone": phone }))).await;
+        let call = flowman.next().await;
+        assert_eq!(call.body["records"][0]["record"], json!({ "phone": phone }));
+        call.accept(n as i64);
+    }
+    crm.until("SELECT count(*) = 3 AND bool_and(status = 'done') FROM crm.flow_delivery").await;
+
+    // До сохранения — так же.
+    crm.before(&flowman, json!({ "events": ["changed"], "condition": only("next", "changed", Value::Null) })).await;
+    crm.ok("dana", "PATCH", &path, Some(json!({ "website": "y" }))).await;
+    let saving = crm.start("PATCH", &path, Some(json!({ "phone": null })));
+    flowman.next().await.decide(json!([{ "index": 0, "reject": "No" }]));
+    assert_eq!(problem(&saving.await.unwrap().1).2, "No");
+    assert!(flowman.is_quiet());
+}
+
+/// Значение одной записи условие не проверить — пропадает она одна.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_bad_value_of_one_record_does_not_fail_the_others(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "mood", "type": "integer", "label": "Mood" }))).await;
+    crm.flow("account", flowman.flow(json!({ "condition": only("mood", "gt", json!(1)) }))).await;
+    crm.transaction("dana", "INSERT INTO crm.account (name, mood, owner_id) SELECT 'A' || n, n, crm.system_user_id() FROM generate_series(0, 4) n").await;
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id::text FROM crm.account ORDER BY name").fetch_all(&db).await.unwrap();
+    // Тип поля сменили, пока событие ждало.
+    let spoiled = format!(r#"UPDATE crm.flow_delivery SET unchecked = jsonb_set(unchecked, '{{record,mood}}', '"many"') WHERE record_id = '{}'"#, ids[3]);
+    crm.sql(&spoiled).await;
+    let _worker = Worker::new(&db);
+    let call = flowman.next().await;
+    assert_eq!(call.records(), [ids[2].clone(), ids[4].clone()]);
+    call.accept(1);
+    crm.status(&ids[2], "done").await;
+    crm.status(&ids[3], "failed").await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.flow_delivery").fetch_one(&db).await.unwrap();
+    assert_eq!(left, 3, "the condition does not suit two of them");
+}
+
+/// Очередь почти пуста, и статистика это знает, — большая заливка всё равно не перечитывает её с каждой строкой: ни триггер, ни
+/// работник, чьё соединение запомнило план для маленькой очереди.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_large_transaction_does_not_reread_the_queue(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.flow("account", flowman.flow(json!({}))).await;
+    let own = PgPoolOptions::new().max_connections(2).connect_with((*db.connect_options()).clone().application_name("worker")).await.unwrap();
+    let worker = Worker::new(&own);
+    // Общий план PostgreSQL запоминает после пяти запросов.
+    for n in 0..16 {
+        crm.account(&format!("S{n}")).await;
+        flowman.next().await.accept(n);
+        if n == 7 {
+            crm.sql("ANALYZE crm.flow_delivery").await;
+        }
+    }
+    crm.until("SELECT bool_and(status = 'done') FROM crm.flow_delivery").await;
+
+    let count = 2000;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&crm.ids["dana"]).execute(&mut *tx).await.unwrap();
+    let made = format!("INSERT INTO crm.account (name, owner_id) SELECT 'A' || n, crm.system_user_id() FROM generate_series(1, {count}) n");
+    sqlx::raw_sql(AssertSqlSafe(made)).execute(&mut *tx).await.unwrap();
+    let read = "SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relid = 'crm.flow_delivery'::regclass";
+    let by_trigger: i64 = sqlx::query_scalar(read).fetch_one(&mut *tx).await.unwrap();
+    assert!(by_trigger < count, "the trigger has read {by_trigger} rows one after another");
+    tx.commit().await.unwrap();
+
+    assert_eq!(flowman.next().await.records().len(), 200);
+    // Соединения работника закроются — и база учтёт всё, что он прочёл.
+    drop(worker);
+    own.close().await;
+    crm.until("SELECT count(*) = 0 FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'worker'").await;
+    let read = "SELECT seq_tup_read FROM pg_stat_user_tables WHERE relid = 'crm.flow_delivery'::regclass";
+    let by_worker: i64 = sqlx::query_scalar(read).fetch_one(&db).await.unwrap();
+    assert!(by_worker < 20 * count, "the worker has read {by_worker} rows one after another");
+}
+
+/// Работник ждал своей очереди: аренда — с того мига, когда он взял вызов.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_lease_starts_when_the_call_is_taken(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.flow("account", flowman.flow(json!({}))).await;
+    crm.account("Acme").await;
+    let mut other = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('crm.flow_delivery', 0))").execute(&mut *other).await.unwrap();
+    let _worker = Worker::new(&db);
+    crm.until(WAITS).await;
+    crm.sql("CREATE TABLE since AS SELECT clock_timestamp() AS at").await;
+    other.commit().await.unwrap();
+    let _call = flowman.next().await;
+    let full: bool = sqlx::query_scalar("SELECT leased_until >= (SELECT at FROM since) + make_interval(secs => $1) FROM crm.flow_delivery")
+        .bind(LEASE.as_secs_f64())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(full, "the lease is shorter than it should be");
 }

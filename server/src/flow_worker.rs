@@ -3,6 +3,7 @@
 //! и сроки ведёт база, поэтому остановка сервера посреди отправки ничего не теряет.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
@@ -295,6 +296,9 @@ fn in_turn(delivery: &str) -> String {
 /// срок: доставки, паузы или аренды.
 async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Transaction<'static, Postgres>, Vec<Taken>, Duration), sqlx::Error> {
     let mut tx = db.begin().await?;
+    // Статистику собрали, пока очередь была почти пуста, — и план читал бы её всю ради каждой из тысяч доставок одной заливки. Своя
+    // причина та же у триггера, который их пишет (миграция 0095).
+    sqlx::query("SET LOCAL enable_seqscan = off").execute(&mut *tx).await?;
     // Работники берут по очереди: вдвоём они разделили бы одну транзакцию на два вызова.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('crm.flow_delivery', 0))").execute(&mut *tx).await?;
     // Аренда вызова кончилась, когда не продлена ни у одной его доставки: занятую строку продление обходит.
@@ -388,15 +392,15 @@ async fn sift(conn: &mut PgConnection, lead: &Lead, checks: &mut usize) -> Resul
     let mut matched = 0;
     while *checks > 0 && matched < MAX_RECORDS as usize {
         *checks -= 1;
-        let (ids, records, old, zone): (Vec<String>, String, String, Option<String>) = sqlx::query_as(AssertSqlSafe(format!(
+        let (ids, records, old, zone): (Vec<String>, Vec<String>, Vec<String>, Option<String>) = sqlx::query_as(AssertSqlSafe(format!(
             "WITH found AS MATERIALIZED (
                 SELECT d.id, d.number, d.unchecked FROM crm.flow_delivery d
                  WHERE d.subscription_id = $1::uuid AND d.xid = $2::text::xid8 AND d.event = $3 AND d.user_id = $4 AND d.created_date = $5::timestamptz
                    AND d.number >= $6 AND d.status = 'pending' AND d.call_id IS NULL AND d.unchecked IS NOT NULL
                  ORDER BY d.number LIMIT {MAX_RECORDS} FOR UPDATE SKIP LOCKED),
              measured AS (SELECT *, row_number() OVER w AS place, sum(octet_length(unchecked::text)) OVER w AS size FROM found WINDOW w AS (ORDER BY number))
-             SELECT coalesce(array_agg(id::text ORDER BY number), '{{}}'), coalesce(jsonb_agg(unchecked -> 'record' ORDER BY number), '[]')::text,
-                    coalesce(jsonb_agg(CASE WHEN $3 = 'changed' THEN unchecked -> 'old' ELSE 'null' END ORDER BY number), '[]')::text, min(unchecked ->> 'zone')
+             SELECT coalesce(array_agg(id::text ORDER BY number), '{{}}'), coalesce(array_agg((unchecked -> 'record')::text ORDER BY number), '{{}}'),
+                    coalesce(array_agg(CASE WHEN $3 = 'changed' THEN coalesce((unchecked -> 'old')::text, 'null') ELSE 'null' END ORDER BY number), '{{}}'), min(unchecked ->> 'zone')
                FROM measured WHERE place = 1 OR size <= {MAX_BYTES}"
         )))
         .bind(&lead.subscription)
@@ -410,50 +414,65 @@ async fn sift(conn: &mut PgConnection, lead: &Lead, checks: &mut usize) -> Resul
         if ids.is_empty() {
             break;
         }
+        // Подошла ли запись; `None` — не узнать.
+        let mut verdicts: Vec<Option<bool>> = vec![Some(true); ids.len()];
         // Условие тем временем убрали — подходят все.
-        let matching = match &condition {
-            Some(condition) => check(conn, lead, &object, condition, zone.as_deref(), records, old).await?,
-            None => Some(vec![true; ids.len()]),
-        };
-        let Some(matching) = matching else {
-            // Которая из записей виновата, не важно: дело в самом условии. Его поправят, и Retry проверит снова — пока есть запись.
+        if let Some(condition) = &condition {
+            let check = async |conn: &mut PgConnection, rows: Range<usize>| {
+                check(conn, lead, &object, condition, zone.as_deref(), &records[rows.clone()], &old[rows]).await
+            };
+            match check(conn, 0..ids.len()).await? {
+                Ok(matching) => verdicts = matching.into_iter().map(Some).collect(),
+                // Дело в значениях одной из записей: прочие из-за неё не пропадут.
+                Err(error) if error.code == "invalid_value" && ids.len() > 1 => {
+                    // Долго: другим работникам — очередь после этого.
+                    *checks = 0;
+                    for (n, verdict) in verdicts.iter_mut().enumerate() {
+                        *verdict = check(conn, n..n + 1).await?.ok().map(|matching| matching[0]);
+                    }
+                }
+                Err(_) => verdicts.fill(None),
+            }
+        }
+        let with = |verdict: Option<bool>| ids.iter().zip(&verdicts).filter(|(_, found)| **found == verdict).map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        let (yes, no, unknown) = (with(Some(true)), with(Some(false)), with(None));
+        if !unknown.is_empty() {
+            // Условие поправят, и Retry проверит снова — пока есть запись.
             sqlx::query(
                 "UPDATE crm.flow_delivery
                     SET status = 'failed', error = $2, finished_date = now(), payload = CASE WHEN record_gone THEN '{}' ELSE payload END,
                         payload_before = CASE WHEN NOT record_gone THEN payload_before END, unchecked = CASE WHEN NOT record_gone THEN unchecked END
                   WHERE id = ANY ($1::text[]::uuid[])",
             )
-            .bind(&ids)
+            .bind(unknown)
             .bind(NOT_CHECKED)
             .execute(&mut *conn)
             .await?;
-            continue;
-        };
-        let (yes, no): (Vec<_>, Vec<_>) = ids.into_iter().zip(matching).partition(|(_, matches)| *matches);
+        }
         matched += yes.len();
-        let ids = |list: Vec<(String, bool)>| list.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        sqlx::query("DELETE FROM crm.flow_delivery WHERE id = ANY ($1::text[]::uuid[])").bind(ids(no)).execute(&mut *conn).await?;
-        sqlx::query("UPDATE crm.flow_delivery SET unchecked = NULL WHERE id = ANY ($1::text[]::uuid[])").bind(ids(yes)).execute(&mut *conn).await?;
+        sqlx::query("DELETE FROM crm.flow_delivery WHERE id = ANY ($1::text[]::uuid[])").bind(no).execute(&mut *conn).await?;
+        sqlx::query("UPDATE crm.flow_delivery SET unchecked = NULL WHERE id = ANY ($1::text[]::uuid[])").bind(yes).execute(&mut *conn).await?;
     }
     Ok(())
 }
 
-/// Каким записям подходит условие; `None` — его не проверить.
+/// Каким записям подходит условие, или почему его не проверить. `records` и `old` — записи и их прежние значения в JSON.
 async fn check(
     conn: &mut PgConnection,
     lead: &Lead,
     object: &str,
     condition: &Value,
     zone: Option<&str>,
-    records: String,
-    old: String,
-) -> Result<Option<Vec<bool>>, sqlx::Error> {
+    records: &[String],
+    old: &[String],
+) -> Result<Result<Vec<bool>, ApiError>, sqlx::Error> {
     let moment = match lead.event.as_str() {
         "deleted" => Moment::Delete,
         "restored" => Moment::Restore,
         _ => Moment::Save,
     };
     let zone = zone.filter(|zone| !zone.is_empty()).unwrap_or("UTC");
+    let list = |rows: &[String]| format!("[{}]", rows.join(","));
     let mut savepoint = conn.begin().await?;
     let checked = async {
         // «Я» и «сегодня» в условиях — того, кто менял запись.
@@ -464,18 +483,18 @@ async fn check(
             .await?;
         let obj = load_object(&mut savepoint, object).await?;
         let access = Access::load(&mut savepoint, &CurrentUser { id: lead.user_id.clone(), is_admin: true }).await?;
-        flow_condition::matching(&mut savepoint, &access, &obj, condition, moment, zone, records, old).await
+        flow_condition::matching(&mut savepoint, &access, &obj, condition, moment, zone, list(records), list(old)).await
     };
     let checked: Result<Vec<bool>, ApiError> = checked.await;
     match checked {
         Ok(matching) => {
             savepoint.commit().await?;
-            Ok(Some(matching))
+            Ok(Ok(matching))
         }
         Err(error) => {
             tracing::warn!("flow {}: its condition cannot be checked ({})", lead.subscription, error.code);
             savepoint.rollback().await?;
-            Ok(None)
+            Ok(Err(error))
         }
     }
 }
@@ -527,7 +546,8 @@ async fn gather(conn: &mut PgConnection, lead: &Lead) -> Result<bool, sqlx::Erro
 async fn lease_call(conn: &mut PgConnection, lead: Lead, lease: Duration) -> Result<Taken, sqlx::Error> {
     sqlx::query(
         "UPDATE crm.flow_delivery
-            SET status = 'sending', attempts = attempts + 1, leased_until = now() + make_interval(secs => $2),
+            -- Не now(): до аренды эта транзакция могла долго ждать очереди и проверять условия.
+            SET status = 'sending', attempts = attempts + 1, leased_until = clock_timestamp() + make_interval(secs => $2),
                 first_try_at = coalesce(first_try_at, now()), series_from = coalesce(series_from, now())
           WHERE call_id = $1::uuid AND status = 'pending'",
     )
