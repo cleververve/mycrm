@@ -2,7 +2,7 @@
 // Проводка текстов мастера импорта (MC-17): вариант «Create and update» и подсказка под «Match by»
 // различают ключ, который роль только читает (`upsertLabel`, `keyHint` в lib/csvImport.ts). Файл для
 // этого не нужен: оба текста есть и до загрузки. Сервер подменён на уровне модуля `../api`.
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -194,6 +194,50 @@ describe('ImportPage: a batch that collides with another save', () => {
     await waitFor(() => expect(mocks.importRecords.mock.calls.map(([, body]) => body.rows.length)).toEqual([200, 200, 200, 1]));
     expect(screen.queryByText(/The import stopped/)).toBeNull();
   }, 15_000);
+});
+
+describe('ImportPage: a batch that finds the flows busy', () => {
+  const busy = () => new ApiError(503, 'flows_busy', 'too many saves are waiting for flows: try again in a few seconds', null);
+  const rows = Array.from({ length: 201 }, (_, n) => `N${n}`);
+  const saved = (body: { rows: unknown[] }) => Promise.resolve({ results: body.rows.map((_, n) => ({ id: `C${n}`, action: 'created' })) });
+  const sizes = () => mocks.importRecords.mock.calls.map(([, body]) => body.rows.length);
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const begin = async () => {
+    await openWizard();
+    await chooseCsv(`Name\n${rows.join('\n')}\n`);
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await pass(0);
+  };
+  afterEach(() => vi.useRealTimers());
+
+  it('is sent again after a few seconds', async () => {
+    mocks.importRecords.mockReset().mockRejectedValueOnce(busy()).mockImplementation((_, body) => saved(body));
+    await begin();
+    await pass(2000);
+    expect(sizes()).toEqual([200]);
+    await pass(1500);
+    expect(sizes()).toEqual([200, 200, 1]);
+    screen.getByText(/201 created/);
+  });
+
+  it('is refused alone when they stay busy: nothing of it is saved', async () => {
+    mocks.importRecords.mockReset().mockImplementation((_, body) => (body.rows.length === 200 ? Promise.reject(busy()) : saved(body)));
+    await begin();
+    await pass(20_000);
+    expect(sizes()).toEqual([200, 200, 200, 200, 200, 1]);
+    expect(screen.getAllByText(/^Not imported: too many saves are waiting for flows/).length).toBeGreaterThan(1);
+    expect(screen.queryByText(/The import stopped/)).toBeNull();
+  });
+
+  it('is not sent again once the import is stopped', async () => {
+    mocks.importRecords.mockReset().mockRejectedValue(busy());
+    await begin();
+    fireEvent.click(screen.getByRole('button', { name: /stop/i }));
+    await pass(20_000);
+    expect(sizes()).toEqual([200]);
+    screen.getByText(/You stopped the import/);
+  });
 });
 
 describe('ImportPage: a batch that fails', () => {

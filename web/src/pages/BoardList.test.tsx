@@ -141,6 +141,16 @@ it('отказ: карточка возвращается, причина — н
   await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
 });
 
+it('флоу до сохранения заняты: карточка возвращается, ничего не записано, доска не перечитывается', async () => {
+  await opened();
+  const text = 'too many saves are waiting for flows: try again in a few seconds';
+  mocks.updateRecord.mockRejectedValueOnce(new ApiError(503, 'flows_busy', text, null));
+  await press('Task 1', ' ', 'ArrowRight', 'Enter');
+  expect((await screen.findByRole('alert')).textContent).toBe(text);
+  expect(cellOf('Task 1')).toBe(cellOf('Task 2'));
+  expect(mocks.countColumns).toHaveBeenCalledTimes(1);
+});
+
 it('дорожки людей: сначала моя, перенос меняет владельца, меню «Move to…» — оба поля сразу', async () => {
   const router = await opened();
   choose('Lanes', 'owner_id');

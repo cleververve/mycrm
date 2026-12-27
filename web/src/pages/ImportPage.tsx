@@ -72,20 +72,28 @@ function parse(source: Source, encoding: CsvEncoding, delimiter: CsvDelimiter | 
   }
 }
 
-/** Сколько раз отправить пачку, которая столкнулась с другим сохранением, и пауза между попытками, мс. */
-const ATTEMPTS = 3;
-const PAUSE = 500;
+/**
+ * Отказы, которые проходят сами: сколько раз отправить пачку и пауза между попытками, мс. Столкнулась с другим сохранением —
+ * или заняты флоу до сохранения: их ждут другие пачки, и это секунды.
+ */
+const RETRIES: Record<string, { attempts: number; pause: number }> = {
+  conflict: { attempts: 3, pause: 500 },
+  flows_busy: { attempts: 5, pause: 3000 },
+};
+const retryOf = (error: unknown) => (error instanceof ApiError ? RETRIES[error.code] : undefined);
 
-const collided = (error: unknown): error is ApiError => error instanceof ApiError && error.code === 'conflict';
+/** Отказ `RETRIES`: пачка не оставила следов, поэтому её можно отправить снова. */
+const isPassing = (error: unknown): error is ApiError => retryOf(error) !== undefined;
 
-/** Столкнувшаяся пачка не оставляет следов, поэтому её можно отправить снова. */
-async function untilSettled<T>(send: () => Promise<T>): Promise<T> {
+async function untilSettled<T>(send: () => Promise<T>, isCancelled: () => boolean): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await send();
     } catch (error) {
-      if (!collided(error) || attempt === ATTEMPTS) throw error;
-      await new Promise((resolve) => setTimeout(resolve, PAUSE));
+      const retry = retryOf(error);
+      if (!retry || attempt >= retry.attempts || isCancelled()) throw error;
+      await new Promise((resolve) => setTimeout(resolve, retry.pause));
+      if (isCancelled()) throw error;
     }
   }
 }
@@ -214,8 +222,9 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     let stopped: string | null = null;
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const send = (rows: Record<string, string>[], how: { preview?: true; ask?: true }) =>
-      untilSettled(() =>
-        api.importRecords(object, { mode, ...(key !== null && { key }), ...(decimalComma && { decimal_comma: true }), ...how, time_zone: timeZone, rows }),
+      untilSettled(
+        () => api.importRecords(object, { mode, ...(key !== null && { key }), ...(decimalComma && { decimal_comma: true }), ...how, time_zone: timeZone, rows }),
+        () => cancelled.current,
       );
     /** Человек согласился принять квоты этого файла. */
     let confirmed = false;
@@ -238,8 +247,8 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
         try {
           accepts.push(...((await send(batch.values, { preview: true })).accepts ?? []));
         } catch (error) {
-          // О квотах столкнувшейся пачки спросит сама загрузка.
-          if (!collided(error) && !cancelled.current) {
+          // О квотах такой пачки спросит сама загрузка.
+          if (!isPassing(error) && !cancelled.current) {
             setRun(null);
             setCheckError(t('Nothing is imported: {reason}', { reason: error instanceof Error ? error.message : String(error) }));
             return;
@@ -279,7 +288,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
           setRun({ done, total, outcomes: [...outcomes], finished: false, stopped });
           continue;
         } catch (error) {
-          if (collided(error)) {
+          if (isPassing(error)) {
             // Известно, что не сохранено ничего: остальному файлу это не мешает.
             outcomes.push(...batch.rows.map((row) => ({ row, error: { field: '', message: t('Not imported: {reason}', { reason: error.message }) } })));
             done += batch.rows.length;

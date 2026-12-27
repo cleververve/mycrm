@@ -7,14 +7,15 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type {
-  FieldMeta,
-  FieldType,
-  ListQuery,
-  ListView,
-  ObjectDescribe,
-  ObjectInfo,
-  RecordList as RecordListData,
+import {
+  ApiError,
+  type FieldMeta,
+  type FieldType,
+  type ListQuery,
+  type ListView,
+  type ObjectDescribe,
+  type ObjectInfo,
+  type RecordList as RecordListData,
 } from '../api';
 import { ALL_VIEW } from '../lib/views';
 import { installDomStubs, restoreDomStubs } from '../test/dom';
@@ -385,5 +386,26 @@ describe('RecordList: accepting quotes', () => {
       { id: 'Q1', name: 'Mine', _seen: { name: 'Bob' } },
       { id: 'Q1', name: 'Mine', _seen: { name: 'Theirs' } },
     ]);
+  });
+
+  it('keeps the changes when the flows before a save are busy', async () => {
+    const fields = [field('id', 'id', { system: true, read_only: true }), field('name', 'text', { required: true })];
+    mocks.describe.mockResolvedValue({ ...CONTACT, fields });
+    mocks.listViews.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [{ id: 'Q1', name: 'Bob', _access: { read: true, edit: true, delete: true } }] });
+    render(<RouterProvider router={createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }], { initialEntries: ['/o/contact'] })} />);
+    await listShown();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit name' }));
+    const box = await screen.findByDisplayValue('Bob');
+    fireEvent.change(box, { target: { value: 'Mine' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    const text = 'too many saves are waiting for flows: try again in a few seconds';
+    mocks.saveRecords.mockRejectedValueOnce(new ApiError(503, 'flows_busy', text, null)).mockResolvedValue([{ id: 'Q1', action: 'updated' }]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    await screen.findByText(text);
+    screen.getByText('Mine');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.saveRecords).toHaveBeenCalledTimes(2));
+    expect(mocks.saveRecords.mock.calls[1]![1].records).toEqual([{ id: 'Q1', name: 'Mine', _seen: { name: 'Bob' } }]);
   });
 });
