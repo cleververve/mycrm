@@ -7,6 +7,7 @@ import { t } from '../lib/i18n';
 import {
   SUGGEST_DELAY_MS,
   SUGGEST_LIMIT,
+  canSuggest,
   enterTarget,
   isSearchable,
   matchText,
@@ -22,7 +23,7 @@ type Answer = { for: string; results: SearchResults; error: null } | { for: stri
 
 /**
  * Поле поиска в шапке (docs/global-search.md): при наборе от двух символов — выпадающий
- * список найденного по объектам, последняя строка ведёт на страницу результатов. Фокус
+ * список, последняя строка ведёт на страницу результатов, а от трёх над ней — найденное по объектам. Фокус
  * остаётся в поле, выбранная строка — `aria-activedescendant`. На странице `/search`
  * поле показывает её запрос.
  */
@@ -61,7 +62,7 @@ export function GlobalSearch() {
   }, [location.key]);
 
   useEffect(() => {
-    if (!open || !isSearchable(asked)) return;
+    if (!open || !canSuggest(asked)) return;
     if (answerRef.current?.for === asked && answerRef.current.error === null) return;
     const controller = new AbortController();
     const answered = (a: Answer) => {
@@ -102,13 +103,15 @@ export function GlobalSearch() {
     navigate(path, { replace });
   };
 
-  const status = !fresh
-    ? t('Searching…')
-    : fresh.error !== null
-      ? fresh.error
-      : rows.length === 0
-        ? t('No records match “{query}”', { query })
-        : null;
+  const status = !canSuggest(query)
+    ? null
+    : !fresh
+      ? t('Searching…')
+      : fresh.error !== null
+        ? fresh.error
+        : rows.length === 0
+          ? t('No records match “{query}”', { query })
+          : null;
 
   // Номера строк — как в `rows`: записи групп подряд, последней — «Show all results».
   const option = (at: number, key: string, path: string, content: ReactNode, className = '') => (

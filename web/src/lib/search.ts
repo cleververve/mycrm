@@ -39,6 +39,12 @@ export function isSearchable(text: string): boolean {
   return [...text.replace(/\s+/gu, '')].length >= MIN_QUERY_CHARS;
 }
 
+/**
+ * Стоит ли искать на лету: три буквы или цифры подряд — столько нужно индексу поиска. Короче пришлось бы перебирать все
+ * записи на каждую паузу в наборе; такой запрос ищет только Enter.
+ */
+export const canSuggest = (text: string) => /[\p{L}\p{N}]{3}/u.test(text);
+
 /** Запрос, который уходит на сервер: без пробелов по краям. */
 export const searchText = (text: string) => text.trim();
 

@@ -4,6 +4,7 @@ import type { SearchGroup, SearchRecord, SearchResults } from '../api';
 import {
   alwaysSearched,
   canSearch,
+  canSuggest,
   enterTarget,
   firstResults,
   hasMoreResults,
@@ -51,6 +52,11 @@ describe('the query', () => {
     // Символ вне BMP — один символ, как на сервере, а не две половинки.
     expect(isSearchable('😀')).toBe(false);
     expect(isSearchable('😀x')).toBe(true);
+  });
+
+  it('is suggested while typing from three letters or digits in a row', () => {
+    for (const text of ['acm', 'ac acm', 'Ірм', 'x-123']) expect(canSuggest(text)).toBe(true);
+    for (const text of ['', 'ac', 'ac me', 'a-b', '...', '😀😀😀']) expect(canSuggest(text)).toBe(false);
   });
 
   it('builds the links of the results page and of a record', () => {
