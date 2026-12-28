@@ -47,7 +47,7 @@ export function useTileSource(version: number, currency: string | null = null): 
         return known;
       },
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- version: Refresh перечитывает и поля
   }, [objects, calculations, version]);
   const own = known ? known.own : me?.currency;
   const company = known ? known.company : me?.company_currency;

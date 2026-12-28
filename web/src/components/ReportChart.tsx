@@ -40,6 +40,7 @@ function InnerFunnel({ rows }: { rows: { value: number; inner: number }[] }) {
   const group = useRef<SVGGElement>(null);
   const [axis, setAxis] = useState<{ center: number; width: number } | null>(null);
   const largest = Math.max(0, ...rows.map((row) => row.value));
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- место узнают после каждой отрисовки воронки; то же место состояния не меняет
   useLayoutEffect(() => {
     const widest = rows.findIndex((row) => row.value === largest);
     const section = group.current?.ownerSVGElement?.querySelector<SVGPathElement>(`.ch-funnelPlot [data-index="${widest}"] .ch-section`);

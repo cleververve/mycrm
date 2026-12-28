@@ -54,7 +54,7 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: rea
       controller.abort();
       waiting.delete(retry);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- зависимости называет тот, кто загружает; функция — всегда последняя
   }, [...deps, version]);
 
   // `loading` — сразу, а не эффектом: до него по прежним данным успели бы нажать кнопку.

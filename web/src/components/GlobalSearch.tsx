@@ -87,7 +87,7 @@ export function GlobalSearch() {
     if (!keyboardMove.current) return;
     keyboardMove.current = false;
     if (current !== null) document.getElementById(optionId(current))?.scrollIntoView?.({ block: 'nearest' });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- прокрутка только вслед за выбором; optionId от отрисовки не зависит
   }, [current]);
   const choose = (index: number | null) => setActive(index === null ? null : { index, of: fresh });
 

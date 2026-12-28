@@ -52,7 +52,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   const include = [...new Set(currencyColumns(describe, describe.fields.filter((f) => board.fields.includes(f.name)), available, fields.far))];
   const query = useMemo(
     () => listQuery({ view: { id: view.id }, sort, include, q, filter: used.filter }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- фильтр и колонки — по содержанию: объекты новые при каждой отрисовке
     [view.id, sort, usedKey, q, include.join()],
   );
 

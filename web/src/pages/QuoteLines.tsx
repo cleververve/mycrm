@@ -198,6 +198,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       groups: groups.filter((g) => isGroupEdited(g, loaded.groups)).map((g) => ({ key: g.key, id: g.id, values: groupChanges(g, loaded.groups.find((l) => l.key === g.key)) })),
       removedGroups: loaded.groups.filter((l) => !groups.some((g) => g.key === l.key)).map((l) => l.key),
     });
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- requestFor новая при каждой отрисовке; названо всё, что она читает
   const request = useMemo(() => requestFor(drafts), [drafts, groups, cut, loaded, reprice]);
   const dirty = request !== null;
   const wrongCut = Object.keys(cutChanges(cut, loaded.cut)).length > 0 ? cutError(cut) : null;

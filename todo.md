@@ -994,7 +994,9 @@ master-detail, сводные поля, стандартные объекты п
   Образцы: расчёт квоты, описание объекта, запись, список, отказы, биллинг, Overdue, Ready to send, письмо со счётом, отчёт, вход.
 - [x] Проход в настоящем браузере одной командой (`browser_test.py`): вход, Lead, конвертация, правка сделки, выход; на GitHub — с токеном.
 - [x] Компонентные тесты страниц входа, паролей, конвертации, правила, триггера, согласований, поиска и списка объектов.
+- [x] Версия Rust и Node в файлах, ESLint с правилами хуков (только в CI), `README.md`.
 - [ ] Прочие ответы сервера с образцами не сверяются: добавлять к тестам нового ответа (`.claude/skills/mycrm-feature-wiring/tests.md`).
+- [ ] Зависимости `useAsync` линтер не проверяет: в 26 местах они выбраны намеренно — по содержанию или для перечитывания.
 
 ## MC-75 — Панель над списком записей
 
@@ -1623,7 +1625,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add operator and period cases, including nulls, to a shared JSON file that both sides run.
 - Effort: S
 
-### [R20261224-62] Pin the toolchain and enable the linter the client already assumes
+### [R20261224-62] Pin the toolchain and enable the linter the client already assumes [RESOLVED as of 2026-12-28]
+- Status: done, MC-90: `rust-toolchain.toml`, `engines`, ESLint, `README.md`
 - Severity: P4
 - Area: devops
 - Location: architectural: repository root and web/package.json; web/src/hooks.ts:39

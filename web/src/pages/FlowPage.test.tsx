@@ -455,6 +455,7 @@ describe('a flow', () => {
     open('F1');
     await screen.findByLabelText('Name');
     expect([input('When a button is pressed').checked, input('After the record is saved').checked]).toEqual([true, false]);
+    // eslint-disable-next-line no-template-curly-in-string -- подстановку делает Flowman
     expect(screen.getByLabelText('Report of the end').textContent).toBe('onEnd:\n  endpoint: "cred://api/flow-runs/${ .payload.id }"\n  credentials: mycrm\n');
     type('Name', 'Renamed');
     click('Save');

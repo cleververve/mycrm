@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 
 import {
   LIST_PAGE,
@@ -44,10 +44,10 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
   const [shown, setShown] = useState<ShownList<T> | null>(null);
   /** То же без ожидания рендера: догрузка берёт отсюда место следующей страницы сразу после действия. */
   const shownRef = useRef(shown);
-  const show = (next: ShownList<T> | null) => {
+  const show = useCallback((next: ShownList<T> | null) => {
     shownRef.current = next;
     setShown(next);
-  };
+  }, []);
   /** Между страницами перечень изменили в другом месте. */
   const [changed, setChanged] = useState(false);
   /** Догрузка «Show more»: идёт ли она и её ошибка. */
@@ -115,7 +115,7 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
       moreRequest.current = null;
       setMore({ busy: false, error: null });
     };
-  }, [source, version]);
+  }, [source, version, show]);
 
   // Нажатая кнопка (выбор уровня) на время запроса заблокирована или вовсе ушла вместе со строкой,
   // и фокус потерялся бы; он переходит туда, где с панелью продолжают работать. Недоступное
@@ -143,7 +143,7 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
     }
     const candidates = [first, document.getElementById(ids.search), headingRef.current];
     candidates.find((el) => el !== null && !el.matches(':disabled'))?.focus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- фокус переходит один раз на каждую просьбу, а не при каждой отрисовке
   }, [focusTo]);
 
   /**

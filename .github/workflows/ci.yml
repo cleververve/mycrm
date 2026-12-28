@@ -16,7 +16,6 @@ defaults:
     shell: bash
 
 env:
-  RUST: 1.97.0
   # Отладочные сведения и инкрементальная сборка здесь только раздувают кэш.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
@@ -73,6 +72,9 @@ jobs:
           node scripts/texts.mjs
           git diff --exit-code ../locale/interface.json
           node scripts/check-texts.mjs
+      - name: ESLint
+        working-directory: web
+        run: npm run lint
 
   cli:
     name: CLI
@@ -86,14 +88,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Rust
-        run: rustup toolchain install "$RUST" --profile minimal --no-self-update && rustup default "$RUST"
+        # Версия — из rust-toolchain.toml; дальше cargo берёт её оттуда же.
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             cli/target
-          key: cli-${{ runner.os }}-${{ env.RUST }}-${{ hashFiles('cli/Cargo.toml', 'cli/Cargo.lock') }}
+          key: cli-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'cli/Cargo.toml', 'cli/Cargo.lock') }}
       - name: Тесты
         working-directory: cli
         run: cargo test --locked --no-fail-fast
@@ -141,7 +144,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Rust
-        run: rustup toolchain install "$RUST" --profile minimal --no-self-update && rustup default "$RUST"
+        # Версия — из rust-toolchain.toml; дальше cargo берёт её оттуда же.
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
       # Кэш могут прочитать и чужие pull request: в нём только сторонние библиотеки. ~/.cargo/git (исходники flowman) не кэшируется.
       - id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -150,7 +154,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             server/target
-          key: server-${{ runner.os }}-${{ env.RUST }}-${{ hashFiles('server/Cargo.toml', 'server/Cargo.lock') }}
+          key: server-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'server/Cargo.toml', 'server/Cargo.lock') }}
       - name: Зависимости
         working-directory: server
         env:

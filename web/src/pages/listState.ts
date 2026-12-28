@@ -69,7 +69,7 @@ export function useListSearch() {
   const settled = useDebounced(text, 250);
   useEffect(() => {
     if (settled === text && text !== q) set({ q: text || null, page: null });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- set новая при каждой отрисовке, а адрес правят, только когда сменилось набранное
   }, [settled, text, q]);
   return { search, onSearch: setSearch, q };
 }
@@ -122,7 +122,7 @@ export function useFilterModel(
   const [shown, setShown] = useState<ShownFilter>(() => shownFilter(fromUrl, fields, mode));
   const filter = useMemo(() => shownToFilter(shown, fields), [shown, fields]);
   const urlKey = `${mode} ${filterKey(fromUrl)}`;
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- фильтр из адреса — по содержанию (urlKey)
   const listed = useMemo(() => shownToFilter(shownFilter(fromUrl, fields, mode), fields), [urlKey, fields]);
 
   // Фильтр или способ сменился не отсюда: кнопка «назад», ссылка, сброс к представлению, шестерёнка.

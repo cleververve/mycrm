@@ -10,7 +10,7 @@
 | Скрипты и словари | тесты `release.py`, `server_tests.py`, сверки миграций; каталоги текстов свежие, переводы полные | нет |
 | CLI | тесты `cli/` | нет |
 | Сервер, две доли | все тесты сервера и SQL на PostgreSQL из `compose.yaml`; в первой доле — проход в браузере | да |
-| Клиент | `tsc` и сборка, словари, тесты — с закреплёнными `datagrid` и `charts` | да |
+| Клиент | `tsc` и сборка, словари, ESLint, тесты — с закреплёнными `datagrid` и `charts` | да |
 
 - `datagrid`, `charts` и `flowman` — закрытые репозитории. Нет токена (не заведён или pull request из чужой копии репозитория) — сервер и
   клиент пропускаются, а запуск остаётся зелёным: об этом предупреждение на его странице.
@@ -22,10 +22,13 @@
 - `main` отправлен принудительно — прежний коммит работа берёт с GitHub. Там его уже нет — она падает: сверить миграции руками с последним
   известным коммитом, `check_migrations.py <коммит> --merged`.
 - Номер меньше последнего — ошибка в pull request и только предупреждение после слияния: применённую миграцию не переименовать.
+- Версия Rust — в `rust-toolchain.toml`: её берут и CI, и `cargo` в любой папке дерева, а с ним `release.py`. Версии нет на компьютере — rustup
+  скачает её сам, поэтому новую сначала поставить (`rustup toolchain install <версия>`), а потом менять файл. Node — `engines` в `web/package.json`.
+- ESLint (`web/eslint.config.js`) ищет ошибки, а не стиль: правила хуков React и то, чего не видит `tsc`. В `release.py check` его нет.
 - `clippy` не запускается: на 2026-12-27 у сервера больше 180 замечаний, у CLI одно.
 
 То же на своём компьютере: `python3 .github/scripts/check_migrations.py origin/main`,
-`python3 .claude/skills/mycrm-feature-wiring/scripts/server_tests.py`, в `web/` — `npm run build` и `npm test`.
+`python3 .claude/skills/mycrm-feature-wiring/scripts/server_tests.py`, в `web/` — `npm run build`, `npm run lint` и `npm test`.
 
 ## Проход в браузере
 

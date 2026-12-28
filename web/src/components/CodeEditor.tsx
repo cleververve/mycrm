@@ -78,8 +78,7 @@ export function CodeEditor({ initial, vocabulary, error, onChange, onSave }: Pro
       view.current = null;
       editor.destroy();
     };
-    // Другой триггер — другой экземпляр компонента.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- редактор заводится один раз: другой триггер — другой экземпляр компонента
   }, []);
 
   useEffect(() => {

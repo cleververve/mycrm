@@ -74,9 +74,10 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
   useEffect(() => {
     if (loaded) void runCheck();
     return () => {
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- это счётчик, а не элемент: нужен последний
       checks.current++;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- проверка сама — один раз при открытии
   }, []);
 
   const save = async (event: FormEvent) => {

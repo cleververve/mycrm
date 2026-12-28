@@ -438,11 +438,11 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const viewId = view.id;
   const blocker = useBlocker(
     useCallback(
-      (({ currentLocation, nextLocation, historyAction }) =>
+      ({ currentLocation, nextLocation, historyAction }: Parameters<BlockerFunction>[0]) =>
         dirtyRef.current &&
         // Свою правку адреса список делает, уже спросив, а страницу за последней грид меняет и без вопроса.
         !(historyAction === 'REPLACE' && currentLocation.pathname === nextLocation.pathname) &&
-        isLeaving(currentLocation, nextLocation, viewId)) satisfies BlockerFunction,
+        isLeaving(currentLocation, nextLocation, viewId),
       [viewId],
     ),
   );
@@ -456,7 +456,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     }
     rememberFocus();
     setAsking({ proceed: () => blocker.proceed(), cancel: () => blocker.reset(), leaves: true });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- вопрос задаётся один раз на каждый остановленный переход
   }, [blocker]);
 
   // Закрытие и перезагрузка вкладки — предупреждение браузера.
@@ -499,7 +499,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const beyond = page.data?.of === selectedKey && !page.loading && pagination.page > lastPage;
   useEffect(() => {
     if (beyond) setPagination({ page: lastPage, pageSize: pagination.pageSize });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- один раз, когда страницы не стало: дальше адрес уже новый
   }, [beyond]);
   // Представление удалили, пока список открыт: сервер его не знает, и каждый запрос с ним отвергнут.
   // Перечень перечитывается — список откроется с представления по умолчанию и скажет, что прежнего нет.
