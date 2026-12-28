@@ -15221,26 +15221,36 @@ async fn a_batch_reads_rights_after_it_has_waited(db: PgPool) {
     assert_eq!(codes, [Some("was 7".to_string()), None, Some("was 1".to_string())]);
 }
 
-/// Импорт берёт записи по порядку Id, а не строк файла: пока он ждёт первую, остальные свободны, и встречный запрос не замыкает круг.
+/// Занятую запись импорт ждёт своей строкой, а не всем набором (MC-91): права на остальные прочитаны после ожидания.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
-async fn an_import_takes_its_records_in_the_order_of_ids(db: PgPool) {
-    let u = Users::new(&db, &["root"]).await;
+async fn an_import_waits_for_a_record_with_its_row(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
     parts(&u).await;
+    u.share("part", "private").await;
+    u.give_role("dana", "Parts", json!({ "part": full() })).await;
     let mut ids = Vec::new();
-    for name in ["A", "B"] {
-        ids.push(u.create("root", "part", json!({ "name": name })).await);
+    for name in ["A", "B", "C"] {
+        let id = u.create("root", "part", json!({ "name": name })).await;
+        share_record(&u, "root", "part", &id, "dana", "edit").await;
+        ids.push(id);
     }
-    let mut tx = lock_record(&db, &u, "root", "part", &ids[0]).await;
+    let mut tx = lock_record(&db, &u, "root", "part", &ids[1]).await;
+    sqlx::query("DELETE FROM crm.record_share WHERE record_id = $1").bind(&ids[2]).execute(&mut *tx).await.unwrap();
     let task = {
-        let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
-        let body = json!({ "mode": "upsert", "rows": [{ "id": ids[1], "qty": "2" }, { "id": ids[0], "qty": "1" }] });
+        let (app, cookie) = (u.app.clone(), u.cookies["dana"].clone());
+        let body = json!({ "mode": "upsert", "rows": ids.iter().map(|id| json!({ "id": id, "qty": "2" })).collect::<Vec<_>>() });
         tokio::spawn(async move { call_with(&app, "POST", "/api/records/part/import", Some(body), &[("cookie", &cookie)]).await })
     };
     wait_for_lock(&db, &task).await;
-    sqlx::query("SELECT 1 FROM crm.part WHERE id = $1 FOR NO KEY UPDATE NOWAIT").bind(&ids[1]).execute(&mut *tx).await.unwrap();
+    // Строка выше уже держит свою запись, строка ниже — ещё нет.
+    let taken = async |id: &str| {
+        let sql = "SELECT 1 FROM crm.part WHERE id = $1 FOR SHARE SKIP LOCKED";
+        sqlx::query(sql).bind(id).fetch_optional(&db).await.unwrap().is_none()
+    };
+    assert_eq!([taken(&ids[0]).await, taken(&ids[2]).await], [true, false]);
     tx.commit().await.unwrap();
     let (_, _, answer) = task.await.unwrap();
-    assert!(answer["results"].as_array().unwrap().iter().all(|r| r["action"] == "updated"), "{answer}");
+    assert_eq!(outcomes(&answer), ["updated", "updated", "not_found"], "{answer}");
 }
 
 /// Ячейка, на которой отказывает сама база, портит только свою строку, а не прочитанное вместе с ней.

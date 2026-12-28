@@ -45,11 +45,10 @@ struct Target {
 }
 
 impl Known {
-    /// Блокирует и читает записи, которые будут менять (`Action::Edit`) или удалять, — в порядке Id: два таких запроса с общими
-    /// записями идут по очереди. `owners` — спросить и о праве без ручного доступа.
+    /// Блокирует и читает записи, которые будут менять (`Action::Edit`) или удалять. `owners` — спросить и о праве без ручного доступа.
     ///
-    /// Права — на начало запроса, а не на конец ожидания замка: пачка поэтому берёт замки раньше, своим запросом, и эти права уже
-    /// нынешние. Сама запись читается после замка.
+    /// Чужого замка не ждёт: занята хоть одна запись — ошибка, и строки проверяются по одной. Ожидание здесь и состарило бы права,
+    /// прочитанные до него, и отняло бы у столкновения строку, которой оно принадлежит. Пачка берёт замки раньше, своим запросом.
     pub async fn read_records(
         &mut self,
         conn: &mut PgConnection,
@@ -67,7 +66,7 @@ impl Known {
         let own = if owners { Access::flag(&access.own_condition(&obj.name, action)) } else { "NULL::boolean".to_string() };
         let sql = format!(
             "SELECT t.id::text, {}, {own} FROM {} t WHERE t.id = ANY ($1) AND NOT t.is_deleted AND {}
-              ORDER BY t.id FOR NO KEY UPDATE OF t",
+              FOR NO KEY UPDATE OF t NOWAIT",
             Access::flag(&access.row_condition(&obj.name, action)),
             obj.table(),
             access.row_condition(&obj.name, Action::Read)
