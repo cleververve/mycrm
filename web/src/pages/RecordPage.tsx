@@ -103,7 +103,9 @@ interface Loaded {
 export function RecordPage() {
   const { object = '', id } = useParams();
   const [searchParams] = useSearchParams();
-  const isAdmin = useObjects().me?.is_admin === true;
+  const { me } = useObjects();
+  const isAdmin = me?.is_admin === true;
+  const company = me?.company_currency;
   // Значения новой записи берутся из адреса; открытая вкладка к ним не относится,
   // и её переключение не должно перезагружать форму с уже введённым.
   const presetParams = new URLSearchParams(searchParams);
@@ -130,12 +132,12 @@ export function RecordPage() {
         api.names(ids, signal),
         // Документ закрыт — суммы строки показываются, как задано полем.
         record && currencyLink(object) !== null
-          ? currencyOf(object, record, (parent, parentId) => api.getRecord(parent, parentId, signal)).catch(() => undefined)
+          ? currencyOf(object, record, (parent, parentId) => api.getRecord(parent, parentId, signal), company).catch(() => undefined)
           : undefined,
       ]);
       return { describe, page, record, names, documentCurrency, preset };
     },
-    [object, id, query, isAdmin],
+    [object, id, query, isAdmin, company],
   );
 
   if (loaded.error) {

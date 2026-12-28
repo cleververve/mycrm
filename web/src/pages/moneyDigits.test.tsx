@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 // Деньги — с кодом валюты и столькими знаками, сколько у неё принято: карточка, список, доска и связанный список (docs/currencies.md).
+import { readFileSync } from 'node:fs';
+
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -19,7 +21,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
 const PERMISSIONS = { read: true, create: false, edit: false, delete: false, view_all: false, modify_all: false };
-const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook', 'order_line', 'note', 'visit', 'usage_tier', 'place'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
+const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook', 'order_line', 'note', 'visit', 'usage_tier', 'place', 'opportunity', 'opportunity_product', 'quote'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
 vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false, company_currency: 'JPY' }, reload: () => {} }) }));
 
 const field = (name: string, type = 'text', extra: object = {}) =>
@@ -75,8 +77,8 @@ test('the page of a record', async () => {
   await screen.findByRole('heading', { name: 'Deal' });
   expect(shown('unit_price')).toBe('1,200 JPY');
   cleanup();
-  // Валюта закрыта ролью или пуста — одно число; без числа нет и кода.
-  for (const [more, text] of [[{ unit_price: 1200 }, '1,200.00'], [{ unit_price: 1200, currency: null }, '1,200.00'], [{ unit_price: null, currency: 'EUR' }, ''], [{ unit_price: 0, currency: 'EUR' }, '0.00 EUR'], [{ unit_price: -900, currency: 'EUR' }, '-900.00 EUR']] as const) {
+  // Валюта закрыта ролью — одно число, пуста — валюта компании; без числа нет и кода.
+  for (const [more, text] of [[{ unit_price: 1200 }, '1,200.00'], [{ unit_price: 1200, currency: null }, '1,200 JPY'], [{ unit_price: null, currency: 'EUR' }, ''], [{ unit_price: 0, currency: 'EUR' }, '0.00 EUR'], [{ unit_price: -900, currency: 'EUR' }, '-900.00 EUR']] as const) {
     mocks.getRecord.mockResolvedValue({ id: 'C1', name: 'Deal', ...more });
     show('/o/contracted_price/C1');
     await screen.findByRole('heading', { name: 'Deal' });
@@ -243,7 +245,8 @@ test('a list names the currency of every amount, and only a known one', async ()
   );
   show('/o/contracted_price');
   await screen.findByText('Row 5');
-  expect(cells('unit_price')).toEqual(['900.00 USD', '-900.00 UAH', '0 JPY', '', '900.00', '900.00']);
+  // Пустая валюта — валюта компании, закрытая — без кода.
+  expect(cells('unit_price')).toEqual(['900.00 USD', '-900.00 UAH', '0 JPY', '', '900 JPY', '900.00']);
   // Диктору — и число, и код; справа налево они местами не меняются.
   const amount = screen.getAllByText('900.00')[0]!;
   expect([amount.tagName, amount.getAttribute('dir'), amount.textContent, amount.closest('[aria-hidden], [aria-label]')]).toEqual(['BDI', 'ltr', '900.00 USD', null]);
@@ -281,14 +284,26 @@ test('a copied cell is a number, without the currency', async () => {
   }
 });
 
-test('a cell opens for editing with the number alone', async () => {
+test('a cell that can be edited shows the amount like any other and opens with the number alone', async () => {
   const all = mocks.describe.getMockImplementation()!;
   mocks.describe.mockImplementation(async (name: string) => ({ ...(await all(name)), permissions: { ...PERMISSIONS, edit: true, modify_all: true } }));
-  view({ columns: ['name', 'unit_price'] });
+  view({ columns: ['name', 'unit_price', 'currency'] });
   mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200, currency: 'USD', _access: { edit: true, delete: true, share: true } }));
   show('/o/contracted_price');
   const cell = (await screen.findByText('1,200.00')).closest<HTMLElement>('.dg-cell')!;
   expect(cell.textContent).toContain('1,200.00 USD');
+  // Число — у правого края, как и без правки: карандаш, место под который занято всегда, стоит до него.
+  const style = document.head.appendChild(document.createElement('style'));
+  style.textContent = readFileSync('src/styles.css', 'utf8');
+  const place = (field: string) => {
+    const { order, marginInlineStart, marginInlineEnd } = getComputedStyle(document.querySelector(`.dg-cell[data-field="${field}"] .cell-pencil`)!);
+    return [order, marginInlineStart, marginInlineEnd];
+  };
+  try {
+    expect([place('unit_price'), place('currency')]).toEqual([['-1', '0px', 'auto'], ['0', 'auto', '0']]);
+  } finally {
+    style.remove();
+  }
   fireEvent.doubleClick(cell);
   await waitFor(() => expect(document.querySelector<HTMLInputElement>('.dg-cell--editing input')!.value).toBe('1200'));
 });
@@ -297,4 +312,53 @@ test('a column of amounts is wider by the code, so the number has the room it ha
   const describe = { name: 'visit', fields: [] } as never;
   const [amounts, numbers] = buildColumns(describe, [money('a'), field('b', 'decimal', { scale: 2 })], {}, { items: [] }, () => true);
   expect([numbers!.width, amounts!.width]).toEqual([140, 180]);
+});
+
+test('an opportunity without a currency is in that of the company, and so is what is in it', async () => {
+  const link = field('opportunity_id', 'masterdetail', { references: 'opportunity' });
+  const status = field('status', 'picklist', { picklist_values: [{ value: 'Open', label: 'Open', active: true, default: false }] });
+  Object.assign(FIELDS, { opportunity: [money('amount'), field('currency'), status], opportunity_product: [money('total_price'), link], quote: [field('opportunity_id', 'lookup', { references: 'opportunity' })] });
+  related.opportunity = 'opportunity_product.opportunity_id';
+  try {
+    const deal = { id: 'O1', name: 'Deal', amount: 900, currency: null };
+    mocks.getRecord.mockImplementation(async (object: string, id: string) => (object === 'opportunity' ? deal : { id, name: id, total_price: 900, opportunity_id: 'O1' }));
+    mocks.listRecords.mockResolvedValue(listed({ total_price: 900 }));
+    show('/o/opportunity/O1');
+    await screen.findByRole('heading', { name: 'Deal' });
+    expect(shown('amount')).toBe('900 JPY');
+    cleanup();
+    show('/o/opportunity/O1?tab=related');
+    await screen.findByText('Row 0');
+    expect(column('total_price')).toEqual(['900 JPY']);
+    cleanup();
+    // Карточка продукта читает сделку, и только её.
+    mocks.getRecord.mockClear();
+    show('/o/opportunity_product/P1');
+    await screen.findByRole('heading', { name: 'P1' });
+    expect(shown('total_price')).toBe('900 JPY');
+    expect(mocks.getRecord.mock.calls.map(([object]) => object)).toEqual(['opportunity_product', 'opportunity']);
+    cleanup();
+    view({ columns: ['name', 'amount'] });
+    mocks.listRecords.mockResolvedValue(listed(deal));
+    show('/o/opportunity');
+    await screen.findByText('900');
+    expect(cells('amount')).toEqual(['900 JPY']);
+    cleanup();
+    for (const [object, name] of [['opportunity_product', 'total_price'], ['quote', 'opportunity_id.amount']] as const) {
+      view({ columns: ['name', name] });
+      mocks.listRecords.mockResolvedValue(listed({ [name]: 900, 'opportunity_id.currency': null }));
+      show(`/o/${object}`);
+      await screen.findByText('900');
+      expect(cells(name)).toEqual(['900 JPY']);
+      cleanup();
+    }
+    view({ board: { column: 'status', lane: null, fields: ['amount'], closed_days: null }, filter: NO_FILTER });
+    mocks.countColumns.mockResolvedValue({ columns: [{ value: 'Open', total: 1, older: 0 }] });
+    mocks.listColumn.mockResolvedValue(listed({ ...deal, status: 'Open' }));
+    show('/o/opportunity');
+    await waitFor(() => expect(shown('amount')).toBe('900 JPY'));
+  } finally {
+    for (const name of ['opportunity', 'opportunity_product', 'quote']) delete FIELDS[name];
+    delete related.opportunity;
+  }
 });

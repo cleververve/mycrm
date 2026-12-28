@@ -2368,6 +2368,13 @@ fieldset.events > label {
   opacity: 0;
 }
 
+/* У чисел карандаш слева: правый край числа — тот же, что в колонке без правки, а место под карандаш занято всегда. */
+.dg-cell--textRight .cell-pencil {
+  order: -1;
+  margin-inline-start: 0;
+  margin-inline-end: auto;
+}
+
 .dg-cell:hover .cell-pencil,
 .dg-cell:focus-within .cell-pencil,
 .cell-pencil:focus-visible {

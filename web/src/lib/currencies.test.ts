@@ -70,8 +70,12 @@ describe('the currency of a record', () => {
     const row = record({ currency: 'EUR', 'opportunity_id.currency': 'JPY', 'quote_id.currency': 'KWD' });
     expect([own, deal, account].map((f) => columnCurrency(quote, f, row))).toEqual(['EUR', 'JPY', undefined]);
     expect(columnCurrency(line, own, row)).toBe('KWD');
-    // Своей валюты нет — валюта компании; у чужой и у не-денег её не подставляют.
-    expect([own, deal, account, plain].map((f) => columnCurrency(quote, f, record({ currency: null }), 'JPY'))).toEqual([null, undefined, 'JPY', undefined]);
+    // Валюта пуста или своей нет — валюта компании; закрыта (в записи её нет) и у не-денег — её не подставляют.
+    expect([own, deal, account, plain].map((f) => columnCurrency(quote, f, record({ currency: null }), 'JPY'))).toEqual(['JPY', undefined, 'JPY', undefined]);
+    expect(columnCurrency(quote, deal, record({ 'opportunity_id.currency': null }), 'JPY')).toBe('JPY');
+    // Валюта компании неизвестна — не подставляют ничего.
+    expect(columnCurrency(quote, own, record({ currency: null }))).toBeUndefined();
+    expect(ownCurrency('product', record({ cost_currency: null }), 'JPY')).toBe('USD');
     expect([columnCurrency({ ...line, name: 'account' }, own, row, 'JPY'), columnCurrency({ ...line, name: 'account' }, field('score', { money: false }), row, 'JPY'), columnCurrency(line, field('attr.ram'), row, 'JPY')]).toEqual(['JPY', undefined, undefined]);
     expect([ownCurrency('account', row, 'JPY'), ownCurrency('quote', record({}), 'JPY'), ownCurrency('quote_line', row, 'JPY')]).toEqual(['JPY', undefined, undefined]);
   });

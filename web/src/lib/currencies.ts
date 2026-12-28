@@ -56,24 +56,28 @@ const PARENTS: Record<string, { link: string; object: string }> = {
   usage_tier: { link: 'pricebook_entry_id', object: 'pricebook_entry' },
 };
 
-/** Валюта из записи; у себестоимости без валюты это доллары, как и в базе. Нет, закрыта ролью — `null` или `undefined`. */
-function read(record: RecordData, path: string): unknown {
+/**
+ * Валюта из записи. Пустая читается, как на сервере: у себестоимости — доллары, у прочих сумм — валюта компании (`company`).
+ * Закрытой ролью в записи нет вовсе — `undefined`.
+ */
+function read(record: RecordData, path: string, company?: string): unknown {
   const value = record[path];
-  return value === null && path.endsWith('cost_currency') ? 'USD' : value;
+  if (value !== null) return value;
+  return path.endsWith('cost_currency') ? 'USD' : company;
 }
 
 /** Валюта сумм записи; у строки документа её читает `load` из самого документа. */
-export async function currencyOf(object: string, record: RecordData, load: (object: string, id: string) => Promise<RecordData>): Promise<unknown> {
+export async function currencyOf(object: string, record: RecordData, load: (object: string, id: string) => Promise<RecordData>, company?: string): Promise<unknown> {
   const parent = PARENTS[object];
-  if (!parent) return ownCurrency(object, record);
+  if (!parent) return ownCurrency(object, record, company);
   const id = record[parent.link];
-  return typeof id === 'string' ? currencyOf(parent.object, await load(parent.object, id), load) : undefined;
+  return typeof id === 'string' ? currencyOf(parent.object, await load(parent.object, id), load, company) : undefined;
 }
 
-/** Валюта, известная из самой записи; `company` — валюта компании: в ней суммы записей без своей. */
+/** Валюта, известная из самой записи; `company` — валюта компании: в ней суммы записей без своей и с пустой. */
 export function ownCurrency(object: string, record: RecordData, company?: string): unknown {
   const field = OWN[object];
-  if (field !== undefined) return read(record, field);
+  if (field !== undefined) return read(record, field, company);
   return inCompanyCurrency(object) ? company : undefined;
 }
 
@@ -115,7 +119,7 @@ const ownerOf = (describe: ObjectDescribe, { name }: FieldMeta): string | null |
 /** Валюта значения в колонке списка; `company` — валюта компании. */
 export function columnCurrency(describe: ObjectDescribe, field: FieldMeta, row: RecordData, company?: string): unknown {
   const path = columnPath(describe, field);
-  if (path !== null) return read(row, path);
+  if (path !== null) return read(row, path, company);
   const owner = field.money ? ownerOf(describe, field) : null;
   return owner && inCompanyCurrency(owner) ? company : undefined;
 }
