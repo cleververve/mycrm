@@ -27,7 +27,7 @@ async function prepare(invoice: UnsentInvoice, sender: string | undefined) {
   if (isMoved(draft.to, invoice.to)) throw new Outdated(t('The address of this customer has changed since this page was loaded: look at the row again.'));
   if (standingOf(draft) !== standingOf(invoice)) throw new Outdated(t('This invoice has been paid or cancelled since this page was loaded: look at the row again.'));
   const { subject, body } = draft;
-  return () => api.sendInvoice(invoice.id, { to: invoice.to ?? '', subject, body, after: invoice.last?.id ?? null, unless_skipped: true, sender });
+  return () => api.sendInvoice(invoice.id, { to: invoice.to ?? '', subject, body, after: invoice.last?.id ?? null, template: draft.template, template_version: draft.template_version, unless_skipped: true, sender });
 }
 
 

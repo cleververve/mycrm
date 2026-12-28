@@ -104,7 +104,7 @@ test('letters go one by one to the address of the row, after a question', async 
   fireEvent.click(yes);
   await waitFor(() => expect(mocks.sendInvoice).toHaveBeenCalledTimes(1));
   // `after` — из списка, а не из письма: письмо коллеги, ушедшее с тех пор, остановит это.
-  expect(mocks.sendInvoice).toHaveBeenLastCalledWith('I1', { to: 'pay1@acme.test', subject: 'About I1', body: 'Hello', after: 5, unless_skipped: true, sender: 'U1' });
+  expect(mocks.sendInvoice).toHaveBeenLastCalledWith('I1', { to: 'pay1@acme.test', subject: 'About I1', body: 'Hello', after: 5, template: 'T1', template_version: 'v1', unless_skipped: true, sender: 'U1' });
   expect(document.activeElement).toBe(button('Stop'));
   expect(screen.getByText('Sent 0 of 3.').getAttribute('role')).toBe('status');
   expect((await check('Send INV-4')).disabled).toBe(true);
