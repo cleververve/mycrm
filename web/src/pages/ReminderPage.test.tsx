@@ -14,7 +14,7 @@ const invoice = (name: string, extra: Partial<OverdueInvoice> = {}): OverdueInvo
   id: name, name, currency: 'EUR', total: '100', balance: '100.0000', due_date: '2026-12-01', days: 26, is_paused: false, remind_after: null, remind_note: null, reminders: 0, may_remind: true, ...extra,
 });
 const reminder = (extra: Partial<PaymentReminder> = {}): PaymentReminder => ({
-  id: 7, step: 1, status: 'sent', sent_by: 'Ann', created_date: '2026-12-10T10:00:00Z', recipients: ['pay@acme.test'], subject: 'S', body: 'B', error: null, invoices: ['INV-1'], ...extra,
+  id: 7, step: 1, status: 'sent', sent_by_id: 'U1', sent_by: 'Ann', created_date: '2026-12-10T10:00:00Z', recipients: ['pay@acme.test'], subject: 'S', body: 'B', error: null, invoices: ['INV-1'], ...extra,
 });
 const draft = (extra: Partial<ReminderDraft> = {}): ReminderDraft => ({
   account: { id: 'A1', name: 'Acme' }, from: 'Us <billing@us.test>', to: 'pay@acme.test', is_partial: false, step: 1, next_step: 1, remind_on: '2026-12-04', is_due: true, subject: 'Reminder', body: 'Please pay', contacts: [], credit: [], emails: [],

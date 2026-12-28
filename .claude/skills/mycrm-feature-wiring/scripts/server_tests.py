@@ -4,6 +4,7 @@
   server_tests.py                 всё: 6 минут, на перегруженной машине до 12; запускать в фоне
   server_tests.py <имя теста>…    только названные (полное имя или его последняя часть), и помеченные ignore
   server_tests.py --share 1/3     доля: доли вместе — все тесты по одному разу; так их делит CI (docs/ci.md)
+  server_tests.py --answers       переписать образцы ответов tests/answers нынешними ответами сервера; правки посмотреть: git diff tests/answers
   server_tests.py --down          убрать контейнеры этого дерева
 
 Быстро он идёт потому, что миграции стоят уже в шаблоне базы: тест получает готовую копию, а не применяет их заново.
@@ -32,6 +33,7 @@ IMAGE = 'postgres:16-alpine'
 # Данные временные: надёжность записи не нужна. С jit связанные списки считаются минуту вместо секунд.
 SETTINGS = {'fsync': 'off', 'jit': 'off', 'full_page_writes': 'off', 'synchronous_commit': 'off', 'max_connections': '200', 'shared_buffers': '256MB'}
 LABEL = 'mycrm.server-tests'
+ANSWERS = 'answers::'  # тесты, которые сверяют ответы с образцами (server/tests/api/answers.rs)
 SHARED = 'api'  # самый большой набор: идёт частями на шаблоне с миграциями
 RESULT = re.compile(r'^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;', re.M)
 
@@ -227,6 +229,9 @@ class Tests:
         extra = tomllib.loads(config.read_text()).get('env', {}) if config.exists() else {}
         env = {**os.environ, **{name: str(value['value'] if isinstance(value, dict) else value) for name, value in extra.items()}}  # мимо cargo эти переменные не приходят
         env.pop('RUST_BACKTRACE', None)
+        env.pop('CRM_ANSWERS', None)
+        if self.args.answers:
+            env['CRM_ANSWERS'] = 'write'
         built = [Binary(m['target']['name'] + ('' if m['target']['kind'] == ['test'] else f" ({m['target']['kind'][0]})"), m['executable'], env)
                 for m in messages if m['reason'] == 'compiler-artifact' and m['profile']['test'] and m['executable']]
         if missing := {f.stem for f in (self.server / 'tests').glob('*.rs')} - {b.name for b in built}:
@@ -242,6 +247,8 @@ class Tests:
                 raise Refused(f'таких тестов нет: {", ".join(missing)}')
             chosen = {t for found in hit.values() for t in found}
             lists = {b: [t for t in tests if t in chosen] for b, tests in lists.items()}
+        if self.args.answers:
+            lists = {b: [t for t in tests if t.startswith(ANSWERS)] for b, tests in lists.items()}
         share, shares = self.args.share
         place = itertools.count()
         lists = {b: [t for t in tests if next(place) % shares == share - 1] for b, tests in sorted(lists.items(), key=lambda item: item[0].name)}
@@ -309,7 +316,7 @@ class Tests:
                     print(f'\nУПАЛ {p.binary.name} {name} ({p.log})\n' + '\n'.join(line[:400] for line in said.splitlines()[:10]))
         if shown > self.args.show:
             print(f'\n…и ещё {shown - self.args.show}: в журналах {self.out}')
-        good = 'названные прошли' if self.args.names else 'всё прошло'
+        good = 'названные прошли' if self.args.names else 'образцы переписаны' if self.args.answers else 'всё прошло'
         if self.args.share != (1, 1):
             good = 'доля {}/{} прошла'.format(*self.args.share)
         print('\nИтог: ' + ('ЕСТЬ УПАВШИЕ' if bad else good) + f' — {self.subject}')
@@ -342,10 +349,13 @@ def main():
     p.add_argument('--share', type=share, default=(1, 1), help='какую долю тестов прогнать, например 1/3 (все)')
     p.add_argument('--jobs', type=int, default=6, help='сколько ядер отдать сборке (6)')
     p.add_argument('--show', type=int, default=15, help='сколько упавших показать с причиной (15); остальные — в журналах')
+    p.add_argument('--answers', action='store_true', help='переписать образцы ответов tests/answers')
     p.add_argument('--down', action='store_true', help='убрать контейнеры этого дерева и выйти')
     args = p.parse_args()
     if args.parts < 1:
         p.error('--parts — не меньше 1')
+    if args.answers and (args.names or args.share != (1, 1)):
+        p.error('--answers переписывает все образцы сразу: без имён и --share')
     for number in (signal.SIGTERM, signal.SIGINT):  # у запущенного через & Ctrl-C выключен: включить явно
         signal.signal(number, lambda *_: sys.exit(2))
     try:

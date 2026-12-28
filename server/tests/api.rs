@@ -21,6 +21,8 @@ use tower::ServiceExt;
 
 mod common;
 use common::wait_for_lock;
+#[path = "api/answers.rs"]
+mod answers;
 
 async fn system_user(db: &PgPool) -> String {
     sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await.unwrap()

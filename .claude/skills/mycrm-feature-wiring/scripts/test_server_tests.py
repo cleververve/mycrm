@@ -63,6 +63,7 @@ tests = json.loads(open(__file__ + '.json').read())
 if '--list' in sys.argv: [print(t + ': test') for t in tests]; print('b: benchmark'); sys.exit()
 names = [a for a in sys.argv[1:] if not a.startswith('--')]; everything = '--include-ignored' in sys.argv
 with open(os.environ['FAKE'] + '/ran', 'a') as f: f.write(' '.join([os.path.basename(__file__), os.environ['DATABASE_URL'].split(':')[3][:4], os.environ.get('RUST_MIN_STACK', '-'), *names]) + '\n')
+open(os.environ['FAKE'] + '/answers', 'a').write(os.environ.get('CRM_ANSWERS', '-'))
 fate = [tests[n] for n in names]
 if 'overflow' in fate: print("thread 'x' has overflowed its stack"); sys.stdout.flush(); os.abort()
 bad = [n for n in names if tests[n] in ('fail', 'mute')]; skipped = 0 if everything else fate.count('ignored')
@@ -145,6 +146,18 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(sorted(t for line in self.ran() for t in line[3:]), ['api_3', 'rules::tests::adds'])
         self.assertIn('таких тестов нет: api_33', self.go('api_3', 'api_33', code=2))
         self.assertEqual(self.ran(), [])
+
+    def test_the_samples_of_answers_are_rewritten_only_when_asked(self):
+        self.binary('api', 'test', {'answers::quote': 'ok', 'answers::report': 'ok', 'no_answers': 'ok'})
+        self.env['CRM_ANSWERS'] = 'write'
+        self.go(code=0)
+        self.assertEqual({*(self.fake / 'answers').read_text()}, {'-'})
+        self.ran()
+        (self.fake / 'answers').unlink()
+        self.assertIn('Итог: образцы переписаны', self.go('--answers', code=0))
+        self.assertEqual(sorted(t for line in self.ran() for t in line[3:]), ['answers::quote', 'answers::report'])
+        self.assertEqual((self.fake / 'answers').read_text(), 'write' * 2)
+        self.go('--answers', 'api_3', code=2, error='без имён')
 
     def test_the_shares_are_everything_once(self):
         everything = sorted(t for tests in self.binaries.values() for t in tests)

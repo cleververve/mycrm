@@ -534,6 +534,11 @@ async function requestFile(method: string, path: string, body?: unknown): Promis
   return { name: name ?? 'quote.pdf', content: await response.blob() };
 }
 
+/** Ответ с отказом. */
+export interface ErrorAnswer {
+  error: { code: string; message: string; field?: string | null; errors?: FieldError[]; line?: number | null; group?: number | null; request_id?: string };
+}
+
 async function answer<T>(response: Response): Promise<T> {
   if (response.status === 204) {
     return undefined as T;
@@ -546,11 +551,7 @@ async function answer<T>(response: Response): Promise<T> {
     // Не JSON: например, прокси ответил страницей ошибки, пока сервер не запущен.
   }
   if (!response.ok) {
-    const error = (
-      payload as {
-        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[]; line?: number | null; group?: number | null; request_id?: string };
-      } | null
-    )?.error;
+    const error = (payload as { error?: Partial<ErrorAnswer['error']> } | null)?.error;
     // 401 с этим кодом — сессии нет или она кончилась; неверный пароль приходит с другим кодом.
     if (response.status === 401 && error?.code === 'unauthorized') onUnauthorized?.();
     throw new ApiError(
@@ -613,6 +614,8 @@ export interface InvoiceEmail {
   id: number;
   /** `unknown` — связь оборвалась, и ушло ли письмо, неизвестно. */
   status: 'sending' | 'sent' | 'failed' | 'unknown';
+  /** Id и имя отправителя. */
+  sent_by_id: string | null;
   sent_by: string | null;
   created_date: string;
   recipients: string[];
@@ -907,6 +910,8 @@ export interface RuleMessage {
 
 /** Условия использования. Чего в них нет, того нет и в цене — либо оно пользователю закрыто. */
 export interface UsageTerms {
+  /** Id вида использования; у `offered` поля нет, если прайс-лист использования не предлагает. */
+  type?: string;
   period?: string;
   /** На единицу количества строки за период. */
   included?: number;
@@ -960,6 +965,8 @@ export interface QuoteCalculation {
   groups?: RecordData[];
   /** Id групп в порядке `groups` запроса; только в ответе расчёта. */
   group_ids?: string[];
+  /** Id новых групп по `key` запроса; только в ответе расчёта. */
+  keys?: Record<string, string>;
   lines: RecordData[];
   /** Шаги цены по Id строки; пусто, если часть цен пользователю закрыта. */
   pricing: Record<string, PriceStep[]>;

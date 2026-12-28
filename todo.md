@@ -986,6 +986,14 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Одновременные вставки под одним родителем со сводным полем — в `cargo test`, без ожиданий на глаз.
 - [x] `next` списка действует только в своей сортировке; выданные до выпуска недействительны.
 
+## MC-90 — Страховка от поломок
+
+Остаток ревью: R20261224-46, -47, -62. Для пользователя ничего не меняется. Контракты — `docs/ci.md`.
+
+- [x] Настоящие ответы сервера хранятся образцами (`tests/answers/`): ключ переименован, пропал или появился — падает тест сервера, `tsc` или страница.
+  Образцы: расчёт квоты, описание объекта, запись, список, отказы, биллинг, Overdue, Ready to send, письмо со счётом, отчёт, вход.
+- [ ] Прочие ответы сервера с образцами не сверяются: добавлять к тестам нового ответа (`.claude/skills/mycrm-feature-wiring/tests.md`).
+
 ## MC-75 — Панель над списком записей
 
 Просьба пользователя (2026-12-27): кнопок над списком много, и **New** стоит далеко от поиска.
@@ -1484,7 +1492,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add an outbox table filled by a database trigger attached when an object is registered, and one worker that reads it with `SKIP LOCKED`.
 - Effort: M
 
-### [R20261224-46] Check API response shapes across server and client
+### [R20261224-46] Check API response shapes across server and client [RESOLVED as of 2026-12-28]
+- Status: done, MC-90: образцы `tests/answers/*.ts` — их сверяют сервер, `tsc` и страницы
 - Severity: P3
 - Area: architecture
 - Location: web/src/api.ts:500; server answers built with `json!` / `jsonb_build_object`
