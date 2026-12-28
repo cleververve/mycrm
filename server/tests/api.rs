@@ -15008,6 +15008,259 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
     assert_eq!(events("mycrm_server::source"), 4);
 }
 
+// ---------------------------------------------------------------------------
+// Проверки наборами (MC-91, docs/bulk-save.md)
+// ---------------------------------------------------------------------------
+
+/// Объект `part` со ссылками: `account_id` и `other_id` на клиента, `buddy_id` на сам `part`; `code` — его ключ. И `bolt` под ним: к
+/// тому же `part` — главный `part_id` и просто ссылка `spare_id`.
+async fn parts(u: &Users) {
+    for (name, label, owner) in [("part", "Part", true), ("bolt", "Bolt", false)] {
+        u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label, "owner": owner }))).await;
+    }
+    for (object, field) in [
+        ("part", json!({ "name": "code", "type": "text", "label": "Code", "length": 40 })),
+        ("part", json!({ "name": "qty", "type": "integer", "label": "Quantity" })),
+        ("part", json!({ "name": "seen", "type": "datetime", "label": "Seen" })),
+        ("part", json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" })),
+        ("part", json!({ "name": "other_id", "type": "lookup", "label": "Other", "references": "account" })),
+        ("part", json!({ "name": "buddy_id", "type": "lookup", "label": "Buddy", "references": "part" })),
+        ("bolt", json!({ "name": "part_id", "type": "masterdetail", "label": "Part", "references": "part" })),
+        ("bolt", json!({ "name": "spare_id", "type": "lookup", "label": "Spare", "references": "part" })),
+    ] {
+        u.ok("root", "POST", &format!("objects/{object}/fields"), Some(field)).await;
+    }
+    external_id(u, "part", "code", true).await;
+}
+
+/// Сколько запросов к базе сделала пачка — и её ответы.
+async fn queries_of(u: &Users, path: &str, body: Value) -> (usize, Vec<Value>) {
+    let before = events("sqlx::query");
+    let answer = u.ok("dana", "POST", path, Some(body)).await;
+    (events("sqlx::query") - before, answer["results"].as_array().unwrap().clone())
+}
+
+/// Число запросов не растёт с числом строк: записи, права на них и ссылки читаются разом.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_batch_takes_the_same_number_of_queries_for_any_number_of_records(db: PgPool) {
+    count_events();
+    let u = Users::new(&db, &["root", "dana"]).await;
+    parts(&u).await;
+    u.share("account", "private").await;
+    u.share("part", "private").await;
+    u.give_role("dana", "Parts", json!({ "part": full(), "account": full(), "bolt": full() })).await;
+    let accounts = json!((0..60).map(|n| json!({ "name": format!("Acc {n}") })).collect::<Vec<_>>());
+    let acc: Vec<Value> = batch(&u, "dana", "account", false, accounts).await.iter().map(|r| r["id"].clone()).collect();
+    add_trigger(&u, "part", "Other", "before update",
+        &format!("if (record.qty === 99) record.other_id = {};", acc[50])).await;
+
+    let mut counts: Vec<Vec<(&str, usize)>> = Vec::new();
+    for size in [2_usize, 30] {
+        let list = |one: &dyn Fn(usize) -> Value| json!((0..size).map(one).collect::<Vec<_>>());
+        let mut count = Vec::new();
+        let created = queries_of(&u, "records/part/batch", json!({ "records": list(&|n| {
+            json!({ "name": format!("P{size}-{n}"), "code": format!("C{size}-{n}"), "account_id": acc[n], "other_id": acc[n + 20] })
+        }) })).await;
+        let ids: Vec<Value> = created.1.iter().map(|r| r["id"].clone()).collect();
+        count.push(("create", created.0));
+        let edits: [(&str, &dyn Fn(usize) -> Value); 4] = [
+            ("edit", &|n| json!({ "qty": n })),
+            ("links and an owner", &|n| json!({ "account_id": acc[n + 7], "buddy_id": ids[(n + 1) % size], "owner_id": u.ids["dana"] })),
+            ("links of a trigger", &|n| json!({ "qty": 99, "account_id": acc[n] })),
+            ("refused links", &|_| json!({ "account_id": "001000000000000AAA" })),
+        ];
+        for (what, one) in edits {
+            let records = list(&|n| {
+                let mut body = one(n);
+                body["id"] = ids[n].clone();
+                body
+            });
+            let (queries, results) = queries_of(&u, "records/part/batch", json!({ "records": records })).await;
+            let code = if what == "refused links" { json!("invalid_reference") } else { Value::Null };
+            assert!(results.iter().all(|r| r["error"]["code"] == code), "{what}: {results:?}");
+            // Значения, которые поставил триггер, приводит к типам запрос на каждую запись — и точка сохранения при нём.
+            count.push((what, queries - if what == "links of a trigger" { 2 * size } else { 0 }));
+        }
+        let imports: [(&str, Value, &dyn Fn(usize) -> Value); 3] = [
+            ("import of new rows", json!({ "mode": "insert" }), &|n| {
+                json!({ "name": format!("I{size}-{n}"), "account_id": format!("acc {n}"), "seen": format!("2026-01-02 10:{:02}", n) })
+            }),
+            ("import by key", json!({ "mode": "upsert", "key": "code" }), &|n| {
+                json!({ "code": format!("c{size}-{n}"), "qty": "5", "other_id": format!("Acc {}", n + 3) })
+            }),
+            ("import by Id", json!({ "mode": "upsert" }), &|n| json!({ "id": ids[n], "qty": "6", "account_id": acc[n + 9] })),
+        ];
+        for (what, mut body, one) in imports {
+            body["rows"] = list(one);
+            let (queries, results) = queries_of(&u, "records/part/import", body).await;
+            assert!(results.iter().all(|r| r["id"].is_string()), "{what}: {results:?}");
+            count.push((what, queries));
+        }
+        let (queries, results) = queries_of(&u, "records/part/batch-delete", json!({ "ids": ids })).await;
+        assert!(results.iter().all(|r| r["action"] == "deleted"), "{results:?}");
+        count.push(("delete", queries));
+        counts.push(count);
+    }
+    assert!(counts[0].iter().all(|(_, queries)| *queries > 10), "queries are counted: {counts:?}");
+    assert_eq!(counts[0], counts[1]);
+}
+
+/// Прочитанное разом отвечает каждой записи своё: та же ссылка годится для lookup и не годится для master-detail, чужая и удалённая
+/// неотличимы от несуществующей, а ссылку, которая не меняется, оставить можно.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn records_of_a_batch_are_checked_apart(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    parts(&u).await;
+    u.share("account", "private").await;
+    u.share("part", "private").await;
+    u.give_role("dana", "Parts", json!({ "part": full(), "account": full(), "bolt": full() })).await;
+    let mut acc = Vec::new();
+    for (who, name) in [("dana", "Mine"), ("dana", "Binned"), ("root", "Foreign")] {
+        acc.push(u.create(who, "account", json!({ "name": name })).await);
+    }
+    let owned = |who: &str, name: &str| json!({ "name": name, "owner_id": u.ids[who], "account_id": acc[2] });
+    let mine = u.create("root", "part", owned("dana", "Mine")).await;
+    let shown = u.create("root", "part", owned("root", "Shown")).await;
+    let given = u.create("root", "part", owned("root", "Given")).await;
+    let hidden = u.create("root", "part", owned("root", "Hidden")).await;
+    for (id, level) in [(&shown, "read"), (&given, "edit")] {
+        share_record(&u, "root", "part", id, "dana", level).await;
+    }
+    u.ok("dana", "DELETE", &format!("records/account/{}", acc[1]), None).await;
+
+    let answers = |results: Vec<Value>| -> Vec<String> {
+        results
+            .iter()
+            .map(|r| match r["action"].as_str() {
+                Some(action) => action.to_string(),
+                None => format!("{}:{}", row_error(r).0, row_error(r).1),
+            })
+            .collect()
+    };
+    let bolts = json!([
+        { "name": "1", "part_id": mine, "spare_id": shown }, { "name": "2", "part_id": shown }, { "name": "3", "part_id": given },
+        { "name": "4", "part_id": hidden }, { "name": "5", "part_id": mine, "spare_id": hidden }, { "name": "6", "part_id": mine, "spare_id": 7 },
+    ]);
+    assert_eq!(answers(batch(&u, "dana", "bolt", false, bolts).await),
+        ["created", "forbidden:part_id", "created", "invalid_reference:part_id", "invalid_reference:spare_id", "invalid_value:spare_id"]);
+
+    let edits = json!([
+        // Своя: чужой клиент остаётся как был.
+        { "id": mine, "account_id": acc[2], "other_id": acc[0] },
+        { "id": shown, "qty": 1 },
+        { "id": given, "owner_id": u.ids["dana"] },
+        { "id": hidden, "qty": 1 },
+        { "id": "a00000000000000AAA", "qty": 1 },
+        { "id": "nonsense", "qty": 1 },
+        { "name": "New", "account_id": acc[1] },
+    ]);
+    assert_eq!(answers(batch(&u, "dana", "part", false, edits).await),
+        ["updated", "forbidden:", "forbidden:owner_id", "not_found:", "not_found:", "not_found:", "invalid_reference:account_id"]);
+    // Доступная через перечень правится, но чужого клиента в ней не назначить.
+    let edits = json!([{ "id": given, "qty": 5 }, { "id": mine, "other_id": acc[2] }]);
+    assert_eq!(answers(batch(&u, "dana", "part", false, edits).await), ["updated", "invalid_reference:other_id"]);
+    let gone = answers(batch_delete(&u, "dana", "part", false, &[&given, &mine, &hidden]).await);
+    assert_eq!(gone, ["forbidden:", "deleted", "not_found:"]);
+}
+
+/// Правки читаются после созданий своей же пачки: триггер создания успел поменять запись, которую пачка правит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn edits_of_a_batch_see_what_its_creations_did(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    parts(&u).await;
+    let mut ids = Vec::new();
+    for name in ["A", "B"] {
+        ids.push(u.create("root", "part", json!({ "name": name, "qty": 1 })).await);
+    }
+    let source = format!("if (record.name === 'New') db.update('part', '{}', {{ qty: 10 }});", ids[0]);
+    add_trigger(&u, "part", "Touch", "after insert", &source).await;
+    add_trigger(&u, "part", "Copy", "before update", "if (record.name === 'Edited') record.code = `was ${old.qty}`;").await;
+    let records = json!([{ "id": ids[0], "name": "Edited" }, { "name": "New" }, { "id": ids[1], "name": "Edited" }]);
+    let results = batch(&u, "root", "part", false, records).await;
+    assert!(results[0]["id"].is_string() && results[1]["id"].is_string(), "{results:?}");
+    let code = async |id: &str| u.ok("root", "GET", &format!("records/part/{id}"), None).await["code"].clone();
+    assert_eq!([code(&ids[0]).await, code(&ids[1]).await], ["was 10", "was 1"]);
+}
+
+/// Права пачки — на миг, когда она дождалась замка: доступ, снятый, пока она ждала, уже не действует, а запись — нынешняя.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_batch_reads_rights_after_it_has_waited(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    parts(&u).await;
+    u.share("part", "private").await;
+    u.give_role("dana", "Parts", json!({ "part": full() })).await;
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C"] {
+        let id = u.create("root", "part", json!({ "name": name, "qty": 1 })).await;
+        share_record(&u, "root", "part", &id, "dana", "edit").await;
+        ids.push(id);
+    }
+    add_trigger(&u, "part", "Copy", "before update", "if (record.code) record.code = `was ${old.qty}`;").await;
+    let mut tx = lock_record(&db, &u, "root", "part", &ids[0]).await;
+    sqlx::query("UPDATE crm.part SET qty = 7 WHERE id = $1").bind(&ids[0]).execute(&mut *tx).await.unwrap();
+    sqlx::query("DELETE FROM crm.record_share WHERE record_id = $1").bind(&ids[1]).execute(&mut *tx).await.unwrap();
+    let records: Vec<Value> = ids.iter().enumerate().map(|(n, id)| json!({ "id": id, "code": format!("{n}") })).collect();
+    let task = {
+        let (app, cookie) = (u.app.clone(), u.cookies["dana"].clone());
+        let body = json!({ "records": records });
+        tokio::spawn(async move { call_with(&app, "POST", "/api/records/part/batch", Some(body), &[("cookie", &cookie)]).await })
+    };
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    let (_, _, answer) = task.await.unwrap();
+    assert_eq!(answer["results"][1]["error"]["code"], "not_found", "{answer}");
+    let codes: Vec<Option<String>> = sqlx::query_scalar("SELECT code FROM crm.part ORDER BY name").fetch_all(&db).await.unwrap();
+    assert_eq!(codes, [Some("was 7".to_string()), None, Some("was 1".to_string())]);
+}
+
+/// Импорт берёт записи по порядку Id, а не строк файла: пока он ждёт первую, остальные свободны, и встречный запрос не замыкает круг.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_import_takes_its_records_in_the_order_of_ids(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    parts(&u).await;
+    let mut ids = Vec::new();
+    for name in ["A", "B"] {
+        ids.push(u.create("root", "part", json!({ "name": name })).await);
+    }
+    let mut tx = lock_record(&db, &u, "root", "part", &ids[0]).await;
+    let task = {
+        let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+        let body = json!({ "mode": "upsert", "rows": [{ "id": ids[1], "qty": "2" }, { "id": ids[0], "qty": "1" }] });
+        tokio::spawn(async move { call_with(&app, "POST", "/api/records/part/import", Some(body), &[("cookie", &cookie)]).await })
+    };
+    wait_for_lock(&db, &task).await;
+    sqlx::query("SELECT 1 FROM crm.part WHERE id = $1 FOR NO KEY UPDATE NOWAIT").bind(&ids[1]).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (_, _, answer) = task.await.unwrap();
+    assert!(answer["results"].as_array().unwrap().iter().all(|r| r["action"] == "updated"), "{answer}");
+}
+
+/// Ячейка, на которой отказывает сама база, портит только свою строку, а не прочитанное вместе с ней.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_cell_the_database_refuses_costs_only_its_row(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    parts(&u).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    for name in ["Twin", "twin"] {
+        u.create("root", "account", json!({ "name": name })).await;
+    }
+    let rows = json!([
+        { "name": "1", "account_id": "acme" }, { "name": "2", "account_id": "a\u{0}b" }, { "name": "3", "account_id": "TWIN" },
+        { "name": "4", "account_id": "Nobody" }, { "name": "5", "account_id": acme, "seen": "2026-01-02 10:00" },
+    ]);
+    let results = import(&u, "root", "part", "insert", rows.clone()).await;
+    let answers = |results: &[Value]| results.iter().map(|r| r["error"]["code"].clone()).collect::<Vec<_>>();
+    let expected = [Value::Null, json!("invalid_value"), json!("ambiguous_reference"), json!("invalid_reference"), Value::Null];
+    assert_eq!(answers(&results), expected, "{results:?}");
+    // Без неё — те же ответы, прочитанные разом.
+    let mut rows = rows.as_array().unwrap().clone();
+    rows.remove(1);
+    let results = import(&u, "root", "part", "insert", json!(rows)).await;
+    assert_eq!(answers(&results), [&expected[..1], &expected[2..]].concat(), "{results:?}");
+    let made = u.ok("root", "GET", &format!("records/part/{}", results[3]["id"].as_str().unwrap()), None).await;
+    assert_eq!((&made["account_id"], &made["seen"]), (&json!(acme), &json!("2026-01-02T07:00:00+00:00")));
+}
+
 /// Массовое назначение (`POST /api/role-assignments`) от root: исход каждой строки —
 /// `result` либо код ошибки с полем, `invalid_reference:user`.
 async fn bulk_roles(u: &Users, action: &str, pairs: &[(&str, &str)]) -> Vec<String> {

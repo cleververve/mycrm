@@ -1,6 +1,8 @@
 //! Запись по своему ключу объекта (External ID, `docs/import-by-key.md`): общий поиск для импорта и
 //! `PUT /api/records/{object}/by/{field}/{value}` (MC-69, `docs/program-access.md`).
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -56,9 +58,7 @@ fn unsettable_key(field: &FieldMeta) -> ApiError {
     .with_field(&field.name)
 }
 
-/// Id записи, которую пользователь вправе править, по значению ключа; `None` — записи нет, её можно создать. Ищется без
-/// условия доступа и с корзиной: ключ уникален по всей таблице, поэтому запись,
-/// которую нельзя менять или которая в корзине, — ошибка, а не новая запись.
+/// Id записи, которую пользователь вправе править, по значению ключа; `None` — записи нет, её можно создать.
 pub(crate) async fn find(
     conn: &mut PgConnection,
     access: &Access,
@@ -66,25 +66,46 @@ pub(crate) async fn find(
     field: &FieldMeta,
     value: &str,
 ) -> Result<Option<String>, ApiError> {
-    let only_finds = only_finds(access, obj, &field.name);
+    let holders = holders(conn, access, obj, field, &[value]).await?;
+    found(access, obj, field, holders.get(value))
+}
+
+/// Запись с этим ключом: Id, в корзине ли она, вправе ли пользователь её править — а лежащую в корзине вернуть.
+pub(crate) type Holder = (String, bool, bool);
+
+/// Записи с этими значениями ключа. Ищутся без условия доступа и с корзиной: ключ уникален по всей таблице, поэтому запись,
+/// которую нельзя менять или которая в корзине, — ошибка, а не новая запись ([`found`]).
+pub(crate) async fn holders(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    field: &FieldMeta,
+    values: &[&str],
+) -> Result<HashMap<String, Holder>, ApiError> {
     let readable = access.row_condition(&obj.name, Action::Read);
+    let sent = if field.field_type == "text" { "sent.value" } else { "sent.value::bigint" };
     let sql = format!(
-        "SELECT t.id::text, t.is_deleted, coalesce(({readable}) AND CASE
+        "SELECT sent.value, t.id::text, t.is_deleted, coalesce(({readable}) AND CASE
                     WHEN t.is_deleted THEN {} AND NOT EXISTS (SELECT 1 FROM crm.cascade_delete x WHERE x.record_id = t.id)
                     ELSE {} END, false)
-           FROM {} t WHERE {} LIMIT 1",
+           FROM unnest($1::text[]) AS sent (value) JOIN {} t ON {}",
         // Как в самой корзине (`recycle_bin.rs`): записи, которые пользователь вправе удалить,
         // кроме ушедших вслед за главной — их по отдельности ни видно, ни вернуть.
         access.row_condition(&obj.name, Action::Delete),
         access.row_condition(&obj.name, Action::Edit),
         obj.table(),
-        key_matches(&field.name, &field.field_type, 1)
+        key_equals(&field.field_type, &format!("t.{}", quote_ident(&field.name)), sent)
     );
-    let found: Option<(String, bool, bool)> =
-        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(value).fetch_optional(&mut *conn).await?;
-    match found {
-        Some((id, false, true)) => Ok(Some(id)),
-        _ if only_finds => Err(unsettable_key(field)),
+    let rows: Vec<(String, String, bool, bool)> =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(values).fetch_all(&mut *conn).await?;
+    Ok(rows.into_iter().map(|(value, id, deleted, allowed)| (value, (id, deleted, allowed))).collect())
+}
+
+/// Что ответить о записи с ключом ([`find`]).
+pub(crate) fn found(access: &Access, obj: &ObjectMeta, field: &FieldMeta, holder: Option<&Holder>) -> Result<Option<String>, ApiError> {
+    match holder {
+        Some((id, false, true)) => Ok(Some(id.clone())),
+        _ if only_finds(access, obj, &field.name) => Err(unsettable_key(field)),
         None => Ok(None),
         // О корзине — только тому, кому запись в ней видна (MC-20): остальным удалённая и
         // недоступная запись неразличимы.

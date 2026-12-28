@@ -27,6 +27,7 @@ use crate::batch::{self, Done, Entry, Options};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::search::escape_like;
+use crate::sets::Known;
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
 use crate::{AppState, action_plans, approvals, begin_as, board, bundles, configurator, currencies, quotes, views};
@@ -183,6 +184,11 @@ async fn checked_record(
         .bind(deleted)
         .fetch_optional(conn)
         .await?;
+    record_verdict(id, allowed, deleted)
+}
+
+/// Ответ о записи: `allowed` — вправе ли пользователь сделать с ней нужное, `None` — её нет или она не видна.
+pub(crate) fn record_verdict(id: &str, allowed: Option<bool>, deleted: bool) -> Result<(), ApiError> {
     match allowed {
         Some(true) => Ok(()),
         // Корзина показывает только то, что пользователь вправе удалить (`recycle_bin.rs`):
@@ -216,6 +222,10 @@ pub async fn check_reference(
         .bind(id)
         .fetch_optional(conn)
         .await?;
+    reference_verdict(id, allowed, field)
+}
+
+fn reference_verdict(id: &str, allowed: Option<bool>, field: &str) -> Result<(), ApiError> {
     match allowed {
         Some(true) => Ok(()),
         Some(false) => {
@@ -235,6 +245,18 @@ pub(crate) async fn check_references(
     body: &Value,
     current: Option<&Value>,
 ) -> Result<(), ApiError> {
+    check_known_references(conn, access, obj, body, current, &Known::default()).await
+}
+
+/// То же для записи пачки: что прочитано набором ([`Known::read_references`]), второй раз не спрашивается.
+pub(crate) async fn check_known_references(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    body: &Value,
+    current: Option<&Value>,
+    known: &Known,
+) -> Result<(), ApiError> {
     for field in &obj.fields {
         let (Some(object), Some(value)) = (&field.references, body.get(&field.name)) else {
             continue;
@@ -247,7 +269,10 @@ pub(crate) async fn check_references(
                 .with_field(&field.name)
         })?;
         let action = if field.field_type == "masterdetail" { Action::Edit } else { Action::Read };
-        check_reference(conn, access, object, id, action, &field.name).await?;
+        match known.target(object, id, action) {
+            Some(allowed) => reference_verdict(id, allowed, &field.name)?,
+            None => check_reference(conn, access, object, id, action, &field.name).await?,
+        }
     }
     Ok(())
 }

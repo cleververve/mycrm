@@ -971,6 +971,16 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Формула **In Effect Today** у подписки: продлённая подписка в отчёте считается один раз, отменённая — до дня отмены (миграция 0101).
 - [ ] Количество и цена «на сегодня», когда изменение вступит позже: у подписки они сразу новые, прежние — только в истории изменений.
 
+## MC-91 — Путь сохранения записей
+
+Остаток ревью: R20261224-64, -65, -44. Для пользователя не меняется ничего.
+
+- [x] Пачка и импорт проверяют строки наборами (`sets.rs`, `docs/bulk-save.md`): записи с правами, ссылки, ключи и названия — одним
+  запросом на все. На 200 строк: правка с тремя ссылками — 26 запросов вместо 1021, импорт по ключу с двумя названиями — 43 вместо 2230.
+  Прежний и новый путь сверены на случайных пачках: ответы и база одинаковы.
+- [ ] По запросу на запись остались: приведение к типам того, что поставил триггер, ссылки, которые поставил флоу до сохранения,
+  количество и атрибуты строк квоты, проверка роли при её удалении.
+
 ## MC-87 — Долги сервера
 
 Остаток ревью: R20261224-18, -25, -60, -61, -63 и `next` списка из MC-83.
@@ -1648,7 +1658,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Port it using the existing `lock_record` and `wait_for_lock` helpers.
 - Effort: S
 
-### [R20261224-64] Check import and batch rows in sets rather than one query at a time
+### [R20261224-64] Check import and batch rows in sets rather than one query at a time [RESOLVED as of 2026-12-28]
+- Status: done, MC-91: `server/src/sets.rs`, 19-54 queries per 200 rows; what is still per row is listed there
 - Severity: P4
 - Area: performance
 - Location: server/src/batch.rs:474-503, 563-684; server/src/import.rs:215-243, 463-558; server/src/records.rs:168-195

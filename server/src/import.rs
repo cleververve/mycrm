@@ -11,7 +11,7 @@
 //! (External ID, `key`; контракт — `docs/import-by-key.md`). Ссылки ищутся по Id,
 //! затем по ключам связанного объекта, затем по названию.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -29,7 +29,8 @@ use crate::error::{ApiError, ApiJson, Work, working};
 use crate::language;
 use crate::meta::{ObjectMeta, describe_with, load_object, quote_ident};
 use crate::picklists::{self, Picklists};
-use crate::records::{check_own_user, raw_record, require_record};
+use crate::records::{check_own_user, key_equals};
+use crate::sets::Known;
 use crate::triggers::Run;
 use crate::values::{date_parts, is_record_id};
 use crate::{AppState, begin_as, quotes};
@@ -119,6 +120,34 @@ struct Context<'a> {
     names: HashMap<(String, String), String>,
     /// Ключи объектов, на которые ссылаются поля: объект → (колонка, тип).
     keys: HashMap<String, Vec<(String, String)>>,
+    /// Что для строк, которые готовятся сейчас, прочитано набором ([`prepare_together`]).
+    cells: Cells,
+}
+
+/// Чего нет в наборе, о том спрашивает сама ячейка.
+#[derive(Default)]
+struct Cells {
+    /// Id из ячеек-ссылок: (объект, Id) → видна ли запись.
+    ids: HashMap<(String, String), bool>,
+    /// Тексты ячеек-ссылок: (объект, текст) → чьи это ключи и названия.
+    named: HashMap<(String, String), Named>,
+    /// Дата со временем без пояса → момент.
+    moments: HashMap<String, Value>,
+}
+
+/// Записи, которые называет текст.
+#[derive(Clone, Default)]
+struct Named {
+    by_key: Matches,
+    by_name: Matches,
+}
+
+#[derive(Clone, Default)]
+enum Matches {
+    #[default]
+    None,
+    One(String),
+    Several,
 }
 
 pub async fn import(
@@ -206,6 +235,7 @@ async fn import_rows(state: AppState, user: CurrentUser, object: String, body: I
         key: body.key,
         names: HashMap::new(),
         keys: HashMap::new(),
+        cells: Cells::default(),
     };
     let rows = &body.rows;
     let own_keys = target_keys(&mut tx, &mut ctx, &obj.name).await?;
@@ -229,34 +259,28 @@ async fn import_rows(state: AppState, user: CurrentUser, object: String, body: I
         let mut entries = Vec::new();
         // Чем строки выше в подпачке можно назвать в ссылке на свой объект.
         let mut claimed: HashSet<String> = HashSet::new();
-        for (i, row) in rows.iter().enumerate().take(end).skip(start) {
+        let mut next = start;
+        while next < end {
             // Ссылка по названию или ключу на запись, которую создаёт или меняет строка выше,
             // не найдётся, пока та не сохранена: подпачка режется перед такой строкой.
-            if !claimed.is_empty() && refers_to(&ctx, row, &claimed) {
-                end = i;
+            if refers_to(&ctx, &rows[next], &claimed) {
+                end = next;
                 break;
             }
-            sqlx::query("SAVEPOINT import_row").execute(&mut *tx).await?;
-            match prepare_row(&mut tx, &mut ctx, row).await {
-                Ok(prepared) => {
-                    sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *tx).await?;
-                    match prepared {
-                        Prepared::Done(result) => results[i] = result,
-                        Prepared::Save(entry) => {
-                            claimed.extend(claims(&ctx, &own_keys, row));
-                            indices.push(i);
-                            entries.push(entry);
-                        }
+            let until = free_until(&ctx, &own_keys, rows, next, end, &claimed);
+            let prepared = prepare_rows(&mut tx, &mut ctx, &rows[next..until], &mut collided).await?;
+            for (i, prepared) in (next..until).zip(prepared) {
+                match prepared {
+                    Ok(Prepared::Done(result)) => results[i] = result,
+                    Ok(Prepared::Save(entry)) => {
+                        claimed.extend(claims(&ctx, &own_keys, &rows[i]));
+                        indices.push(i);
+                        entries.push(entry);
                     }
-                }
-                Err(error) if error.status.is_server_error() => return Err(error),
-                Err(error) => {
-                    count_collision(&mut collided, &error)?;
-                    sqlx::query("ROLLBACK TO SAVEPOINT import_row").execute(&mut *tx).await?;
-                    sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *tx).await?;
-                    results[i] = row_error(&error);
+                    Err(error) => results[i] = row_error(&error),
                 }
             }
+            next = until;
         }
         if !entries.is_empty() {
             let saved = batch::save(&mut tx, &mut run, &obj, &Options::partial(&access), &entries).await?;
@@ -357,6 +381,26 @@ fn refers_to(ctx: &Context<'_>, row: &Map<String, Value>, claimed: &HashSet<Stri
     })
 }
 
+/// До какой строки, начиная с `from`, готовить разом: следующая ссылается на строку выше, и подпачка перед ней может порваться —
+/// если та сохранится. Ссылается ли на что-то сама `from`, уже проверено.
+fn free_until(
+    ctx: &Context<'_>,
+    own_keys: &[(String, String)],
+    rows: &[Map<String, Value>],
+    from: usize,
+    end: usize,
+    claimed: &HashSet<String>,
+) -> usize {
+    let mut named = claimed.clone();
+    for (i, row) in rows.iter().enumerate().take(end).skip(from) {
+        if i > from && refers_to(ctx, row, &named) {
+            return i;
+        }
+        named.extend(claims(ctx, own_keys, row));
+    }
+    end
+}
+
 fn row_error(error: &ApiError) -> Value {
     json!({ "error": { "code": error.code, "message": error.said(), "field": error.field } })
 }
@@ -441,8 +485,138 @@ fn cell<'a>(value: &'a Value, key: &str) -> Result<&'a str, ApiError> {
     }
 }
 
+/// Готовит строки, ни одна из которых не ссылается на другую: чтения — одним запросом на все. Отказ самой базы (символ NUL в
+/// названии, столкновение) не говорит, чья это ячейка: тогда строки готовятся по одной, каждая в своей точке сохранения. Ошибка
+/// строки — в ответе, `Err` — отказ всему импорту.
+async fn prepare_rows(
+    conn: &mut PgConnection,
+    ctx: &mut Context<'_>,
+    rows: &[Map<String, Value>],
+    collided: &mut bool,
+) -> Result<Vec<Result<Prepared, ApiError>>, ApiError> {
+    if rows.len() > 1 {
+        sqlx::query("SAVEPOINT import_row").execute(&mut *conn).await?;
+        let together = prepare_together(conn, ctx, rows).await;
+        ctx.cells = Cells::default();
+        if together.is_err() {
+            sqlx::query("ROLLBACK TO SAVEPOINT import_row").execute(&mut *conn).await?;
+        }
+        sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *conn).await?;
+        if let Ok(prepared) = together {
+            return Ok(prepared);
+        }
+    }
+    let mut prepared = Vec::with_capacity(rows.len());
+    for row in rows {
+        sqlx::query("SAVEPOINT import_row").execute(&mut *conn).await?;
+        let result = prepare_row(conn, ctx, row).await;
+        if let Err(error) = &result {
+            if error.status.is_server_error() {
+                return Err(error.clone());
+            }
+            count_collision(collided, error)?;
+            sqlx::query("ROLLBACK TO SAVEPOINT import_row").execute(&mut *conn).await?;
+        }
+        sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *conn).await?;
+        prepared.push(result);
+    }
+    Ok(prepared)
+}
+
+/// `Err` — отказала база: строки надо готовить по одной.
+async fn prepare_together(
+    conn: &mut PgConnection,
+    ctx: &mut Context<'_>,
+    rows: &[Map<String, Value>],
+) -> Result<Vec<Result<Prepared, ApiError>>, ApiError> {
+    read_cells(conn, ctx, rows).await?;
+    let mut found = Vec::with_capacity(rows.len());
+    for row in rows {
+        found.push(own(read_row(conn, ctx, row).await)?);
+    }
+    if let Some(key) = ctx.key.clone() {
+        let texts: Vec<Option<String>> = found.iter().map(|row| row.as_ref().ok()?.values.get(&key).map(key_text)).collect();
+        let sent: Vec<&str> = texts.iter().flatten().map(String::as_str).collect();
+        if !sent.is_empty() {
+            let field = by_key::key_field(ctx.access, ctx.obj, &key)?;
+            let holders = by_key::holders(conn, ctx.access, ctx.obj, field, &sent).await?;
+            for (row, text) in found.iter_mut().zip(&texts) {
+                let (Ok(parsed), Some(text)) = (&mut *row, text) else { continue };
+                match by_key::found(ctx.access, ctx.obj, field, holders.get(text)) {
+                    Ok(id) => parsed.matched(id, &key),
+                    Err(error) => *row = Err(error),
+                }
+            }
+        }
+    }
+    // Строка, которой уже отказано, запись не держит и не ждёт.
+    let ids: Vec<&str> = found
+        .iter()
+        .filter_map(|row| row.as_ref().ok()?.id.as_deref())
+        .filter(|id| is_record_id(id))
+        .collect();
+    let mut known = Known::default();
+    if !ids.is_empty() && ctx.access.can(&ctx.obj.name, Action::Edit) {
+        known.read_records(conn, ctx.access, ctx.obj, &ids, Action::Edit, false).await?;
+    }
+    let mut prepared = Vec::with_capacity(rows.len());
+    for row in found {
+        prepared.push(match row {
+            Ok(row) => own(finish_row(conn, ctx, row, &known).await)?,
+            Err(error) => Err(error),
+        });
+    }
+    Ok(prepared)
+}
+
+/// Отказ, который дал сам сервер, — дело строки; отказ базы оборвал и остальные.
+fn own<T>(result: Result<T, ApiError>) -> Result<Result<T, ApiError>, ApiError> {
+    match result {
+        Err(error) if error.from_base => Err(error),
+        result => Ok(result),
+    }
+}
+
+/// Строка, чьи ячейки стали значениями.
+struct Row {
+    /// Запись, которую строка меняет; `None` — создаёт новую.
+    id: Option<String>,
+    values: Map<String, Value>,
+    /// Поле, по которому запись нашли (`id` или ключ): к нему относится ответ «записи нет».
+    matched_by: String,
+}
+
+impl Row {
+    /// Запись нашлась по ключу. Сам ключ не пишется: регистр и пробелы из файла не меняют хранимое значение.
+    fn matched(&mut self, id: Option<String>, key: &str) {
+        if id.is_some() {
+            self.values.remove(key);
+            self.matched_by = key.to_string();
+        }
+        self.id = id;
+    }
+}
+
+/// Значение ключа из строки — текстом.
+fn key_text(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_string)
+}
+
 /// Приводит ячейки строки к значениям и находит её запись; ошибка — ошибка строки до сохранения.
 async fn prepare_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<String, Value>) -> Result<Prepared, ApiError> {
+    let mut row = read_row(conn, ctx, row).await?;
+    // Пустой ключ, как и пустой Id, — новая запись.
+    if let Some(key) = ctx.key.clone()
+        && let Some(text) = row.values.get(&key).map(key_text)
+    {
+        let field = by_key::key_field(ctx.access, ctx.obj, &key)?;
+        row.matched(by_key::find(conn, ctx.access, ctx.obj, field, &text).await?, &key);
+    }
+    finish_row(conn, ctx, row, &Known::default()).await
+}
+
+/// Приводит ячейки строки к значениям.
+async fn read_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<String, Value>) -> Result<Row, ApiError> {
     let id = match (ctx.mode, row.get("id")) {
         (Mode::Upsert, Some(value)) => Some(cell(value, "id")?.trim()).filter(|id| !id.is_empty()),
         _ => None,
@@ -460,50 +634,30 @@ async fn prepare_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<S
             values.insert(key.clone(), value);
         }
     }
-
-    if let Some(key) = ctx.key.clone() {
-        // Пустой ключ, как и пустой Id, — новая запись.
-        let Some(value) = values.get(&key).cloned() else { return create_row(ctx, values) };
-        let field = by_key::key_field(ctx.access, ctx.obj, &key)?;
-        let text = value.as_str().map_or_else(|| value.to_string(), str::to_string);
-        let Some(id) = by_key::find(conn, ctx.access, ctx.obj, field, &text).await? else { return create_row(ctx, values) };
-        // Ключ не пишется: регистр и пробелы из файла не меняют хранимое значение.
-        values.remove(&key);
-        return update_row(conn, ctx, &id, values, &key).await;
+    if let Some(id) = id.filter(|id| !is_record_id(id)) {
+        return Err(ApiError::not_found(format!("record \"{id}\" not found")).with_field("id"));
     }
-    match id {
-        Some(id) => {
-            if !is_record_id(id) {
-                return Err(ApiError::not_found(format!("record \"{id}\" not found")).with_field("id"));
-            }
-            update_row(conn, ctx, id, values, "id").await
-        }
-        None => create_row(ctx, values),
-    }
+    Ok(Row { id: id.map(str::to_string), values, matched_by: "id".to_string() })
 }
 
-/// Правка записи `id` значениями строки; `matched_by` — поле, по которому её нашли
-/// (`id` или ключ): к нему относится ответ «записи нет».
-async fn update_row(
-    conn: &mut PgConnection,
-    ctx: &mut Context<'_>,
-    id: &str,
-    values: Map<String, Value>,
-    matched_by: &str,
-) -> Result<Prepared, ApiError> {
+/// Сверяет строку с записью, которую она меняет; `known` — записи, прочитанные набором.
+async fn finish_row(conn: &mut PgConnection, ctx: &Context<'_>, row: Row, known: &Known) -> Result<Prepared, ApiError> {
+    let Row { id, values, matched_by } = row;
+    let Some(id) = id else { return create_row(ctx, values) };
     let (obj, access) = (ctx.obj, ctx.access);
     let body = Value::Object(values);
-    check_own_user(ctx.user, obj, id, Some(&body))?;
+    check_own_user(ctx.user, obj, &id, Some(&body))?;
     // Записи нет или её не видно — это про колонку, по которой её искали.
-    require_record(conn, access, obj, id, Action::Edit, false)
+    known
+        .require(conn, access, obj, &id, Action::Edit)
         .await
         .map_err(|e| if e.status == StatusCode::NOT_FOUND { e.with_field(matched_by) } else { e })?;
     if body.as_object().is_some_and(Map::is_empty) {
         return Ok(Prepared::Done(json!({ "id": id, "action": "unchanged" })));
     }
-    let current = raw_record(conn, obj, id).await?.unwrap_or(Value::Null);
+    let current = known.current(conn, obj, &id).await?.unwrap_or(Value::Null);
     check_dependencies(ctx, &body, Some(&current))?;
-    Ok(Prepared::Save(Entry { id: Some(id.to_string()), body }))
+    Ok(Prepared::Save(Entry { id: Some(id), body }))
 }
 
 fn create_row(ctx: &Context<'_>, values: Map<String, Value>) -> Result<Prepared, ApiError> {
@@ -540,11 +694,14 @@ async fn convert(conn: &mut PgConnection, ctx: &mut Context<'_>, key: &str, raw:
             let (local, zone) = parse_datetime(text)?;
             match zone {
                 Some(zone) => Ok(Value::String(format!("{local}{zone}"))),
-                None => Ok(sqlx::query_scalar("SELECT to_jsonb(($1::timestamp AT TIME ZONE $2))")
-                    .bind(&local)
-                    .bind(&ctx.time_zone)
-                    .fetch_one(conn)
-                    .await?),
+                None => match ctx.cells.moments.get(&local) {
+                    Some(moment) => Ok(moment.clone()),
+                    None => Ok(sqlx::query_scalar("SELECT to_jsonb(($1::timestamp AT TIME ZONE $2))")
+                        .bind(&local)
+                        .bind(&ctx.time_zone)
+                        .fetch_one(conn)
+                        .await?),
+                },
             }
         }
         "picklist" => picklist_value(&ctx.obj.name, field, text).map(Value::String),
@@ -817,14 +974,12 @@ async fn resolve_reference(
     text: &str,
 ) -> Result<String, ApiError> {
     if is_record_id(text) {
-        // Невидимая запись и запись в корзине — как несуществующие: ответ не выдаёт, что они есть.
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM crm.{} t WHERE t.id = $1 AND NOT t.is_deleted AND {})",
-            quote_ident(target),
-            ctx.access.row_condition(target, Action::Read)
-        );
-        let exists: bool = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(text).fetch_one(&mut *conn).await?;
-        if exists {
+        let cell = (target.to_string(), text.to_string());
+        let seen = match ctx.cells.ids.get(&cell) {
+            Some(seen) => *seen,
+            None => visible_ids(conn, ctx.access, target, &[text]).await?.contains(text),
+        };
+        if seen {
             // Можно ли менять главную запись master-detail, проверит сохранение.
             return Ok(text.to_string());
         }
@@ -833,80 +988,143 @@ async fn resolve_reference(
     if let Some(id) = ctx.names.get(&key) {
         return Ok(id.clone());
     }
-    let label = ctx.access.label(target).to_string();
-
-    // Целочисленный ключ — только если текст — целое число; параметры — по порядку:
-    // текст, затем число (неиспользованный параметр база не примет).
-    let number = parse_integer(text).ok();
-    let keys: Vec<(String, String)> = target_keys(conn, ctx, target)
-        .await?
-        .into_iter()
-        .filter(|(_, field_type)| field_type == "text" || number.is_some())
-        .collect();
-    let mut binds: Vec<String> = Vec::new();
-    if keys.iter().any(|(_, t)| t == "text") {
-        binds.push(text.to_string());
-    }
-    if let Some(number) = number.filter(|_| keys.iter().any(|(_, t)| t != "text")) {
-        binds.push(number.to_string());
-    }
-    let matches: Vec<String> = keys
-        .iter()
-        .map(|(column, field_type)| {
-            let n = if field_type == "text" { 1 } else { binds.len() };
-            by_key::key_matches(column, field_type, n)
-        })
-        .collect();
-    if !matches.is_empty() {
+    let cell = (target.to_string(), text.to_string());
+    let named = match ctx.cells.named.get(&cell) {
+        Some(named) => named.clone(),
+        None => named(conn, ctx, target, &[text]).await?.remove(text).unwrap_or_default(),
+    };
+    let label = ctx.access.label(target);
+    let id = match (named.by_key, named.by_name) {
         // У каждого ключа не больше одной записи; разные ключи могут найти разные.
-        let sql = format!(
-            "SELECT DISTINCT t.id::text FROM crm.{} t
-              WHERE NOT t.is_deleted AND ({}) AND {}
-              LIMIT 2",
-            quote_ident(target),
-            matches.join(" OR "),
-            ctx.access.condition(target, Action::Read)
-        );
-        let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
-        for value in &binds {
-            query = query.bind(value);
-        }
-        let found: Vec<String> = query.fetch_all(&mut *conn).await?;
-        match &found[..] {
-            [id] => {
-                ctx.names.insert(key, id.clone());
-                return Ok(id.clone());
-            }
-            [] => {}
-            _ => {
-                return Err(ApiError::bad_request(
-                    "ambiguous_reference",
-                    format!("\"{text}\" matches several {label} records by different keys; use the Id"),
-                ));
-            }
-        }
-    }
-
-    let by_login = if target == USER_OBJECT { " OR lower(t.username) = lower($1)" } else { "" };
-    let sql = format!(
-        "SELECT t.id::text FROM crm.{} t
-          WHERE NOT t.is_deleted AND (lower(t.name) = lower($1){by_login}) AND {}
-          ORDER BY t.id LIMIT 2",
-        quote_ident(target),
-        ctx.access.condition(target, Action::Read)
-    );
-    let found: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(text).fetch_all(&mut *conn).await?;
-    match &found[..] {
-        [id] => {
-            ctx.names.insert(key, id.clone());
-            Ok(id.clone())
-        }
-        [] => Err(ApiError::bad_request("invalid_reference", format!("no {label} named \"{text}\""))),
-        _ => Err(ApiError::bad_request(
+        (Matches::Several, _) => Err(ApiError::bad_request(
+            "ambiguous_reference",
+            format!("\"{text}\" matches several {label} records by different keys; use the Id"),
+        )),
+        (Matches::One(id), _) | (Matches::None, Matches::One(id)) => Ok(id),
+        (Matches::None, Matches::None) => Err(ApiError::bad_request("invalid_reference", format!("no {label} named \"{text}\""))),
+        (Matches::None, Matches::Several) => Err(ApiError::bad_request(
             "ambiguous_reference",
             format!("several {label} records are named \"{text}\"; use the Id"),
         )),
+    }?;
+    ctx.names.insert(key, id.clone());
+    Ok(id)
+}
+
+/// Какие из этих записей пользователь видит. Невидимая запись и запись в корзине — как несуществующие: ответ не выдаёт, что они есть.
+async fn visible_ids(conn: &mut PgConnection, access: &Access, target: &str, ids: &[&str]) -> Result<HashSet<String>, ApiError> {
+    let sql = format!(
+        "SELECT t.id::text FROM crm.{} t WHERE t.id = ANY ($1) AND NOT t.is_deleted AND {}",
+        quote_ident(target),
+        access.row_condition(target, Action::Read)
+    );
+    let seen: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(conn).await?;
+    Ok(seen.into_iter().collect())
+}
+
+/// Видимые записи `target`, которые называют эти тексты: по ключам, а у кого ключ не нашёлся — по названию. Текста, который ничего
+/// не назвал, в ответе нет.
+async fn named(
+    conn: &mut PgConnection,
+    ctx: &mut Context<'_>,
+    target: &str,
+    texts: &[&str],
+) -> Result<HashMap<String, Named>, ApiError> {
+    let keys = target_keys(conn, ctx, target).await?;
+    let condition = ctx.access.condition(target, Action::Read);
+    let mut found: HashMap<String, Named> = HashMap::new();
+    if !keys.is_empty() {
+        let same: Vec<String> = keys
+            .iter()
+            .map(|(column, field_type)| {
+                key_equals(field_type, &format!("t.{}", quote_ident(column)), if field_type == "text" { "sent.value" } else { "sent.number" })
+            })
+            .collect();
+        for (text, matches) in called(conn, target, &condition, &same, texts).await? {
+            found.entry(text).or_default().by_key = matches;
+        }
     }
+    let left: Vec<&str> = texts.iter().copied().filter(|text| !found.contains_key(*text)).collect();
+    if !left.is_empty() {
+        let mut same = vec!["lower(t.name) = lower(sent.value)".to_string()];
+        if target == USER_OBJECT {
+            same.push("lower(t.username) = lower(sent.value)".to_string());
+        }
+        for (text, matches) in called(conn, target, &condition, &same, &left).await? {
+            found.entry(text).or_default().by_name = matches;
+        }
+    }
+    Ok(found)
+}
+
+/// Записи, у которых с текстом `sent.value` (целым числом — `sent.number`) совпало хоть одно из `same`. Каждое совпадение ищется
+/// отдельно — по своему индексу; из совпавших хватает двух, чтобы узнать, что запись не одна.
+async fn called(
+    conn: &mut PgConnection,
+    target: &str,
+    condition: &str,
+    same: &[String],
+    texts: &[&str],
+) -> Result<Vec<(String, Matches)>, ApiError> {
+    let parts: Vec<String> = same
+        .iter()
+        .map(|same| {
+            format!(
+                "SELECT sent.value, t.id::text AS id FROM sent JOIN crm.{} t ON {same} WHERE NOT t.is_deleted AND {condition}",
+                quote_ident(target)
+            )
+        })
+        .collect();
+    let sql = format!(
+        "WITH sent AS MATERIALIZED (SELECT * FROM unnest($1::text[], $2::bigint[]) AS u (value, number))
+         SELECT value, min(id), max(id) FROM ({}) f GROUP BY value",
+        parts.join(" UNION ALL ")
+    );
+    // Целочисленный ключ участвует, только если текст — целое число.
+    let numbers: Vec<Option<i64>> = texts.iter().map(|text| parse_integer(text).ok()).collect();
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(texts).bind(numbers).fetch_all(conn).await?;
+    Ok(rows.into_iter().map(|(text, first, last)| (text, if first == last { Matches::One(first) } else { Matches::Several })).collect())
+}
+
+/// Читает набором то, что понадобится ячейкам этих строк: записи по Id и названиям, даты со временем без пояса.
+async fn read_cells(conn: &mut PgConnection, ctx: &mut Context<'_>, rows: &[Map<String, Value>]) -> Result<(), ApiError> {
+    let (mut texts, mut moments): (BTreeMap<String, BTreeSet<&str>>, BTreeSet<String>) = Default::default();
+    for (name, value) in rows.iter().flatten() {
+        let Some(field) = ctx.fields.get(name) else { continue };
+        let text = unescape_formula(value.as_str().unwrap_or_default().trim());
+        match (field.field_type.as_str(), &field.references) {
+            ("lookup" | "masterdetail", Some(target)) if !text.is_empty() => {
+                texts.entry(target.clone()).or_default().insert(text);
+            }
+            ("datetime", _) => moments.extend(parse_datetime(text).ok().filter(|(_, zone)| zone.is_none()).map(|(local, _)| local)),
+            _ => {}
+        }
+    }
+    let mut cells = Cells::default();
+    for (target, texts) in texts {
+        let ids: Vec<&str> = texts.iter().copied().filter(|text| is_record_id(text)).collect();
+        let seen = if ids.is_empty() { HashSet::new() } else { visible_ids(conn, ctx.access, &target, &ids).await? };
+        cells.ids.extend(ids.iter().map(|id| ((target.clone(), id.to_string()), seen.contains(*id))));
+        let is_known = |text: &str| seen.contains(text) || ctx.names.contains_key(&(target.clone(), text.to_lowercase()));
+        let left: Vec<&str> = texts.into_iter().filter(|text| !is_known(text)).collect();
+        if !left.is_empty() {
+            let mut found = named(conn, ctx, &target, &left).await?;
+            cells.named.extend(left.iter().map(|text| ((target.clone(), text.to_string()), found.remove(*text).unwrap_or_default())));
+        }
+    }
+    if !moments.is_empty() {
+        let locals: Vec<String> = moments.into_iter().collect();
+        let found: Vec<(String, Value)> =
+            sqlx::query_as("SELECT x, to_jsonb((x::timestamp AT TIME ZONE $2)) FROM unnest($1::text[]) x")
+                .bind(&locals)
+                .bind(&ctx.time_zone)
+                .fetch_all(conn)
+                .await?;
+        cells.moments.extend(found);
+    }
+    ctx.cells = cells;
+    Ok(())
 }
 
 #[cfg(test)]

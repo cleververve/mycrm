@@ -42,9 +42,10 @@ use crate::filter::Moment;
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 use crate::picklists::Picklists;
 use crate::records::{
-    check_own_user, check_references, check_role_unused, key_equals, raw_record, record_not_found, require_record, writable_columns,
+    check_known_references, check_own_user, check_role_unused, key_equals, record_not_found, writable_columns,
 };
 use crate::rules::{self, ClientTimeZone, Saved};
+use crate::sets::Known;
 use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
 use crate::quotes::LinePrice;
@@ -303,10 +304,11 @@ impl From<sqlx::Error> for Halt {
     }
 }
 
-/// Оборвана ли транзакция ошибкой базы: в оборванной не выполнится ничего до отката. Отказ по
-/// правам или данным, который дал сам сервер, её не трогает.
-async fn is_aborted(conn: &mut PgConnection) -> bool {
-    sqlx::query("SELECT 1").execute(conn).await.is_err()
+/// Оборвала ли ошибка транзакцию: в оборванной не выполнится ничего до отката. Отказ по
+/// правам или данным, который дал сам сервер, её не трогает, а после отказа базы её мог спасти
+/// откат к точке сохранения.
+async fn is_aborted(conn: &mut PgConnection, error: &ApiError) -> bool {
+    error.from_base && sqlx::query("SELECT 1").execute(conn).await.is_err()
 }
 
 /// Запись не проверена, потому что истекло время запроса: пачка останавливается, а не ждёт
@@ -580,9 +582,14 @@ impl Attempt<'_, '_> {
         picklists: Option<&ClosedPicklists>,
     ) -> Result<Vec<(usize, Result<Item, ApiError>)>, Halt> {
         let mut prepared = Vec::with_capacity(indices.len());
+        let known = match self.learn(conn, obj, entries, indices).await? {
+            Ok(known) => known,
+            Err(error) if self.all_or_none => return Ok(vec![(indices[0], Err(error))]),
+            Err(error) => return Err(Halt::Limit(error)),
+        };
         if self.all_or_none {
             for &index in indices {
-                let item = self.prepare(conn, obj, index, &entries[index], picklists).await;
+                let item = self.prepare(conn, obj, index, &entries[index], picklists, &known).await;
                 let failed = item.is_err();
                 prepared.push((index, item));
                 if failed {
@@ -594,8 +601,11 @@ impl Attempt<'_, '_> {
         let mut savepoint = conn.begin().await?;
         let mut aborted = false;
         for &index in indices {
-            let item = self.prepare(&mut savepoint, obj, index, &entries[index], picklists).await;
-            aborted = item.is_err() && is_aborted(&mut savepoint).await;
+            let item = self.prepare(&mut savepoint, obj, index, &entries[index], picklists, &known).await;
+            aborted = match &item {
+                Err(error) => is_aborted(&mut savepoint, error).await,
+                Ok(_) => false,
+            };
             if aborted {
                 out_of_time(&item)?;
                 break;
@@ -610,7 +620,7 @@ impl Attempt<'_, '_> {
         prepared.clear();
         for &index in indices {
             let mut savepoint = conn.begin().await?;
-            let item = self.prepare(&mut savepoint, obj, index, &entries[index], picklists).await;
+            let item = self.prepare(&mut savepoint, obj, index, &entries[index], picklists, &known).await;
             if item.is_ok() {
                 savepoint.commit().await?;
             } else {
@@ -620,6 +630,55 @@ impl Attempt<'_, '_> {
             prepared.push((index, item));
         }
         Ok(prepared)
+    }
+
+    /// Записи группы с правами на них и записи за их ссылками — одним запросом каждые. Читается заново для каждой
+    /// группы: созданное первой меняют её триггеры. Пока идёт этап 1, никто ничего не пишет, и набор не стареет.
+    ///
+    /// Не прочлось — набор пуст, и отказ получит та запись, чей построчный запрос упадёт. Внутреннее `Err` — истекло время:
+    /// ждать тот же срок на каждой записи незачем.
+    async fn learn(
+        &self,
+        conn: &mut PgConnection,
+        obj: &ObjectMeta,
+        entries: &[Entry],
+        indices: &[usize],
+    ) -> Result<Result<Known, ApiError>, Halt> {
+        // Одну запись построчные запросы проверяют не дороже. Конвертация и согласование прав не проверяют.
+        if indices.len() < 2 || self.options.conversion || self.options.approval.is_some() {
+            return Ok(Ok(Known::default()));
+        }
+        let mut savepoint = conn.begin().await?;
+        match self.read(&mut savepoint, obj, entries, indices).await {
+            Ok(known) => {
+                savepoint.commit().await?;
+                Ok(Ok(known))
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                Ok(if error.code == "trigger_limit" { Err(error) } else { Ok(Known::default()) })
+            }
+        }
+    }
+
+    async fn read(&self, conn: &mut PgConnection, obj: &ObjectMeta, entries: &[Entry], indices: &[usize]) -> Result<Known, ApiError> {
+        let access = self.options.access;
+        let mut known = Known::default();
+        let ids: Vec<&str> = indices.iter().filter_map(|&i| entries[i].id.as_deref()).collect();
+        if ids.is_empty() {
+            if access.can(&obj.name, Action::Create) {
+                known.read_references(conn, access, obj, indices.iter().map(|&i| (&entries[i].body, None))).await?;
+            }
+            return Ok(known);
+        }
+        if self.options.deleting {
+            known.read_records(conn, access, obj, &ids, Action::Delete, false).await?;
+            return Ok(known);
+        }
+        let owners = indices.iter().any(|&i| entries[i].body.get("owner_id").is_some());
+        known.read_records(conn, access, obj, &ids, Action::Edit, owners).await?;
+        known.read_references_of(conn, access, obj, indices.iter().map(|&i| &entries[i])).await?;
+        Ok(known)
     }
 
     /// Этап 1: права на объект и запись, поля (и права на них — по телу, которое
@@ -632,6 +691,7 @@ impl Attempt<'_, '_> {
         index: usize,
         entry: &Entry,
         picklists: Option<&ClosedPicklists>,
+        known: &Known,
     ) -> Result<Item, ApiError> {
         let access = self.options.access;
         let mut body = entry.body.clone();
@@ -652,7 +712,7 @@ impl Attempt<'_, '_> {
             }
             writable_columns(obj, Some((access, Saving::New)), &sent)?;
             let sent_quantity = if typed { bundles::check_sent(conn, None, &body).await? } else { None };
-            check_references(conn, access, obj, &sent, None).await?;
+            check_known_references(conn, access, obj, &sent, None, known).await?;
             // После проверки: умолчание не считается присланным пользователем.
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);
@@ -664,9 +724,9 @@ impl Attempt<'_, '_> {
             if let Some(user) = self.options.user {
                 check_own_user(user, obj, id, None)?;
             }
-            require_record(conn, access, obj, id, Action::Delete, false).await?;
+            known.require(conn, access, obj, id, Action::Delete).await?;
             check_role_unused(conn, obj, id).await?;
-            let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+            let current = known.current(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
             return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, sent_quantity: None, cleared: None });
         }
         if let Some(step) = self.options.approval {
@@ -676,12 +736,12 @@ impl Attempt<'_, '_> {
             if let Some(user) = self.options.user {
                 check_own_user(user, obj, id, Some(&body))?;
             }
-            require_record(conn, access, obj, id, Action::Edit, false).await?;
+            known.require(conn, access, obj, id, Action::Edit).await?;
             if writable_columns(obj, Some((access, Saving::Existing)), &body)?.is_empty() {
                 return Err(ApiError::bad_request("invalid_body", "no fields to update"));
             }
         }
-        let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+        let current = known.current(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
         if let Some(seen) = &seen {
             check_seen(conn, obj, seen, &body, &current).await?;
         }
@@ -691,9 +751,9 @@ impl Attempt<'_, '_> {
         }
         let cleared = if line { attributes::leave_behind(conn, &current, &mut body).await? } else { None };
         if !self.options.conversion {
-            check_owner_change(conn, access, obj, id, &body, &current).await?;
+            check_owner_change(conn, access, obj, id, &body, &current, known).await?;
             check_visibility_change(access, obj, &body, &current)?;
-            check_references(conn, access, obj, &body, Some(&current)).await?;
+            check_known_references(conn, access, obj, &body, Some(&current), known).await?;
         }
         Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, sent_quantity, cleared })
     }
@@ -734,15 +794,21 @@ impl Attempt<'_, '_> {
         for ((item, subject), original) in kept.into_iter().zip(subjects).zip(originals) {
             match subject.error {
                 Some(error) => self.fail(item.index, error, Stage::Early)?,
-                None => survivors.push((item, changed_fields(obj, &original, &subject.record))),
+                None => survivors.push((item, Value::Object(changed_fields(obj, &original, &subject.record)))),
             }
         }
         self.check(run)?;
+        // Проверка ссылок, поставленных триггерами, идёт без точки сохранения.
+        let mut known = Known::default();
+        if survivors.iter().filter(|(_, changes)| !is_empty(changes)).count() > 1 {
+            let system = run.system_access(conn).await?;
+            let bodies = survivors.iter().map(|(_, changes)| (changes, None));
+            known.read_references(conn, &system, obj, bodies).await?;
+        }
         for (item, changes) in survivors {
-            match add_changes(conn, run, obj, &item.body, changes).await {
+            match add_changes(conn, run, obj, &item.body, changes, &known).await {
                 Ok(body) => items.push(Item { body, ..item }),
-                // Проверка ссылок, поставленных триггерами, идёт без точки сохранения.
-                Err(error) if is_aborted(conn).await => return Err(error.into()),
+                Err(error) if is_aborted(conn, &error).await => return Err(error.into()),
                 Err(error) => self.fail(item.index, error, Stage::Early)?,
             }
         }
@@ -1344,7 +1410,7 @@ fn quote_of(obj: &ObjectMeta, item: &Item, id: &str) -> Option<String> {
 
 /// Владельца записи меняет только тот, кто меняет её и без ручного доступа: иначе
 /// получатель с уровнем `edit` забрал бы запись себе (`docs/record-sharing.md`). Тот
-/// же владелец в теле — не смена. Строка записи уже заблокирована (`require_record`).
+/// же владелец в теле — не смена. Строка записи уже заблокирована ([`Known::require`]).
 async fn check_owner_change(
     conn: &mut PgConnection,
     access: &Access,
@@ -1352,15 +1418,20 @@ async fn check_owner_change(
     id: &str,
     body: &Value,
     current: &Value,
+    known: &Known,
 ) -> Result<(), ApiError> {
     let Some(owner) = body.get("owner_id") else { return Ok(()) };
     if current.get("owner_id") == Some(owner) {
         return Ok(());
     }
-    let own = access.own_condition(&obj.name, Action::Edit);
-    let sql = format!("SELECT {} FROM {} t WHERE t.id = $1", Access::flag(&own), obj.table());
-    let allowed: Option<bool> =
-        sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(conn).await?;
+    let allowed = match known.record(id).flatten().and_then(|found| found.own) {
+        Some(own) => Some(own),
+        None => {
+            let own = access.own_condition(&obj.name, Action::Edit);
+            let sql = format!("SELECT {} FROM {} t WHERE t.id = $1", Access::flag(&own), obj.table());
+            sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(conn).await?
+        }
+    };
     if allowed == Some(true) {
         return Ok(());
     }
@@ -1627,6 +1698,10 @@ fn changed_fields(obj: &ObjectMeta, before: &Value, after: &Value) -> Map<String
         .collect()
 }
 
+fn is_empty(changes: &Value) -> bool {
+    changes.as_object().is_none_or(Map::is_empty)
+}
+
 /// Добавляет к значениям записи то, что поставили триггеры. Ссылки проверяются: они
 /// должны вести на существующие записи.
 async fn add_changes(
@@ -1634,14 +1709,14 @@ async fn add_changes(
     run: &mut Run,
     obj: &ObjectMeta,
     body: &Value,
-    changes: Map<String, Value>,
+    changes: Value,
+    known: &Known,
 ) -> Result<Value, ApiError> {
-    if changes.is_empty() {
+    if is_empty(&changes) {
         return Ok(body.clone());
     }
-    let changes = Value::Object(changes);
     let system = run.system_access(conn).await?;
-    check_references(conn, &system, obj, &changes, None).await?;
+    check_known_references(conn, &system, obj, &changes, None, known).await?;
     let mut body = body.clone();
     if let (Some(body), Value::Object(changes)) = (body.as_object_mut(), changes) {
         body.extend(changes);

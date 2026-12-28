@@ -71,6 +71,7 @@ pub mod rules;
 pub mod script;
 pub mod search;
 pub mod seats;
+mod sets;
 pub mod shares;
 pub mod source;
 pub mod subscriptions;

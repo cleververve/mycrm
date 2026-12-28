@@ -30,6 +30,8 @@ pub struct ApiError {
     pub foreign: Option<String>,
     /// Строка кода, на которой споткнулся разбор (`invalid_script`); в ответе — `line`.
     pub line: Option<usize>,
+    /// Отказала база, а не сам сервер: транзакция могла оборваться. В ответ API не попадает.
+    pub from_base: bool,
 }
 
 /// Одна из нескольких ошибок: сообщение и поле, к которому оно относится.
@@ -56,14 +58,14 @@ impl FieldError {
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None, authored: false, foreign: None, line: None }
+        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None, authored: false, foreign: None, line: None, from_base: false }
     }
 
     /// Несколько ошибок разом: `message` — все сообщения через `; `, `field` — поле первой.
     pub fn several(code: &'static str, errors: Vec<FieldError>) -> Self {
         let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
         let field = errors.first().and_then(|e| e.field.clone());
-        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors, index: None, authored: false, foreign: None, line: None }
+        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors, index: None, authored: false, foreign: None, line: None, from_base: false }
     }
 
     /// Та же ошибка без полей: они относятся не к той форме, что её покажет.
@@ -210,6 +212,12 @@ where
 /// всё остальное — 500 с записью в журнал.
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
+        Self { from_base: true, ..Self::of_base(err) }
+    }
+}
+
+impl ApiError {
+    fn of_base(err: sqlx::Error) -> Self {
         if let sqlx::Error::Database(db) = &err {
             let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
             let message = db.message().to_string();
