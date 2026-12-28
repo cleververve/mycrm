@@ -25,7 +25,7 @@
     `SUBSTITUTE`, `LPAD`, `RPAD`;
   - даты — `TODAY`, `NOW`, `DATE`, `DATEVALUE`, `ADDMONTHS`, `YEAR`, `MONTH`, `DAY`, `WEEKDAY` (воскресенье — 1);
   - подписка — `ASOFTODAY(quantity)`, `(unit_price)` или `(period_total)`: значение, которое действует сегодня, без изменений с будущего дня; подписка не
-    действует — пусто (`docs/subscriptions.md`). Только в формулах самой подписки; из других объектов — `subscription_id.quantity_today`.
+    действует — пусто (`docs/subscriptions.md`). Только в формулах самой подписки; из других объектов — `subscription_id.quantity_today`, об этом говорит и отказ.
 - Типы проверяются при сохранении: число с текстом сложить нельзя (`TEXT`, `VALUE` переводят). Ссылка, пиклист и
   Id — текст (значение пиклиста, а не подпись). Мульти-пиклист — только в `INCLUDES` и `ISBLANK`.
 - Результат: `text`, `decimal` (знаки после запятой — `scale`, 0–18), `checkbox`, `date`, `datetime`. Тип
@@ -65,7 +65,7 @@
 - `POST /api/objects/{object}/fields`:
   `{"name", "label", "type": "formula", "scale": 2, "formula": {"expression": "…", "result": "decimal"}}`; ключи `access`
   и `on_form` — как у других полей (`docs/field-wizard.md`). В описании `type` поля — тип результата.
-- `PATCH /api/objects/{object}/fields/{field}` — `formula` (новый текст), `scale`, `label`. Формулы, которые
+- `PATCH /api/objects/{object}/fields/{field}` — `formula` (новый текст), `scale`, `label`; у стандартной формулы — только `label`: другой текст или `scale` — отказ. Формулы, которые
   читают эту, пересобираются тут же; если новая им не подходит, отказ целиком.
 - `POST /api/objects/{object}/formula-check` `{"expression", "result", "scale", "field"}` — проверка без сохранения;
   `field` — имя поля, чью формулу правят. Ответ —

@@ -473,6 +473,13 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
     return subscriptionsUrl(String(record.account_id), record.id);
   })();
 
+  // Историю подписки читают один раз: для строки над формой и для таблицы под ней.
+  const changes = useAsync(
+    async (signal) => (object === SUBSCRIPTION_OBJECT && record ? api.subscriptionChanges(record.id, signal) : null),
+    [object, record?.id, record?.version],
+  );
+  const later = object === SUBSCRIPTION_OBJECT && record && changes.data ? laterText(record, changes.data, today()) : null;
+
   const title = record ? record.name : t('New {object}', { object: describe.label });
   // Ошибку конкретного поля показываем под ним, остальное — над формой.
   const shownErrors = formErrors(
@@ -757,9 +764,9 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
                 {expiredNotice(record)}
               </p>
             )}
-            {object === SUBSCRIPTION_OBJECT && laterText(record, today()) !== null && (
+            {later !== null && (
               <p className="notice" role="status">
-                {laterText(record, today())}
+                {later}
               </p>
             )}
             {sharing && canShare && (
@@ -825,7 +832,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
             {object === SUBSCRIPTION_OBJECT && record.usage_type_id != null && objects.some((o) => o.name === USAGE_RECORD_OBJECT) && (
               <SubscriptionUsage id={record.id} account={record.account_id} currency={record.currency} version={record.last_modified_date} />
             )}
-            {object === SUBSCRIPTION_OBJECT && <SubscriptionChanges id={record.id} currency={record.currency} />}
+            {object === SUBSCRIPTION_OBJECT && <SubscriptionChanges changes={changes.data} error={changes.error} currency={record.currency} />}
             {object === ROLE_OBJECT && me?.is_admin && (
               <>
                 <RoleAssignments panel="role" recordId={record.id} />

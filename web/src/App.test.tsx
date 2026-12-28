@@ -470,7 +470,7 @@ describe('Apps', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/apps/A9'));
     expect(mocks.createApp).toHaveBeenCalledWith({ label: 'Desk', audience: 'admins', roles: [], tabs: tabs('/reports', 'lead') });
     // Меню перечитано.
-    expect(mocks.apps.mock.calls.length).toBeGreaterThan(read);
+    await waitFor(() => expect(mocks.apps.mock.calls.length).toBeGreaterThan(read));
   });
 
   it('keeps the chosen roles, asks before leaving and deletes', async () => {

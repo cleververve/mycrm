@@ -1,15 +1,13 @@
 import { Link } from 'react-router-dom';
 
-import { api } from '../api';
-import { useAsync } from '../hooks';
+import type { SubscriptionChange } from '../api';
 import { QUOTE_OBJECT, amount, money, quantityText } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { t } from '../lib/i18n';
 import { formatDate } from '../lib/fields';
 
-/** Какой подписка была после каждой принятой квоты. */
-export function SubscriptionChanges({ id, currency }: { id: string; currency: unknown }) {
-  const { data: changes, error } = useAsync((signal) => api.subscriptionChanges(id, signal), [id]);
+/** Какой подписка была после каждой принятой квоты; историю читает карточка: по ней же она говорит, что изменится. */
+export function SubscriptionChanges({ changes, error, currency }: { changes: SubscriptionChange[] | null; error: Error | null; currency: unknown }) {
   if (error) return <ErrorBanner error={error} />;
   if (!changes) return null;
   return (

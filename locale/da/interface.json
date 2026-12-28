@@ -2938,7 +2938,10 @@
  "{count, plural, one {# running action plan} other {# running action plans}}": "{count, plural, one {# igangværende handlingsplan} other {# igangværende handlingsplaner}}",
  "{count, plural, one {# translation} other {# translations}}": "{count, plural, one {# oversættelse} other {# oversættelser}}",
  "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# valideringsregel} other {# valideringsregler}}",
- "Quantity: {today} today, {later} from {date}.": "Antal: {today} i dag, {later} fra {date}.",
- "Net price: {today} today, {later} from {date}.": "Nettopris: {today} i dag, {later} fra {date}.",
- "Only for quantity, unit_price and period_total of a subscription: the value in effect today, without changes that start later. Empty if the subscription is not in effect.": "Kun til quantity, unit_price og period_total på et abonnement: den værdi, der gælder i dag, uden ændringer, der først starter senere. Tom, hvis abonnementet ikke gælder i dag."
+ "Only for quantity, unit_price and period_total of a subscription: the value in effect today, without changes that start later. Empty if the subscription is not in effect.": "Kun til quantity, unit_price og period_total på et abonnement: den værdi, der gælder i dag, uden ændringer, der først starter senere. Tom, hvis abonnementet ikke gælder i dag.",
+ "{value} today": "{value} i dag",
+ "{value} from {date}": "{value} fra {date}",
+ "Quantity: {list}.": "Antal: {list}.",
+ "Net price: {list}.": "Nettopris: {list}.",
+ "… and {count, plural, one {# more change} other {# more changes}}": "… og {count, plural, one {# ændring mere} other {# ændringer mere}}"
 }

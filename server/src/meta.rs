@@ -724,11 +724,13 @@ pub async fn update_field(
             can_require(&obj, "leave it optional and add a validation rule")?;
         }
     }
-    let is_formula: bool = sqlx::query_scalar("SELECT crm.is_formula($1::regclass, $2)")
-        .bind(obj.table())
-        .bind(name)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (is_formula, is_custom, current_scale): (bool, bool, Option<i32>) = sqlx::query_as(
+        "SELECT crm.is_formula(object_rel, column_name), is_custom, scale FROM crm.field WHERE object_rel = $1::regclass AND column_name = $2",
+    )
+    .bind(obj.table())
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
     let mut scale = body.scale;
     if is_formula {
         // Знаки после запятой у формулы меняются вместе с выражением, а не с колонкой.
@@ -743,8 +745,21 @@ pub async fn update_field(
             .fetch_optional(&mut *tx)
             .await?;
             let current = current.ok_or_else(|| ApiError::not_found(format!("field \"{name}\" not found")))?;
-            change_formula_scale(&mut tx, &obj, name, scale.take()).await?;
-            formula::save(&mut tx, &obj.name, name, body.formula.as_deref().unwrap_or(&current)).await?;
+            if is_custom {
+                change_formula_scale(&mut tx, &obj, name, scale.take()).await?;
+                formula::save(&mut tx, &obj.name, name, body.formula.as_deref().unwrap_or(&current)).await?;
+            } else {
+                // Прежнее значение, присланное вместе с подписью, — не правка.
+                let changed = if body.formula.as_ref().is_some_and(|f| *f != current) {
+                    Some("formula")
+                } else {
+                    (scale.is_some() && scale.take() != current_scale).then_some("scale")
+                };
+                if let Some(key) = changed {
+                    let message = "a standard formula cannot be changed, only its label: add a formula field of your own instead";
+                    return Err(ApiError::bad_request("validation_failed", message).with_field(key));
+                }
+            }
         }
     } else if body.formula.is_some() {
         return Err(ApiError::bad_request("validation_failed", "this field is not a formula").with_field("formula"));

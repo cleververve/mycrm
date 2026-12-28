@@ -13,7 +13,6 @@ const mocks = vi.hoisted(() => ({
   listRecords: vi.fn(),
   names: vi.fn(),
   quoteSubscriptions: vi.fn(),
-  subscriptionChanges: vi.fn(),
 }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
@@ -128,28 +127,84 @@ describe('subscriptions of an account', () => {
   });
 
   it('shows the history without the prices that are hidden from the user', async () => {
-    mocks.subscriptionChanges.mockResolvedValue([
+    const changes = [
       { version: 2, changed_on: '2027-08-08', quantity: '1200.50', unit_price: null, period_total: null, amount: null, quote_id: 'Q2', quote: 'Q-2' },
       { version: 1, changed_on: '2027-01-01', quantity: '9.00', unit_price: '900', period_total: '8100.00', amount: '8100.00', quote_id: null, quote: null },
-    ]);
-    const router = createMemoryRouter([{ path: '/', element: <SubscriptionChanges id="1" currency="EUR" /> }]);
+    ];
+    const router = createMemoryRouter([{ path: '/', element: <SubscriptionChanges changes={changes} error={null} currency="EUR" /> }]);
     render(<RouterProvider router={router} />);
     const rows = (await screen.findAllByRole('row')).slice(1).map((r) => [...r.querySelectorAll('td')].map((cell) => cell.textContent));
     expect(rows).toEqual([['8/8/2027', 'Q-2', '1,200.5', '', '', ''], ['1/1/2027', '', '9', '900.00', '8,100.00', '8,100.00 EUR']]);
   });
 
-  it('names the accepted change that has not started yet', () => {
-    const later = (extra = {}) => laterText(row('1', { status: 'Active', changed_on: '2027-03-01', quantity: 7, quantity_today: 1200, unit_price_today: 900, ...extra }) as never, '2027-02-28');
-    expect(later()).toBe('Quantity: 1,200 today, 7 from 3/1/2027.');
-    expect(later({ unit_price: 800.5 })).toBe('Quantity: 1,200 today, 7 from 3/1/2027. Net price: 900.00 today, 800.50 from 3/1/2027.');
-    expect(later({ status: 'Cancelled', quantity: 0, unit_price: 800 })).toBe('Quantity: 1,200 today, 0 from 3/1/2027.');
-    // Ещё не началась: цены сегодня нет.
-    expect(later({ quantity_today: 0, unit_price_today: null })).toBe('Quantity: 0 today, 7 from 3/1/2027.');
-    // Уже вступило, ничего не изменило или скрыто от пользователя.
-    expect(later({ changed_on: '2027-02-28' })).toBeNull();
-    expect(later({ quantity_today: 7 })).toBeNull();
-    expect(later({ quantity: undefined })).toBeNull();
-    expect(later({ quantity_today: undefined })).toBeNull();
+  it('says in the row what is in effect today, unless it is hidden', async () => {
+    list([
+      row('1', { quantity: 7, quantity_today: 1200, unit_price_today: 900 }),
+      row('2', { quantity_today: 9, unit_price_today: 1000 }),
+      row('3', { quantity_today: 9, unit_price_today: 900 }),
+      row('4'),
+      row('5', { quantity: undefined, quantity_today: 9, unit_price_today: null }),
+    ]);
+    open();
+    const cells = (name: string) => [3, 4].map((n) => screen.getByText(name).closest('tr')!.cells[n]!.textContent);
+    await screen.findByText('SUB-1');
+    expect(cells('SUB-1')).toEqual(['71,200 today', '900.00 EUR per year']);
+    expect(cells('SUB-2')).toEqual(['9', '900.00 EUR per year1,000.00 EUR today']);
+    for (const name of ['SUB-3', 'SUB-4']) expect(cells(name)).toEqual(['9', '900.00 EUR per year']);
+    expect(cells('SUB-5')).toEqual(['', '900.00 EUR per year']);
+  });
+
+  describe('what will change', () => {
+    /** История: «день, количество, цена», по порядку версий; ответ сервера — последнее первым. */
+    const history = (...versions: [string, number | null, number | null][]) =>
+      versions.map(([changed_on, quantity, price], n) => ({
+        version: n + 1, changed_on, quantity: quantity === null ? null : quantity.toFixed(2), unit_price: price === null ? null : price.toFixed(6),
+        period_total: null, amount: null, quote_id: null, quote: null,
+      })).reverse();
+    const later = (changes: ReturnType<typeof history>, extra = {}) =>
+      laterText({ id: '1', quantity_today: 9, unit_price_today: 900, currency: 'EUR', end_date: null, cancelled_on: null, ...extra } as never, changes, '2027-02-01');
+    const sold: [string, number, number] = ['2027-01-01', 9, 900];
+
+    it('gives each value the day it changes on', () => {
+      expect(later(history(sold, ['2027-03-01', 7, 900], ['2027-04-01', 7, 800]))).toBe('Quantity: 9 today, 7 from 3/1/2027. Net price: 900.00 today, 800.00 from 4/1/2027.');
+      expect(later(history(sold, ['2027-03-01', 7, 900], ['2027-04-01', 12, 900]))).toBe('Quantity: 9 today, 7 from 3/1/2027, 12 from 4/1/2027.');
+      // Вернулось к прежнему: сегодняшнее равно последнему, а изменения есть.
+      expect(later(history(sold, ['2027-03-01', 7, 900], ['2027-04-01', 9, 900]))).toBe('Quantity: 9 today, 7 from 3/1/2027, 9 from 4/1/2027.');
+      // Из двух изменений одного дня верно последнее; сегодняшнее уже вступило.
+      expect(later(history(['2027-01-01', 5, 900], ['2027-02-01', 9, 900], ['2027-03-01', 7, 900], ['2027-03-01', 8, 900]))).toBe('Quantity: 9 today, 8 from 3/1/2027.');
+    });
+
+    it('tells when it starts, ends and is cancelled', () => {
+      const waiting = { quantity_today: 0, unit_price_today: null };
+      expect(later(history(['2027-03-01', 9, 900], ['2027-04-01', 12, 800]), waiting)).toBe('Quantity: 0 today, 9 from 3/1/2027, 12 from 4/1/2027. Net price: 900.00 from 3/1/2027, 800.00 from 4/1/2027.');
+      expect(later(history(['2027-03-01', 9, 900]), { ...waiting, end_date: '2027-12-31' })).toBe('Quantity: 0 today, 9 from 3/1/2027, 0 from 1/1/2028.');
+      // После отмены срок уже ничего не меняет, а цены нет.
+      expect(later(history(sold, ['2027-03-01', 0, 850]), { cancelled_on: '2027-03-01', end_date: '2027-12-31' })).toBe('Quantity: 9 today, 0 from 3/1/2027.');
+      expect(later(history(sold, ['2027-03-01', 0, 900]), { cancelled_on: undefined, end_date: '2027-12-31' })).toBe('Quantity: 9 today, 0 from 3/1/2027.');
+      // Одна дата конца видна и в своём поле.
+      expect(later(history(sold), { end_date: '2027-12-31' })).toBeNull();
+      expect(later(history(sold), { end_date: '2027-01-31', quantity_today: 0, unit_price_today: null })).toBeNull();
+    });
+
+    it('counts what it does not list', () => {
+      const months = [3, 4, 5, 6, 7].map((month, n): [string, number, number] => [`2027-0${month}-01`, n + 1, 900]);
+      expect(later(history(sold, ...months))).toBe('Quantity: 9 today, 1 from 3/1/2027, 2 from 4/1/2027, 3 from 5/1/2027 … and 2 more changes.');
+      expect(later(history(sold, ...months.slice(0, 4)))).toMatch(/3 from 5\/1\/2027 … and 1 more change\.$/);
+      expect(later(history(sold, ...months.slice(0, 3)))).toMatch(/3 from 5\/1\/2027\.$/);
+    });
+
+    it('does not guess', () => {
+      const changes = history(sold, ['2027-03-01', 7, 800]);
+      expect(later(changes, { quantity_today: undefined })).toBe('Net price: 900.00 today, 800.00 from 3/1/2027.');
+      expect(later(changes, { unit_price_today: undefined })).toBe('Quantity: 9 today, 7 from 3/1/2027.');
+      expect(later(history(['2027-01-01', null, 900], ['2027-03-01', null, 800]))).toBe('Net price: 900.00 today, 800.00 from 3/1/2027.');
+      expect(later(history(['2027-01-01', null, null], ['2027-03-01', null, null]))).toBeNull();
+      // Условия расхода значений не меняют.
+      expect(later(history(sold, ['2027-03-01', 9, 900]))).toBeNull();
+      // История неполна: на сегодня CRM показывает другое.
+      expect(later(history(['2027-03-01', 7, 900]))).toBeNull();
+      expect(later([])).toBeNull();
+    });
   });
 
   it('knows today by the clock of the user', () => {

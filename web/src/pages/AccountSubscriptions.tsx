@@ -14,6 +14,7 @@ import {
   SUBSCRIPTION_OBJECT,
   hasEnded,
   today,
+  todayText,
   unavailable,
   type SubscriptionAction,
 } from '../lib/subscriptions';
@@ -21,6 +22,9 @@ import { formatDate } from '../lib/fields';
 
 /** Подписок на экране не больше. */
 const LIMIT = 200;
+
+/** В строке — последнее принятое, а под ним сегодняшнее, если изменение ещё не вступило. */
+const Today = ({ text }: { text: string | null }) => (text === null ? null : <div className="hint">{text}</div>);
 
 /** Действующие подписки клиента: отмеченные меняет, продлевает или отменяет новая квота. */
 export function AccountSubscriptions() {
@@ -163,12 +167,16 @@ export function AccountSubscriptions() {
                       )}
                     </td>
                     <td>{names[String(row.product_id)]?.name}</td>
-                    <td className="number">{quantityText(row.quantity)}</td>
+                    <td className="number">
+                      {quantityText(row.quantity)}
+                      <Today text={todayText(row, 'quantity', quantityText)} />
+                    </td>
                     <td className="number">
                       {money(row.unit_price, row.currency)}
                       {row.unit_price != null && row.billing_period != null && (
                         <span className="hint"> {t('per {period}', { period: inSentence(termName(row.billing_period)) })}</span>
                       )}
+                      <Today text={todayText(row, 'unit_price', (value) => money(value, row.currency))} />
                     </td>
                     <td>{formatDate(row.start_date)}</td>
                     <td>{row.end_date ? formatDate(row.end_date) : row.selling_model === 'Evergreen' ? t('until cancelled') : ''}</td>

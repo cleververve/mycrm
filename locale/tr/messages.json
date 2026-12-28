@@ -1195,5 +1195,7 @@
  "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "after değeri \"{sort}\" değil, \"{was}\" alanına göre sıralanmış bir listeye ait: boş after ile yeniden başlayın",
  "after was given by an earlier version of the CRM: start again with an empty after": "after değeri CRM'in önceki bir sürümünden: boş after ile yeniden başlayın",
  "ASOFTODAY needs one argument: a field": "ASOFTODAY tek bir bağımsız değişken ister: bir alan",
- "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY yalnızca aboneliğin quantity, unit_price ve period_total alanlarıyla çalışır"
+ "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY yalnızca aboneliğin quantity, unit_price ve period_total alanlarıyla çalışır",
+ "a standard formula cannot be changed, only its label: add a formula field of your own instead": "standart bir formül değiştirilemez, yalnızca etiketi değiştirilebilir: bunun yerine kendi formül alanınızı ekleyin",
+ "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY yalnızca aboneliğin kendi alanlarıyla çalışır: burada bunun yerine {path}_today kullanın"
 }

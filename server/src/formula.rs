@@ -593,7 +593,16 @@ impl Compiler<'_> {
                 binary(sign, a, b, at, left.at, right.at)
             }
             Expr::Call(name, args) if name == AS_OF_TODAY => match args.as_slice() {
-                [Node { expr: Expr::Field(path), at, .. }] => as_of_today(object, alias, path, *at),
+                [Node { expr: Expr::Field(path), at, .. }] => {
+                    // За ссылкой уже есть готовое поле: его и подсказать.
+                    if path.contains('.')
+                        && let Some((owner, field, _)) = steps(self.schema, object, path, *at)?.last()
+                        && is_dated(owner, field)
+                    {
+                        return problem(*at, format!("ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead"));
+                    }
+                    as_of_today(object, alias, path, *at)
+                }
                 _ => problem(at, "ASOFTODAY needs one argument: a field"),
             },
             Expr::Call(name, args) => {
@@ -663,11 +672,15 @@ const AS_OF_TODAY: &str = "ASOFTODAY";
 /// Что ещё читает `ASOFTODAY`, хотя в формуле этого не видно.
 const DATING: [&str; 4] = ["start_date", "end_date", "cancelled_on", "changed_on"];
 
+fn is_dated(object: &str, field: &str) -> bool {
+    object == "subscription" && DATED.contains(&field)
+}
+
 /// Значение поля подписки, которое действует сегодня; подписка не действует — пусто (условие — как у `is_in_effect`).
 /// Сама она хранит последнее принятое, а оно может быть с будущего дня: тогда — из истории, по которой считаются и счета.
 /// Изменения идут по порядку дней, в один день верно последнее. Нужного дня в истории нет — значение самой подписки.
 fn as_of_today(object: &str, alias: &str, field: &str, at: usize) -> Parsed<Sql> {
-    if object != "subscription" || !DATED.contains(&field) {
+    if !is_dated(object, field) {
         return problem(at, "ASOFTODAY works only with quantity, unit_price and period_total of a subscription");
     }
     // День считается один раз на запрос, а не на каждую строку: на 100 тыс. подписок это вдвое быстрее `TODAY()`.

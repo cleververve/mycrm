@@ -1099,7 +1099,7 @@
  "Needed when",
  "Net price",
  "Net price now",
- "Net price: {today} today, {later} from {date}.",
+ "Net price: {list}.",
  "New",
  "New API token",
  "New action plan template",
@@ -1421,7 +1421,7 @@
  "Quantity",
  "Quantity from",
  "Quantity, {unit}",
- "Quantity: {today} today, {later} from {date}.",
+ "Quantity: {list}.",
  "Quarter",
  "Quarters",
  "Quote",
@@ -2899,10 +2899,12 @@
  "{step}: {type}",
  "{total, plural, one {The list has # records; the file has the first {limit}.} other {The list has # records; the file has the first {limit}.}}",
  "{value} (not available)",
+ "{value} from {date}",
  "{value} of {goal}",
  "{value} off per unit",
  "{value} on top per unit",
  "{value} per unit",
+ "{value} today",
  "{value}% off",
  "{value}% on top",
  "{what} by {groups}",
@@ -2940,5 +2942,6 @@
  "“{name}” was stopped.",
  "“{name}”: tried again.",
  "“{text}” is not a rate. Type a number above zero with a point, like 1.0875.",
- "“{word}” is not a condition number, AND, OR, NOT or a parenthesis"
+ "“{word}” is not a condition number, AND, OR, NOT or a parenthesis",
+ "… and {count, plural, one {# more change} other {# more changes}}"
 ]

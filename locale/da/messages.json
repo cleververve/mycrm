@@ -1195,5 +1195,7 @@
  "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "after hører til en liste sorteret efter \"{was}\", ikke efter \"{sort}\": begynd forfra med et tomt after",
  "after was given by an earlier version of the CRM: start again with an empty after": "after er fra en tidligere version af CRM: begynd forfra med et tomt after",
  "ASOFTODAY needs one argument: a field": "ASOFTODAY skal have ét argument: et felt",
- "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY virker kun med quantity, unit_price og period_total på et abonnement"
+ "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY virker kun med quantity, unit_price og period_total på et abonnement",
+ "a standard formula cannot be changed, only its label: add a formula field of your own instead": "en standardformel kan ikke ændres, kun dens navn: tilføj i stedet dit eget formelfelt",
+ "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY virker kun med felter på selve abonnementet: brug her {path}_today i stedet"
 }

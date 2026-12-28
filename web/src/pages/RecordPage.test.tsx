@@ -956,14 +956,27 @@ describe('RecordPage: accepting a quote', () => {
 });
 
 describe('RecordPage: subscriptions', () => {
-  it('says above the form what an accepted change will bring', async () => {
-    const record = { ...RECORD, status: 'Active', quantity: 7, quantity_today: 9, changed_on: '2099-03-01' };
+  const show = () => {
     mocks.describe.mockResolvedValue({ ...item(false), name: 'subscription' });
     mocks.getLayout.mockResolvedValue(null);
-    mocks.getRecord.mockResolvedValue(record);
-    mocks.subscriptionChanges.mockResolvedValue([]);
+    mocks.getRecord.mockResolvedValue({ ...RECORD, status: 'Active', quantity_today: 9, end_date: null });
     render(<RouterProvider router={createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: ['/o/subscription/R1'] })} />);
+  };
+  const change = (version: number, changed_on: string, quantity: string) => ({ version, changed_on, quantity, unit_price: null, period_total: null, amount: null, quote_id: null, quote: null });
+
+  it('says above the form what will change, from the history it shows below', async () => {
+    mocks.subscriptionChanges.mockReset().mockResolvedValue([change(2, '2099-03-01', '7.00'), change(1, '2020-01-01', '9.00')]);
+    show();
     expect((await screen.findByText('Quantity: 9 today, 7 from 3/1/2099.')).className).toBe('notice');
+    expect(screen.getByRole('heading', { name: 'Changes' })).toBeTruthy();
+    expect(mocks.subscriptionChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('says nothing when the history cannot be read', async () => {
+    mocks.subscriptionChanges.mockReset().mockRejectedValue(new Error('no history'));
+    show();
+    expect(await screen.findByText('no history')).toBeTruthy();
+    expect(screen.queryByText(/today/)).toBeNull();
   });
 });
 

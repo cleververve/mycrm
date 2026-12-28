@@ -18563,6 +18563,81 @@ async fn renewed_endless_and_metered_subscriptions_are_right_today(db: PgPool) {
     assert_eq!(all().await, [none, five, "4.0 x 15.0 = 60.0", "3.0 x 10.0 = 30.0"]);
 }
 
+/// В день, когда начинается период, счёт берёт то же количество, что показывает подписка.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_invoice_takes_the_quantity_of_today(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let entry = priced_as(&u, &s, "Line", json!({ "selling_model": "Evergreen", "billing_period": "Month", "unit_price": 30 })).await;
+    let day = async |n: i32| json!(sql_text(&db, &format!("SELECT (crm.local_date(now()) + {n})::text")).await);
+    // Один или два месяца назад: 31-е есть не в каждом.
+    let before = json!(sql_text(&db, "SELECT max(d)::date::text FROM generate_series(crm.local_date(now()) - 62, crm.local_date(now()) - 28, '1 day') d, generate_series(1, 2) k
+                                      WHERE crm.add_periods(d::date, k, 'Month') = crm.local_date(now())").await);
+    let mut expected = Vec::new();
+    for (start, changes, today) in [
+        // Сегодня вступило одно изменение, а завтра — следующее.
+        (before.clone(), vec![(0, 5), (1, 7)], 5.0),
+        (before.clone(), vec![(1, 7)], 2.0),
+        (before, vec![(0, 0)], 0.0),
+        (day(0).await, vec![(1, 0)], 2.0),
+        (day(1).await, vec![(2, 9)], 0.0),
+    ] {
+        let id = sell(&u, &s.deal, json!({ "pricebook_entry_id": entry, "quantity": 2, "start_date": start })).await;
+        for (from, quantity) in changes {
+            let (quote, line) = about(&u, &id, if quantity == 0 { "cancel" } else { "change" }, day(from).await).await;
+            accept_with(&u, &quote, json!([{ "id": line["id"], "quantity": quantity }])).await;
+        }
+        expected.push((id, today, today));
+    }
+    let found: Vec<(String, f64, f64)> = sqlx::query_as(
+        "SELECT s.id::text, s.quantity_today::float8,
+                coalesce((SELECT d.quantity FROM crm.invoice_due($1, crm.local_date(now())) d
+                           WHERE d.subscription_id = s.id AND d.period_start = crm.local_date(now())), 0)::float8
+           FROM crm.v_subscription s",
+    ).bind(&account).fetch_all(&db).await.unwrap();
+    let sorted = |mut rows: Vec<(String, f64, f64)>| { rows.sort_by(|a, b| a.0.cmp(&b.0)); rows };
+    assert_eq!(sorted(found), sorted(expected));
+}
+
+/// У стандартной формулы меняется только подпись: на её значение рассчитывает сама CRM.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_standard_formula_keeps_its_text(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/subscription/fields/quantity_today";
+    let field = async |object: &str, name: &str| {
+        let described = u.ok("root", "GET", &format!("objects/{object}"), None).await;
+        described["fields"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap().clone()
+    };
+    let stored = field("subscription", "quantity_today").await;
+    for (path, body, key) in [
+        (path, json!({ "formula": "1" }), "formula"),
+        (path, json!({ "scale": 0 }), "scale"),
+        (path, json!({ "label": "Seats", "scale": 3, "formula": stored["formula"] }), "scale"),
+        ("objects/invoice/fields/is_overdue", json!({ "formula": "FALSE" }), "formula"),
+    ] {
+        let (_, answer) = u.call("root", "PATCH", path, Some(body)).await;
+        assert_eq!((&answer["error"]["code"], &answer["error"]["field"]), (&json!("validation_failed"), &json!(key)), "{answer}");
+    }
+    assert_eq!(field("subscription", "quantity_today").await, stored);
+    // Подпись — вместе с прежними текстом и знаками или без них.
+    for body in [json!({ "label": "Seats", "formula": stored["formula"], "scale": stored["scale"] }), json!({ "label": "Seats Today" })] {
+        u.ok("root", "PATCH", path, Some(body.clone())).await;
+        let mut renamed = stored.clone();
+        renamed["label"] = body["label"].clone();
+        assert_eq!(field("subscription", "quantity_today").await, renamed);
+    }
+    // У своей формулы меняется всё.
+    let own = json!({ "name": "seats", "label": "Seats", "type": "formula", "scale": 0, "formula": { "expression": "quantity_today", "result": "decimal" } });
+    u.ok("root", "POST", "objects/subscription/fields", Some(own)).await;
+    u.ok("root", "PATCH", "objects/subscription/fields/seats", Some(json!({ "formula": "quantity_today * 2", "scale": 1 }))).await;
+    let own = field("subscription", "seats").await;
+    assert_eq!((&own["formula"], &own["scale"]), (&json!("quantity_today * 2"), &json!(1)));
+    // Из другого объекта ASOFTODAY подсказывает готовое поле.
+    let wrong = json!({ "name": "now", "label": "Now", "type": "formula", "scale": 0, "formula": { "expression": "ASOFTODAY(subscription_id.quantity)", "result": "decimal" } });
+    let (_, answer) = u.call("root", "POST", "objects/quote_line/fields", Some(wrong)).await;
+    assert_eq!(answer["error"]["message"], "line 1, column 11: ASOFTODAY works only with fields of the subscription itself: here use subscription_id.quantity_today instead");
+}
+
 /// Нестандартная логика — процедурой и правилом: новая цена только добавленным местам, продление — от прежней цены.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_procedure_changes_the_subscription_logic(db: PgPool) {

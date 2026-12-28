@@ -1195,5 +1195,7 @@
  "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "значение after дано для списка, упорядоченного по «{was}», а не по «{sort}»: начните заново с пустым after",
  "after was given by an earlier version of the CRM: start again with an empty after": "значение after выдано прежней версией CRM: начните заново с пустым after",
  "ASOFTODAY needs one argument: a field": "ASOFTODAY принимает один аргумент — поле",
- "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY работает только с quantity, unit_price и period_total подписки"
+ "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY работает только с quantity, unit_price и period_total подписки",
+ "a standard formula cannot be changed, only its label: add a formula field of your own instead": "стандартную формулу изменить нельзя, только её подпись: добавьте своё поле-формулу",
+ "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY работает только с полями самой подписки: здесь возьмите {path}_today"
 }

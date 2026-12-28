@@ -2938,7 +2938,10 @@
  "{count, plural, one {# running action plan} other {# running action plans}}": "{count, plural, one {# незавершённый план действий} few {# незавершённых плана действий} many {# незавершённых планов действий} other {# незавершённого плана действий}}",
  "{count, plural, one {# translation} other {# translations}}": "{count, plural, one {# перевод} few {# перевода} many {# переводов} other {# перевода}}",
  "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# правило проверки} few {# правила проверки} many {# правил проверки} other {# правила проверки}}",
- "Quantity: {today} today, {later} from {date}.": "Количество: сегодня {today}, с {date} — {later}.",
- "Net price: {today} today, {later} from {date}.": "Цена со скидкой: сегодня {today}, с {date} — {later}.",
- "Only for quantity, unit_price and period_total of a subscription: the value in effect today, without changes that start later. Empty if the subscription is not in effect.": "Только для quantity, unit_price и period_total подписки: значение, действующее сегодня, без изменений, которые вступят позже. Пусто, если подписка не действует."
+ "Only for quantity, unit_price and period_total of a subscription: the value in effect today, without changes that start later. Empty if the subscription is not in effect.": "Только для quantity, unit_price и period_total подписки: значение, действующее сегодня, без изменений, которые вступят позже. Пусто, если подписка не действует.",
+ "{value} today": "сегодня {value}",
+ "{value} from {date}": "с {date} — {value}",
+ "Quantity: {list}.": "Количество: {list}.",
+ "Net price: {list}.": "Цена со скидкой: {list}.",
+ "… and {count, plural, one {# more change} other {# more changes}}": "… и ещё {count, plural, one {# изменение} few {# изменения} many {# изменений} other {# изменения}}"
 }
