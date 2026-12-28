@@ -22,7 +22,7 @@ import {
 import { formatDate } from '../lib/fields';
 import { shiftDay } from '../lib/recycleBin';
 
-/** Подписок на экране не больше. */
+/** Действующих подписок на экране не больше; столько же — отменённых вперёд. */
 const LIMIT = 200;
 
 /** В строке — последнее принятое, а под ним сегодняшнее, если изменение ещё не вступило. */
@@ -30,7 +30,7 @@ const Today = ({ text }: { text: string | null }) => (text === null ? null : <di
 
 /** Поле условия скрыто от пользователя — сервер его не знает; прочие отказы остаются отказами. */
 const unlessHidden = (e: unknown) => {
-  if (e instanceof ApiError && e.status === 400) return { records: [], total: 0 };
+  if (e instanceof ApiError && e.code === 'unknown_field') return { records: [], total: 0 };
   throw e;
 };
 

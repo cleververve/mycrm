@@ -149,11 +149,13 @@ describe('subscriptions of an account', () => {
         if (query.filter!.conditions.some((c) => c.field === 'cancelled_on')) throw error;
         return read(object, query);
       });
-    fail(new ApiError(503, 'unavailable', 'the database is busy', null));
-    open();
-    await screen.findByText(/the database is busy/);
-    cleanup();
-    fail(new ApiError(400, 'invalid_filter', 'hidden', null));
+    for (const error of [new ApiError(503, 'unavailable', 'the database is busy', null), new ApiError(400, 'invalid_filter', 'a wrong operator', null)]) {
+      fail(error);
+      open();
+      await screen.findByText(new RegExp(error.message));
+      cleanup();
+    }
+    fail(new ApiError(400, 'unknown_field', 'hidden', null));
     open();
     await screen.findByText('SUB-1');
   });
@@ -161,7 +163,7 @@ describe('subscriptions of an account', () => {
   it('asks nothing of a role that cannot see the renewals', async () => {
     const read = mocks.listRecords.getMockImplementation()!;
     mocks.listRecords.mockImplementation(async (object: string, query: ListQuery) => {
-      if (query.filter!.conditions.some((c) => c.field === 'renewed_from_id')) throw new ApiError(400, 'invalid_filter', 'hidden', null);
+      if (query.filter!.conditions.some((c) => c.field === 'renewed_from_id')) throw new ApiError(400, 'unknown_field', 'hidden', null);
       return read(object, query);
     });
     open();
