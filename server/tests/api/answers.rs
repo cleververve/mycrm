@@ -43,10 +43,16 @@ fn is_shaped(text: &str, shape: &str) -> bool {
     text.len() >= shape.len() && text.bytes().zip(shape.bytes()).all(|(b, s)| if s == b'0' { b.is_ascii_digit() } else { b == s })
 }
 
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36 && text.bytes().enumerate().all(|(n, b)| if [8, 13, 18, 23].contains(&n) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
 /// Меняющееся от прогона к прогону — постоянным: Id — порядковыми номерами (одинаковые остаются одинаковыми, порядок прежний), время —
 /// одним мгновением в том же виде, даты не дальше года от сегодняшней — сдвинутыми. Поэтому постоянные даты в этих тестах — 2020 или 2040 год. Даты внутри фраз не узнаются.
 struct Settled {
     ids: Vec<String>,
+    /// Id настроек (шаблонов, отчётов) случайны: их номер — по первому появлению в ответе.
+    uuids: Vec<String>,
     /// Дата → она же после сдвига.
     days: std::collections::HashMap<String, String>,
 }
@@ -56,6 +62,12 @@ impl Settled {
         let mut ids = BTreeSet::new();
         // Номер записи впереди знаков объекта: порядок — как создавали.
         each_text(answer, &mut |text| ids.extend(ids_in(text).into_iter().map(|at| (text[at + 6..at + 15].to_string(), text[at..at + 18].to_string()))));
+        let mut uuids: Vec<String> = Vec::new();
+        each_text(answer, &mut |text| {
+            if is_uuid(text) && !uuids.iter().any(|known| known == text) {
+                uuids.push(text.to_string());
+            }
+        });
         let days: Vec<(String, String)> = sqlx::query_as(
             "SELECT (crm.local_date(now()) + n)::text, ($1::date + n)::text FROM generate_series(-400, 400) n",
         )
@@ -63,7 +75,7 @@ impl Settled {
         .fetch_all(db)
         .await
         .unwrap();
-        Settled { ids: ids.into_iter().map(|(_, id)| id).collect(), days: days.into_iter().collect() }
+        Settled { ids: ids.into_iter().map(|(_, id)| id).collect(), uuids, days: days.into_iter().collect() }
     }
 
     fn text(&self, text: &str) -> String {
@@ -73,6 +85,9 @@ impl Settled {
         }
         if let Some(day) = self.days.get(text) {
             return day.clone();
+        }
+        if let Some(number) = self.uuids.iter().position(|id| id == text) {
+            return format!("00000000-0000-0000-0000-{:012}", number + 1);
         }
         let mut text = text.to_string();
         for at in ids_in(&text) {

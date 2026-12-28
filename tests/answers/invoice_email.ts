@@ -23,7 +23,8 @@ export default {
       "sent_by": "root",
       "sent_by_id": "005000000000001AAA",
       "status": "sent",
-      "subject": "Invoice"
+      "subject": "Invoice",
+      "template": "Standard"
     }
   ],
   "file": "INV-000003.pdf",
@@ -32,5 +33,14 @@ export default {
   "is_partial": false,
   "skip_email": false,
   "subject": "Invoice INV-000003",
+  "template": "00000000-0000-0000-0000-000000000001",
+  "template_version": "17b0761f87b081d5",
+  "templates": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "is_default": true,
+      "label": "Standard"
+    }
+  ],
   "to": "pay@acme.test"
 } satisfies InvoiceEmailDraft;
