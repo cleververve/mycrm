@@ -992,6 +992,8 @@ master-detail, сводные поля, стандартные объекты п
 
 - [x] Настоящие ответы сервера хранятся образцами (`tests/answers/`): ключ переименован, пропал или появился — падает тест сервера, `tsc` или страница.
   Образцы: расчёт квоты, описание объекта, запись, список, отказы, биллинг, Overdue, Ready to send, письмо со счётом, отчёт, вход.
+- [x] Проход в настоящем браузере одной командой (`browser_test.py`): вход, Lead, конвертация, правка сделки, выход; на GitHub — с токеном.
+- [x] Компонентные тесты страниц входа, паролей, конвертации, правила, триггера, согласований, поиска и списка объектов.
 - [ ] Прочие ответы сервера с образцами не сверяются: добавлять к тестам нового ответа (`.claude/skills/mycrm-feature-wiring/tests.md`).
 
 ## MC-75 — Панель над списком записей
@@ -1502,7 +1504,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Have server tests check a few sample JSON files that client tests also load and type-check, as `tests/condition_logic.json` already does. Start with quote calculation, describe and billing.
 - Effort: M
 
-### [R20261224-47] Add one automated end-to-end path and cover the untested critical pages
+### [R20261224-47] Add one automated end-to-end path and cover the untested critical pages [RESOLVED as of 2026-12-28]
+- Status: done, MC-90: `browser_test.py`, компонентные тесты девяти страниц (у `ConvertLead` и `RulePage` часть уже была)
 - Severity: P3
 - Area: devops
 - Location: web/src/pages/{Login,ConvertLead,TriggerPage,RulePage,ChangePassword,SetUserPassword,Setup,SearchPage,Approvals}.tsx; .claude/skills/mycrm-ui-smoke/scripts/

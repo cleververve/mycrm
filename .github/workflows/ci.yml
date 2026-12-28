@@ -162,6 +162,28 @@ jobs:
         env:
           CARGO_NET_OFFLINE: true
         run: python3 -B .claude/skills/mycrm-feature-wiring/scripts/server_tests.py --share ${{ matrix.share }}/2 --jobs 4 --parts 2
+      # Сквозной проход в браузере (docs/ci.md): сервер уже собран тестами, страница собирается здесь. Браузер — из образа GitHub.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.share == 1
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Исходники закреплённых пакетов
+        if: matrix.share == 1
+        env:
+          CRM_PACKAGES_TOKEN: ${{ secrets.CRM_PACKAGES_TOKEN }}
+        run: .github/scripts/with_token.sh .github/scripts/packages.sh fetch
+      - name: Страница
+        if: matrix.share == 1
+        run: |
+          .github/scripts/packages.sh build
+          (cd web && npm ci --no-audit --no-fund)
+          .github/scripts/packages.sh place
+          (cd web && ../.github/scripts/build_page.sh)
+      - name: Проход в браузере
+        if: matrix.share == 1
+        run: python3 -B .claude/skills/mycrm-ui-smoke/scripts/browser_test.py --no-build
       - id: clean
         name: Кэш без своего кода и flowman
         if: steps.cache.outputs.cache-hit != 'true' && matrix.share == 1 && github.event_name == 'push'
