@@ -340,15 +340,16 @@ export default function RecordBoard({ describe, board, query, version, sortField
   // --- Карточка и меню «Move to…» ---
   const [moving, setMoving] = useState<RecordData | null>(null);
   const today = localDay(new Date());
+  const company = me?.company_currency;
   const shownFields = useMemo(() => board.fields.flatMap((name) => byName.get(name) ?? []), [board.fields, byName]);
   const renderCard = useCallback<KanbanProps<RecordData>['renderCard']>(
     ({ card }) => {
       // Дорожка уже подписана этим значением. В служебной «Other» значения разные — там поле остаётся.
       const said = lane !== null && lanePlaces.some((place) => place.value === placeValue(card, lane));
       const fields = said ? shownFields.filter((f) => f.name !== lane) : shownFields;
-      return <CardContent describe={describe} card={card} fields={fields} names={names} today={today} onMove={isCardDraggable(card) ? setMoving : null} />;
+      return <CardContent describe={describe} card={card} fields={fields} names={names} today={today} company={company} onMove={isCardDraggable(card) ? setMoving : null} />;
     },
-    [describe, shownFields, lane, lanePlaces, names, today, isCardDraggable],
+    [describe, shownFields, lane, lanePlaces, names, today, company, isCardDraggable],
   );
   const moveTo = (card: RecordData, columnId: string, laneId: string | undefined) => {
     setMoving(null);
@@ -540,11 +541,13 @@ interface CardProps {
   fields: FieldMeta[];
   names: NameMap;
   today: string;
+  /** Валюта компании. */
+  company: string | undefined;
   /** `null` — карточку этому человеку не двигать. */
   onMove: ((card: RecordData) => void) | null;
 }
 
-function CardContent({ describe, card, fields, names, today, onMove }: CardProps) {
+function CardContent({ describe, card, fields, names, today, company, onMove }: CardProps) {
   const icons: ReactNode[] = [];
   const lines: ReactNode[] = [];
   let number: string | null = null;
@@ -563,7 +566,7 @@ function CardContent({ describe, card, fields, names, today, onMove }: CardProps
         <div key={field.name} className={overdue ? 'board-overdue' : undefined}>
           <dt>{field.label}</dt>
           <dd>
-            {isReference(field) ? (names[String(value)]?.name ?? t('Not available')) : formatValue(field, value, undefined, columnCurrency(describe, field, card))}
+            {isReference(field) ? (names[String(value)]?.name ?? t('Not available')) : formatValue(field, value, undefined, columnCurrency(describe, field, card, company))}
             {overdue && ` ${t('(overdue)')}`}
           </dd>
         </div>,

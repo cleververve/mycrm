@@ -14,6 +14,7 @@ import {
   nextPeriod,
   normalized,
   periodLabel,
+  planDigits,
   recordsFilter,
   recordsPath,
   reportKey,
@@ -22,6 +23,7 @@ import {
   totalDigits,
   withChart,
 } from './reports';
+import { goalIn } from './dashboards';
 
 const FIELDS = [
   testField('name', 'text', { label: 'Name' }),
@@ -173,6 +175,21 @@ describe('the data of the chart', () => {
     expect([digits({ function: 'count' }), digits({ function: 'sum', field: 'amount' }), digits({ function: 'avg', field: 'qty' })]).toEqual([0, 2, 2]);
     expect([digits({ function: 'sum', field: 'qty' }), digits({ function: 'max', field: 'any' })]).toEqual([0, null]);
     expect(formatTotal(null)).toBe('–');
+  });
+
+  it('have as many decimals as the currency they are in, and hide no digit', () => {
+    const fields = [testField('total', 'decimal', { scale: 2, money: true }), testField('price', 'decimal', { scale: 6, money: true }), testField('whole', 'integer', { money: true }), testField('qty', 'decimal', { scale: 2 })];
+    const said = (value: string, currency: string | undefined, measure: ReportDefinition['measure'] = { function: 'sum', field: 'total' }) => formatTotal(value, totalDigits({ measure }, fields, currency), 'en');
+    expect([said('1200.00', 'JPY'), said('1200.50', 'JPY'), said('1200.00', 'EUR'), said('1200.50', 'KWD'), said('1200.00', undefined)]).toEqual(['1,200', '1,200.5', '1,200.00', '1,200.500', '1,200.00']);
+    // Среднее округлено, как и прежде: дальше сотых — хвост деления.
+    expect([said('0.333333', 'JPY', { function: 'avg', field: 'total' }), said('0.333333', 'KWD', { function: 'avg', field: 'total' })]).toEqual(['0.33', '0.333']);
+    expect([said('0.004500', 'JPY', { function: 'max', field: 'price' }), said('7', 'EUR', { function: 'sum', field: 'whole' })]).toEqual(['0.0045', '7.00']);
+    // Не деньги — рядом с деньгами тоже.
+    expect([said('7', 'JPY', { function: 'sum', field: 'qty' }), said('7', 'KWD', { function: 'count' })]).toEqual(['7.00', '7']);
+    const result = { total: { value: '1', count: 1 }, rest: null, group_count: 0, groups: [], series: [] };
+    const plan = (extra: object) => formatTotal('1500.00', planDigits({ ...result, ...extra }), 'en');
+    expect([plan({ currency: 'JPY', plan_currency: 'KWD' }), plan({ currency: 'JPY' }), plan({ plan_currency: 'EUR' })]).toEqual(['1,500.000', '1,500', '1,500.00']);
+    expect([goalIn('10', { company_rate: '0.33333' }), goalIn('10', { company_rate: '0.33333', currency: 'KWD' }), goalIn('10', { company_rate: '0.33333', currency: 'JPY' })]).toEqual(['3.33', '3.333', '3.33']);
   });
 });
 

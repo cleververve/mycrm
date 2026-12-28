@@ -43,7 +43,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   const usedKey = filterKey(used.filter);
   // Вместе с поиском фильтр сменило «назад» или ссылка: набора нет, ждать нечего.
   if (used.q !== q || (filterText === settled && usedKey !== filterText)) setUsed({ filter: listed, q });
-  const include = [...new Set(currencyColumns(describe, describe.fields.filter((f) => board.fields.includes(f.name)), available))];
+  const include = [...new Set(currencyColumns(describe, describe.fields.filter((f) => board.fields.includes(f.name)), available, fields.far))];
   const query = useMemo(
     () => listQuery({ view: { id: view.id }, sort, include, q, filter: used.filter }),
     // eslint-disable-next-line react-hooks/exhaustive-deps

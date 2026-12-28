@@ -79,11 +79,23 @@ describe('the forecast', () => {
     open('/forecast?by=quarter&year=2027&period=2027-01-01');
     await screen.findByText('Q1 2027: by person');
     expect(mocks.forecast.mock.calls[0]![0]).toEqual({ by: 'quarter', from: '2027-01-01', count: 4 });
-    expect(cells(/^Max/)).toEqual(['1,000', '250', '100', '0', '50', '25%', '345', '35%', '3']);
-    expect(cells(/^Ann/)).toEqual(['400', '200', '0', '0', '0', '50%', '0', '0%', '0']);
+    expect(cells(/^Max/)).toEqual(['1,000.00', '250.40', '100.00', '0.00', '50.00', '25%', '345.40', '35%', '3']);
+    expect(cells(/^Ann/)).toEqual(['400.00', '200.40', '0.00', '0.00', '0.00', '50%', '0.00', '0%', '0']);
     expect(cells(/^Total/)).toEqual(cells(/^Max/));
+    expect(screen.getByText('25% of the plan 1,000.00')).toBeTruthy();
+    expect(screen.getByRole('rowheader', { name: 'Max' }).title).toBe('Own deals: closed 50.00, open 20.00');
+  });
+
+  it('has the decimals of its currency', async () => {
+    // У пересчитанных сумм шесть знаков: показаны сотые, хвост — нет.
+    const total = cell({ plan: '1000.000000', closed: '250.400000', commit: '0.333333', best_case: '0.1', pipeline: '0.2', expected: '345.000000', count: 1 });
+    mocks.forecast.mockResolvedValue({ ...FORECAST, currency: 'JPY', total: [total, SECOND], people: [{ id: 'max', name: 'Max', depth: 0, cells: [total, SECOND] }] });
+    open('/forecast?year=2027&period=2027-01-01');
+    await screen.findByText('Q1 2027: by person');
+    expect(cells(/^Max/)).toEqual(['1,000', '250.4', '0.33', '0.1', '0.2', '25%', '345', '35%', '1']);
     expect(screen.getByText('25% of the plan 1,000')).toBeTruthy();
-    expect(screen.getByRole('rowheader', { name: 'Max' }).title).toBe('Own deals: closed 50, open 20');
+    expect(screen.getByText('Open deals').nextElementSibling!.textContent).toBe('0.63');
+    expect(screen.getByText(/Expected Revenue \(JPY\): 345$/)).toBeTruthy();
   });
 
   it('opens another period, a person and another span by the address', async () => {
@@ -117,7 +129,7 @@ describe('the forecast', () => {
     mocks.forecast.mockResolvedValue({ ...FORECAST, total: [blind, SECOND], people, plans_without_rate: ['2027-01-01'] });
     open('/forecast');
     const plan = async (name: string) => (await screen.findByRole('rowheader', { name })).nextElementSibling?.textContent;
-    expect([await plan('Ann'), await plan('Bob'), await plan('Total')]).toEqual(['no rate', '400', 'no rate']);
+    expect([await plan('Ann'), await plan('Bob'), await plan('Total')]).toEqual(['no rate', '400.00', 'no rate']);
     expect(screen.getByText('The sales plan is not shown: there is no exchange rate for it.')).toBeTruthy();
   });
 

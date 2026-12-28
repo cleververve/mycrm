@@ -20,7 +20,7 @@ import type { FieldMeta, ReportDefinition, ReportGroup, ReportResult, ReportSeri
 import { chartLocale } from '../lib/chartLocale';
 import { CATEGORY_COLORS } from '../lib/forecast';
 import { t } from '../lib/i18n';
-import { describeReport, formatTotal, measureLabel, noPlanText, planCurrency, shareOf, totalDigits, type ReportRow, type ReportView } from '../lib/reports';
+import { describeReport, formatTotal, measureLabel, noPlanText, planCurrency, planDigits, shareOf, totalDigits, type ReportRow, type ReportView } from '../lib/reports';
 
 interface Props {
   definition: ReportDefinition;
@@ -78,12 +78,12 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
     [rows],
   );
   const measure = measureLabel(definition, fields, result.currency);
-  const digits = totalDigits(definition, fields);
+  const digits = totalDigits(definition, fields, result.currency);
   const planIn = planCurrency(definition, fields, result);
   const title = describeReport(definition, fields, result.currency, planIn);
 
   const { compare } = definition;
-  const second = compare && { label: measureLabel({ measure: compare }, fields, result.currency), digits: totalDigits({ measure: compare }, fields) };
+  const second = compare && { label: measureLabel({ measure: compare }, fields, result.currency), digits: totalDigits({ measure: compare }, fields, result.currency) };
 
   if (definition.chart === 'number') {
     const plan = typeof result.plan === 'string' ? result.plan : null;
@@ -95,7 +95,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
           <span className="hint">
             {plan === null
               ? noPlanText((result.plans_without_rate ?? []).length > 0)
-              : ofPlan(share, `${formatTotal(plan, digits)}${planIn ? ` ${planIn}` : ''}`)}
+              : ofPlan(share, `${formatTotal(plan, planDigits(result))}${planIn ? ` ${planIn}` : ''}`)}
           </span>
         )}
       </p>
@@ -181,7 +181,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
           ...(color(s.series) ? { color: color(s.series) } : {}),
         }));
   const plan = definition.plan
-    ? [{ id: 'plan', dataKey: 'plan', label: planIn ? t('Plan ({currency})', { currency: planIn }) : t('Plan'), valueFormatter: exact((row) => row.plan), color: PLAN_COLOR, curve: 'linear' as const, showMark: true }]
+    ? [{ id: 'plan', dataKey: 'plan', label: planIn ? t('Plan ({currency})', { currency: planIn }) : t('Plan'), valueFormatter: exact((row) => row.plan, planDigits(result)), color: PLAN_COLOR, curve: 'linear' as const, showMark: true }]
     : [];
   if (byCategory) {
     // Столбик складывается от верного к возможному, как на странице прогноза.

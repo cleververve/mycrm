@@ -2,7 +2,7 @@ import { Gauge } from '@cleververve/charts';
 
 import { chartPlace } from '../lib/chartLocale';
 import { t } from '../lib/i18n';
-import { formatTotal, shareOf } from '../lib/reports';
+import { formatTotal, shareOf, type Digits } from '../lib/reports';
 
 interface Props {
   value: string | null;
@@ -10,9 +10,9 @@ interface Props {
   target: string;
   /** С чем сравнивается: с целью плитки или с планом продаж. */
   against: 'goal' | 'plan';
-  digits: number | null;
+  digits: Digits;
   /** Знаков после запятой у цели; без него — сколько в ней есть. */
-  targetDigits?: number;
+  targetDigits?: Digits;
   /** Валюта цели, если иначе её не видно. */
   currency?: string | undefined;
 }

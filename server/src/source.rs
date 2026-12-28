@@ -44,6 +44,8 @@ pub struct Source<'a> {
     saved_parents: bool,
     /// Путь через несколько ссылок ([`Self::deep`]).
     deep: bool,
+    /// Путь к валюте записей через две ссылки ([`Self::connect_currency`]).
+    currency: Option<String>,
 }
 
 struct Related {
@@ -61,7 +63,7 @@ struct Related {
 impl<'a> Source<'a> {
     /// Записи `obj` глазами владельца `access`. Системный доступ видит всё.
     pub fn new(obj: &'a ObjectMeta, access: &'a Access) -> Self {
-        Source { obj, access, related: Vec::new(), trusted: false, view: false, rows: None, saved_parents: false, deep: false }
+        Source { obj, access, related: Vec::new(), trusted: false, view: false, rows: None, saved_parents: false, deep: false, currency: None }
     }
 
     /// Записи — не из базы, а из `rows`: имени подзапроса `WITH`, у которого колонки
@@ -105,7 +107,7 @@ impl<'a> Source<'a> {
     fn split<'p>(&self, path: &'p str) -> Option<(&'p str, &'p str)> {
         let last = path.rsplit_once('.');
         let attribute = last.is_some_and(|(link, _)| link.rsplit('.').next() == Some(attributes::ATTR));
-        if self.deep || attribute { last } else { path.split_once('.') }
+        if self.deep || attribute || self.currency.as_deref() == Some(path) { last } else { path.split_once('.') }
     }
 
     /// Подключает то, что нужно полю `path`; о неизвестном поле скажет [`Self::column`].
@@ -120,6 +122,16 @@ impl<'a> Source<'a> {
         for link in first.into_iter().chain(last.filter(|_| first != last)).map(|(link, _)| link) {
             self.join(conn, link).await.map_err(|e| e.with_field(path))?;
         }
+        Ok(())
+    }
+
+    /// Подключает валюту сумм объекта, до которой две ссылки ([`crate::currencies::far_currency`]). Права — на каждом шаге; другие такие
+    /// пути источнику неизвестны.
+    pub async fn connect_currency(&mut self, conn: &mut PgConnection, path: &str) -> Result<(), ApiError> {
+        for (at, _) in path.match_indices('.') {
+            self.join(conn, &path[..at]).await.map_err(|e| e.with_field(path))?;
+        }
+        self.currency = Some(path.to_string());
         Ok(())
     }
 

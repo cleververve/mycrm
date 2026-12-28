@@ -132,7 +132,8 @@ describe('DashboardPage', () => {
     expect(tile('Stages').getByRole('status').textContent).toBe('2 records are not included: there is no exchange rate of GBP on their dates, the first one is from 1/1/2026.');
     change('In', 'USD');
     await screen.findByText('Sum of Amount (USD) by Stage');
-    await screen.findByText('25% of the goal 200');
+    await screen.findByText('25% of the goal 200.00');
+    expect(document.querySelector('.dashboard-goal')!.textContent).toContain('50.00');
     expect(router.state.location.search).toBe('?currency=USD');
     expect(tile('Stages').getByRole('link', { name: 'Stages' }).getAttribute('href')).toBe('/reports/R1?currency=USD');
     // Правка переживает смену валюты, а уход со страницы всё равно переспрашивает.

@@ -7,7 +7,7 @@ import { useAsync } from '../hooks';
 import { AT_ONCE, goalIn, parseGoal, patiently, queue } from '../lib/dashboards';
 import { t } from '../lib/i18n';
 import { loadReportFields } from '../lib/reportFields';
-import { REPORTS_PATH, describeReport, isEmptyResult, normalized, planCurrency, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
+import { REPORTS_PATH, describeReport, isEmptyResult, moneyDigits, normalized, planCurrency, planDigits, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
 import { GoalGauge } from './GoalGauge';
 import { ReportChart } from './ReportChart';
@@ -126,11 +126,12 @@ function TileResult({ definition, goal, fields, result }: {
   const wanted = goal === null ? null : (parseGoal(goal) ?? null);
   const target = wanted && goalIn(wanted, result);
   if (definition.chart === 'number') {
-    const digits = totalDigits(definition, fields);
+    const digits = totalDigits(definition, fields, result.currency);
+    const isMoney = fields.find((f) => f.name === definition.measure.field)?.money;
     // Цель плитки важнее плана: её задали именно здесь.
-    if (target !== null) return <GoalGauge value={result.total.value} target={target} against="goal" digits={digits} />;
+    if (target !== null) return <GoalGauge value={result.total.value} target={target} against="goal" digits={digits} targetDigits={isMoney && result.currency ? moneyDigits(result.currency, 20) : null} />;
     if (typeof result.plan === 'string' && Number(result.plan) > 0) {
-      return <GoalGauge value={result.total.value} target={result.plan} against="plan" digits={digits} currency={planCurrency(definition, fields, result)} />;
+      return <GoalGauge value={result.total.value} target={result.plan} against="plan" digits={digits} targetDigits={planDigits(result)} currency={planCurrency(definition, fields, result)} />;
     }
   }
   if (isEmptyResult(result) && definition.chart !== 'number') return <p className="empty">{t('No records match this report.')}</p>;

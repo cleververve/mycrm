@@ -17,6 +17,7 @@ import type {
   ReportResult,
   ReportSeries,
 } from '../api';
+import { currencyDigits } from './currencies';
 import { isReference, picklistLabel } from './fields';
 import { conditionsKey } from './filters';
 import { locale as shownLocale, t } from './i18n';
@@ -253,23 +254,36 @@ function together([first = '', second, third]: string[]): string {
 
 // --- Числа ---------------------------------------------------------------------
 
+/** Знаков после запятой: столько либо от `least` до `most`; `null` — сколько пришло. */
+export type Digits = number | { least: number; most: number } | null;
+
 /** Итог для показа: строка базы форматируется без перехода к числу, и длинные суммы не теряют последних цифр. */
-export function formatTotal(value: string | null, digits: number | null = null, locale = shownLocale()): string {
+export function formatTotal(value: string | null, digits: Digits = null, locale = shownLocale()): string {
   if (value === null) return '–';
   const scale = /\.(\d+)$/.exec(value)?.[1]?.length ?? 0;
-  const format = new Intl.NumberFormat(locale, {
-    minimumFractionDigits: digits ?? Math.min(scale, 2),
-    maximumFractionDigits: digits ?? Math.max(scale, 2),
-  });
-  return format.format(value as unknown as number);
+  const { least, most } = typeof digits === 'number' ? { least: digits, most: digits } : (digits ?? { least: Math.min(scale, 2), most: Math.max(scale, 2) });
+  return new Intl.NumberFormat(locale, { minimumFractionDigits: least, maximumFractionDigits: most }).format(value as unknown as number);
 }
 
-/** Знаков после запятой у итогов отчёта: как у поля, у среднего — не меньше двух; `null` — сколько пришло. */
-export function totalDigits({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[]): number | null {
+/** Знаков у суммы в этой валюте: сколько принято у неё, а значащие — до `most`: дальше у пересчитанного по курсу идёт хвост. */
+export function moneyDigits(currency: string, most = 2): Digits {
+  const least = currencyDigits(currency);
+  return { least, most: Math.max(least, most) };
+}
+
+/** Знаков у итогов отчёта: у денег — по валюте, у прочих чисел — как у поля, у среднего — не меньше двух; `null` — сколько пришло. */
+export function totalDigits({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[], currency?: string): Digits {
   if (measure.function === 'count') return 0;
   const field = fields.find((f) => f.name === measure.field);
   const own = field?.type === 'integer' ? 0 : (field?.scale ?? null);
-  return measure.function === 'avg' ? Math.max(own ?? 2, 2) : own;
+  const digits = measure.function === 'avg' ? Math.max(own ?? 2, 2) : own;
+  return field?.money && currency ? moneyDigits(currency, digits ?? 20) : digits;
+}
+
+/** Знаков у плана рядом с итогом: план — всегда деньги, даже если первое число — нет. */
+export function planDigits({ plan_currency: planned, currency }: ReportResult): Digits {
+  const shown = planned ?? currency;
+  return shown ? moneyDigits(shown) : null;
 }
 
 /** Показывать нечего: ни записей, ни плана. */

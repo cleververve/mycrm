@@ -108,7 +108,7 @@ export function RelatedList({ item, describe, record, currency, version = 0 }: P
                     {column.name === 'name' ? (
                       <Link to={`/o/${object}/${row.id}`}>{row.name}</Link>
                     ) : (
-                      <FieldValue field={column} value={row[column.name]} names={names} currency={own ? currency : columnCurrency(child, column, row)} />
+                      <FieldValue field={column} value={row[column.name]} names={names} currency={own ? currency : columnCurrency(child, column, row, me?.company_currency)} />
                     )}
                   </td>
                 ))}

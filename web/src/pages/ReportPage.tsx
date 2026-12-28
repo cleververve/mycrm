@@ -50,12 +50,14 @@ import {
   newReport,
   normalized,
   planCurrency,
+  planDigits,
   recordsFilter,
   recordsPath,
   reportKey,
   reportView,
   shareOf,
   totalDigits,
+  type Digits,
   withChart,
 } from '../lib/reports';
 
@@ -671,7 +673,7 @@ function ReportOutput({ definition, fields, missing }: OutputProps) {
   );
 }
 
-function PlanCells({ value, plan, digits }: { value: string | null; plan: string | null; digits: number | null }) {
+function PlanCells({ value, plan, digits }: { value: string | null; plan: string | null; digits: Digits }) {
   const share = shareOf(value, plan);
   return (
     <>
@@ -702,7 +704,8 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
   const measure = measureLabel(definition, fields, result.currency);
   const { compare } = definition;
   const planIn = planCurrency(definition, fields, result);
-  const digits = totalDigits(definition, fields);
+  const digits = totalDigits(definition, fields, result.currency);
+  const compareDigits = compare && totalDigits({ measure: compare }, fields, result.currency);
   const counts = definition.measure.function === 'count';
   const hidden = result.group_count - result.groups.length;
   return (
@@ -763,8 +766,8 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                       </td>
                     ))}
                     <td className="number">{formatTotal(row.value, digits)}</td>
-                    {compare && <td className="number">{formatTotal(row.compare, totalDigits({ measure: compare }, fields))}</td>}
-                    {definition.plan && <PlanCells value={row.value} plan={row.plan} digits={digits} />}
+                    {compare && <td className="number">{formatTotal(row.compare, compareDigits)}</td>}
+                    {definition.plan && <PlanCells value={row.value} plan={row.plan} digits={planDigits(result)} />}
                     {!counts && <td className="number">{formatTotal(String(row.count))}</td>}
                   </tr>
                 );
@@ -775,7 +778,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                 <th scope="row">{t('All records')}</th>
                 {view.series.length > 0 && <td colSpan={view.series.length} />}
                 <td className="number">{formatTotal(result.total.value, digits)}</td>
-                {compare && <td className="number">{formatTotal(result.total.compare ?? null, totalDigits({ measure: compare }, fields))}</td>}
+                {compare && <td className="number">{formatTotal(result.total.compare ?? null, compareDigits)}</td>}
                 {/* Итог — по всем сделкам отчёта, а план — только по показанным отрезкам: рядом они не сравнимы. */}
                 {definition.plan && <td colSpan={2} />}
                 {!counts && <td className="number">{formatTotal(String(result.total.count))}</td>}

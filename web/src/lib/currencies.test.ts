@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { FieldMeta, ObjectDescribe, RecordData } from '../api';
-import { columnCurrency, currencyColumns, currencyDigits, currencyLink, currencyOf, currencyPath, otherSide, parseRate, shortRate } from './currencies';
+import { columnCurrency, currencyColumns, currencyDigits, currencyLink, currencyOf, currencyPath, farCurrency, otherSide, ownCurrency, parseRate, shortRate } from './currencies';
 import { formatValue } from './fields';
 
 describe('exchange rates', () => {
@@ -50,7 +50,7 @@ describe('the currency of a record', () => {
       of('opportunity', { currency: 'EUR' }), of('quote_line', { quote_id: 'Q1' }), of('usage_tier', { pricebook_entry_id: 'E1' }), of('quote_line', {}),
       of('product', { cost_currency: null }), of('product', {}), of('account', { currency: 'EUR' }),
     ])).toEqual(['EUR', 'JPY', 'KWD', undefined, 'USD', undefined, undefined]);
-    expect([currencyPath('quote'), currencyPath('quote_line'), currencyPath('usage_tier'), currencyPath('account')]).toEqual(['currency', 'quote_id.currency', null, null]);
+    expect([currencyPath('quote'), currencyPath('quote_line'), currencyPath('usage_tier'), currencyPath('account')]).toEqual(['currency', 'quote_id.currency', 'pricebook_entry_id.pricebook_id.currency', null]);
     expect([currencyLink('quote'), currencyLink('usage_tier')]).toEqual([null, 'pricebook_entry_id']);
   });
 
@@ -63,8 +63,16 @@ describe('the currency of a record', () => {
     expect(currencyColumns(quote, [plain], available)).toEqual([]);
     expect(currencyColumns(line, [own], available)).toEqual(['quote_id.currency']);
     expect(currencyColumns(line, [own], [])).toEqual([]);
+    const tier = { name: 'usage_tier', fields: [] } as unknown as ObjectDescribe;
+    const far = farCurrency('usage_tier')!;
+    expect([far.path, far.link, far.object, farCurrency('quote_line'), farCurrency('quote')]).toEqual(['pricebook_entry_id.pricebook_id.currency', 'pricebook_entry_id.pricebook_id', 'pricebook', null, null]);
+    expect([currencyColumns(tier, [own], available), currencyColumns(tier, [own], available, far.path), currencyColumns(quote, [own], available, far.path)]).toEqual([[], [far.path], []]);
     const row = record({ currency: 'EUR', 'opportunity_id.currency': 'JPY', 'quote_id.currency': 'KWD' });
     expect([own, deal, account].map((f) => columnCurrency(quote, f, row))).toEqual(['EUR', 'JPY', undefined]);
     expect(columnCurrency(line, own, row)).toBe('KWD');
+    // Своей валюты нет — валюта компании; у чужой и у не-денег её не подставляют.
+    expect([own, deal, account, plain].map((f) => columnCurrency(quote, f, record({ currency: null }), 'JPY'))).toEqual([null, undefined, 'JPY', undefined]);
+    expect([columnCurrency({ ...line, name: 'account' }, own, row, 'JPY'), columnCurrency({ ...line, name: 'account' }, field('score', { money: false }), row, 'JPY'), columnCurrency(line, field('attr.ram'), row, 'JPY')]).toEqual(['JPY', undefined, undefined]);
+    expect([ownCurrency('account', row, 'JPY'), ownCurrency('quote', record({}), 'JPY'), ownCurrency('quote_line', row, 'JPY')]).toEqual(['JPY', undefined, undefined]);
   });
 });

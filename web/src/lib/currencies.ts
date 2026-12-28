@@ -64,20 +64,33 @@ export async function currencyOf(object: string, record: RecordData, load: (obje
   return typeof id === 'string' ? currencyOf(parent.object, await load(parent.object, id), load) : undefined;
 }
 
-export function ownCurrency(object: string, record: RecordData): unknown {
+/** Валюта, известная из самой записи; `company` — валюта компании: в ней суммы записей без своей. */
+export function ownCurrency(object: string, record: RecordData, company?: string): unknown {
   const field = OWN[object];
-  return field === undefined ? undefined : read(record, field);
+  if (field !== undefined) return read(record, field);
+  return inCompanyCurrency(object) ? company : undefined;
 }
+
+/** Своей валюты у записей объекта нет: клиент, лид, свои объекты. */
+const inCompanyCurrency = (object: string): boolean => OWN[object] === undefined && PARENTS[object] === undefined;
 
 /** Ссылка записи на того, чья у неё валюта; `null` — валюта своя или её нет. */
 export const currencyLink = (object: string): string | null => PARENTS[object]?.link ?? null;
 
-/** Где валюта сумм объекта в записи списка: `currency`, `quote_id.currency`; `null` — её нет или она дальше одной ссылки. */
+/** Где валюта сумм объекта в записи списка: `currency`, `quote_id.currency`; `null` — её нет. Через две ссылки сервер отдаёт только её. */
 export function currencyPath(object: string): string | null {
   const parent = PARENTS[object];
-  const own = OWN[parent?.object ?? object];
-  if (own === undefined) return null;
-  return parent ? `${parent.link}.${own}` : own;
+  if (!parent) return OWN[object] ?? null;
+  const path = currencyPath(parent.object);
+  return path && `${parent.link}.${path}`;
+}
+
+/** Валюта, до которой две ссылки: её путь, вторая ссылка — `pricebook_entry_id.pricebook_id` — и поле с объектом, чьё оно. */
+export function farCurrency(object: string): { path: string; link: string; object: string; field: string } | null {
+  const first = PARENTS[object];
+  const second = first && PARENTS[first.object];
+  const field = second && OWN[second.object];
+  return field ? { path: `${first.link}.${second.link}.${field}`, link: `${first.link}.${second.link}`, object: second.object, field } : null;
 }
 
 /** То же для колонки списка: `opportunity_id.amount` — в валюте той сделки. */
@@ -89,12 +102,18 @@ function columnPath(describe: ObjectDescribe, field: FieldMeta): string | null {
   return own === undefined ? null : `${link}.${own}`;
 }
 
-/** Валюта значения в колонке списка. */
-export function columnCurrency(describe: ObjectDescribe, field: FieldMeta, row: RecordData): unknown {
+/** Чьё это поле: самого объекта или того, на который ведёт ссылка. */
+const ownerOf = (describe: ObjectDescribe, { name }: FieldMeta): string | null | undefined =>
+  name.includes('.') ? describe.fields.find((f) => f.name === name.split('.')[0])?.references : describe.name;
+
+/** Валюта значения в колонке списка; `company` — валюта компании. */
+export function columnCurrency(describe: ObjectDescribe, field: FieldMeta, row: RecordData, company?: string): unknown {
   const path = columnPath(describe, field);
-  return path === null ? undefined : read(row, path);
+  if (path !== null) return read(row, path);
+  const owner = field.money ? ownerOf(describe, field) : null;
+  return owner && inCompanyCurrency(owner) ? company : undefined;
 }
 
-/** Поля связанных записей с валютой этих колонок: их запрашивают вместе с колонками. Закрытого ролью среди `available` нет. */
-export const currencyColumns = (describe: ObjectDescribe, columns: readonly FieldMeta[], available: readonly FieldMeta[]): string[] =>
-  columns.flatMap((field) => columnPath(describe, field) ?? []).filter((path) => path.includes('.') && available.some((f) => f.name === path));
+/** Поля связанных записей с валютой этих колонок: их запрашивают вместе с колонками. Закрытого ролью среди `available` нет; `far` — валюта за двумя ссылками, если она открыта (`ListFields`). */
+export const currencyColumns = (describe: ObjectDescribe, columns: readonly FieldMeta[], available: readonly FieldMeta[], far?: string | null): string[] =>
+  columns.flatMap((field) => columnPath(describe, field) ?? []).filter((path) => path.includes('.') && (path === far || available.some((f) => f.name === path)));

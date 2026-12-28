@@ -1,6 +1,7 @@
 // Дашборды (MC-44, docs/dashboards.md): черновик страницы и очередь расчётов. Без React.
 
 import { ApiError, type Dashboard, type DashboardInput, type DashboardItem, type DashboardWidth, type Report, type ReportResult } from '../api';
+import { currencyDigits } from './currencies';
 import { t } from './i18n';
 
 export const NEW_DASHBOARD = 'new';
@@ -61,11 +62,11 @@ export function parseGoal(text: string): string | null | undefined {
 }
 
 /** Цель в валюте отчёта: задана она в валюте компании; `null` — курса на сегодня нет. */
-export function goalIn(goal: string, { company_rate: rate }: Pick<ReportResult, 'company_rate'>): string | null {
+export function goalIn(goal: string, { company_rate: rate, currency }: Pick<ReportResult, 'company_rate' | 'currency'>): string | null {
   if (rate === null) return null;
   if (rate === undefined || Number(rate) === 1) return goal;
   const converted = Number(goal) * Number(rate);
-  return converted < 0.01 ? String(converted) : converted.toFixed(2);
+  return converted < 0.01 ? String(converted) : converted.toFixed(Math.max(2, currency ? currencyDigits(currency) : 0));
 }
 
 /** Показывает ли плитка цель. */

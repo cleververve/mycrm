@@ -78,7 +78,7 @@ import {
   canSort,
   fieldGroups,
   isRelated,
-  relatedObjects,
+  listedObjects,
   usableSort,
 } from '../lib/relatedFields';
 import { chooseView, listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
@@ -96,7 +96,7 @@ export function RecordList() {
   const loaded = useAsync(
     async (signal) => {
       const [describe, views] = await Promise.all([api.describe(object, signal), api.listViews(object, signal)]);
-      const related = await Promise.all(relatedObjects(describe, objects).map((name) => api.describe(name, signal)));
+      const related = await Promise.all(listedObjects(describe, objects).map((name) => api.describe(name, signal)));
       return { describe, views, fields: allListFields(describe, objects, related) };
     },
     [object, objects],
@@ -259,8 +259,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   // Поля связанных записей запрашиваются, только когда показаны; от порядка колонок запрос не зависит.
   const include = useMemo(() => {
     const shownFields = available.filter((f) => visible.includes(f.name));
-    return [...new Set([...visible.filter(isRelated), ...currencyColumns(describe, shownFields, available)])].sort();
-  }, [describe, available, visible]);
+    return [...new Set([...visible.filter(isRelated), ...currencyColumns(describe, shownFields, available, fields.far)])].sort();
+  }, [describe, available, fields.far, visible]);
   const { pagination, setPagination } = url;
   const listKey = `${sort} ${filterKey(listedFilter)}`;
   // На новый порядок или фильтр грид просит первую страницу ещё до этого эффекта, а страница уже названа в адресе: вернулись на третью.
@@ -567,9 +567,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       mode,
       available,
       editing,
+      me?.company_currency,
     );
     return editing ? [MARKER_COLUMN, ...built] : built;
-  }, [describe, ordered, names, model, objects, mode, available, editing]);
+  }, [describe, ordered, names, model, objects, mode, available, editing, me?.company_currency]);
   const slotProps = useMemo(
     () => ({ columnsManagement: { groups: fieldGroups(describe, available) } }),
     [describe, available],

@@ -18,8 +18,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
 const PERMISSIONS = { read: true, create: false, edit: false, delete: false, view_all: false, modify_all: false };
-const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook', 'order_line', 'note'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
-vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false }, reload: () => {} }) }));
+const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook', 'order_line', 'note', 'visit', 'usage_tier', 'place'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
+vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false, company_currency: 'JPY' }, reload: () => {} }) }));
 
 const field = (name: string, type = 'text', extra: object = {}) =>
   ({ name, label: name, type, required: false, read_only: false, system: false, custom: false, scale: null, references: null, controlling_field: null, picklist_values: null, dependencies: null, rollup: null, formula: null, track_history: false, money: false, ...extra }) as unknown as FieldMeta;
@@ -30,9 +30,11 @@ const FIELDS: Record<string, FieldMeta[]> = {
   contracted_price: [{ ...money('unit_price'), track_history: true }, field('currency')],
   pricebook_entry: [money('unit_price'), field('pricebook_id', 'masterdetail', { references: 'pricebook' }), field('gizmo_id', 'lookup', { references: 'gizmo' })],
   pricebook: [field('currency')],
-  order_line: [field('status'), field('note_id', 'lookup', { references: 'note' })],
+  visit: [money('annual_revenue'), field('place_id', 'lookup', { references: 'place' }), field('score', 'decimal', { scale: 2 }), field('kind', 'picklist', { picklist_values: [{ value: 'Bank', label: 'Bank', active: true, default: false }] })],
+  usage_tier: [money('unit_price'), field('pricebook_entry_id', 'masterdetail', { references: 'pricebook_entry' })],
+  order_line: [field('status'), field('note_id', 'lookup', { references: 'note' }), field('visit_id', 'lookup', { references: 'visit' })],
 };
-const related: Record<string, string> = { pricebook: 'pricebook_entry.pricebook_id', gizmo: 'pricebook_entry.gizmo_id', note: 'order_line.note_id' };
+const related: Record<string, string> = { pricebook: 'pricebook_entry.pricebook_id', gizmo: 'pricebook_entry.gizmo_id', note: 'order_line.note_id', place: 'visit.place_id' };
 const show = (path: string) => {
   const routes = [{ path: '/o/:object', element: <RecordList /> }, { path: '/o/:object/:id', element: <RecordPage /> }];
   render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [path] })} />);
@@ -157,4 +159,59 @@ test('a board of the parts of documents', async () => {
   show('/o/payment');
   await waitFor(() => expect(shown('amount')).toBe('1,200'));
   expect(mocks.listColumn.mock.calls[0]![3].include).toEqual(['invoice_id.currency']);
+});
+
+test('amounts of records without a currency are in that of the company', async () => {
+  const row = { annual_revenue: 1200, score: 7, kind: 'Bank' };
+  mocks.getRecord.mockResolvedValue({ id: 'A1', name: 'Acme', ...row });
+  show('/o/visit/A1');
+  await screen.findByRole('heading', { name: 'Acme' });
+  expect([shown('annual_revenue'), shown('score')]).toEqual(['1,200', '7.00']);
+  cleanup();
+  view({ columns: ['name', 'annual_revenue', 'score'] });
+  mocks.listRecords.mockResolvedValue(listed(row));
+  show('/o/visit');
+  await screen.findByText('1,200');
+  expect(screen.getByText('7.00')).toBeTruthy();
+  cleanup();
+  // Колонка записи за ссылкой.
+  view({ columns: ['name', 'visit_id.annual_revenue'] });
+  mocks.listRecords.mockResolvedValue(listed({ 'visit_id.annual_revenue': 1200 }));
+  show('/o/order_line');
+  await screen.findByText('1,200');
+  cleanup();
+  view({ board: { column: 'kind', lane: null, fields: ['annual_revenue'], closed_days: null }, filter: NO_FILTER });
+  mocks.countColumns.mockResolvedValue({ columns: [{ value: 'Bank', total: 1, older: 0 }] });
+  mocks.listColumn.mockResolvedValue(listed(row));
+  show('/o/visit');
+  await waitFor(() => expect(shown('annual_revenue')).toBe('1,200'));
+  cleanup();
+  mocks.getRecord.mockResolvedValue({ id: 'P1', name: 'Office' });
+  mocks.listRecords.mockResolvedValue(listed(row));
+  show('/o/place/P1?tab=related');
+  await screen.findByText('Row 0');
+  expect([screen.getByText('1,200'), screen.getByText('7.00')]).toHaveLength(2);
+});
+
+test('a list of usage tiers asks for the currency of the price book, two links away', async () => {
+  const path = 'pricebook_entry_id.pricebook_id.currency';
+  view({ columns: ['name', 'unit_price'] });
+  mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200, [path]: 'JPY' }, { unit_price: 1300, [path]: 'KWD' }));
+  show('/o/usage_tier');
+  await screen.findByText('1,200');
+  expect(screen.getByText('1,300.000')).toBeTruthy();
+  expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual([path]);
+  // Ни колонкой, ни условием такое поле не предлагают.
+  expect(screen.queryByText(/currency/)).toBeNull();
+  cleanup();
+  // Валюта закрыта ролью: сервер отказал бы всему списку.
+  const all = mocks.describe.getMockImplementation()!;
+  mocks.describe.mockImplementation(async (name: string) => {
+    const found = await all(name);
+    return name === 'pricebook' ? { ...found, fields: found.fields.filter((f: FieldMeta) => f.name !== 'currency') } : found;
+  });
+  mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200 }));
+  show('/o/usage_tier');
+  await screen.findByText('1,200.00');
+  expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual([]);
 });

@@ -201,7 +201,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
   const [searchParams, setSearchParams] = useSearchParams();
   const { me, objects } = useObjects();
   const object = describe.name;
-  const currency = documentCurrency ?? (record && ownCurrency(object, record));
+  const currency = documentCurrency ?? (record && ownCurrency(object, record, me?.company_currency));
   const [editing, setEditing] = useState(record === null);
   // Владелец новой записи — текущий пользователь, как и поставила бы база.
   const [initial, setInitial] = useState<FormValues>(() =>

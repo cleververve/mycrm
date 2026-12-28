@@ -5,6 +5,7 @@
 // значение, поэтому остальная логика списка о связях почти не знает.
 
 import type { FieldMeta, ObjectDescribe, ObjectInfo } from '../api';
+import { farCurrency } from './currencies';
 import { availableListFields, detailFields, isReference, listFields } from './fields';
 import { t } from './i18n';
 
@@ -23,6 +24,12 @@ function links(describe: ObjectDescribe, objects: ObjectInfo[]): (FieldMeta & { 
 /** Объекты, описания которых нужны для таких полей. */
 export function relatedObjects(describe: ObjectDescribe, objects: ObjectInfo[]): string[] {
   return [...new Set(links(describe, objects).map((f) => f.references))];
+}
+
+/** То же для списка: ещё и объект, у которого валюта его сумм, если до неё две ссылки. */
+export function listedObjects(describe: ObjectDescribe, objects: ObjectInfo[]): string[] {
+  const holder = farCurrency(describe.name)?.object;
+  return [...new Set([...relatedObjects(describe, objects), ...objects.filter((o) => o.name === holder).map((o) => o.name)])];
 }
 
 /** Атрибуты продуктов как поля: «Attributes › RAM», имя — `attr.ram`. */
@@ -57,6 +64,8 @@ export function isRelated(name: string): boolean {
 export interface ListFields {
   available: FieldMeta[];
   standard: string[];
+  /** Валюта сумм, до которой две ссылки, если она открыта: список просит её у сервера, а колонкой не предлагает. */
+  far?: string | null;
 }
 
 export function allListFields(
@@ -64,10 +73,10 @@ export function allListFields(
   objects: ObjectInfo[],
   describes: ObjectDescribe[],
 ): ListFields {
-  return {
-    available: [...availableListFields(describe), ...relatedFields(describe, objects, describes)],
-    standard: listFields(describe).map((f) => f.name),
-  };
+  const available = [...availableListFields(describe), ...relatedFields(describe, objects, describes)];
+  const far = farCurrency(describe.name);
+  const open = far && available.some((f) => f.name === far.link) && describes.find((d) => d.name === far.object)?.fields.some((f) => f.name === far.field);
+  return { available, standard: listFields(describe).map((f) => f.name), far: open ? far.path : null };
 }
 
 /** Поля одной записи: самой (`link` пуст) или той, на которую ведёт ссылка. */

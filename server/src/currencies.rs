@@ -201,6 +201,11 @@ pub(crate) fn moneys(object: &str, record: &str, join: &str) -> Option<Moneys> {
     Some(moneys)
 }
 
+/// Валюта сумм объекта, до которой от записи две ссылки: список отдаёт её вместе с записями (`include`), как валюту за одной.
+pub(crate) fn far_currency(object: &str) -> Option<&'static str> {
+    (object == "usage_tier").then_some("pricebook_entry_id.pricebook_id.currency")
+}
+
 /// Валюта, которую можно выбрать.
 async fn check_active(conn: &mut PgConnection, currency: &str) -> Result<(), ApiError> {
     if check_known(conn, currency).await? {
@@ -463,7 +468,18 @@ mod tests {
         // `  quote: 'currency',` и `  quote_line: { link: 'quote_id', object: 'quote' },` — одна запись на строку.
         let page: HashMap<&str, &str> =
             include_str!("../../web/src/lib/currencies.ts").lines().filter_map(|line| line.strip_prefix("  ")?.strip_suffix(',')?.split_once(": ")).collect();
+        // Путь страницы к валюте: своя или через ссылки документов.
+        let path = |object: &str| {
+            let (mut path, mut at) = (String::new(), object);
+            while let Some(parent) = page.get(at).filter(|known| known.starts_with('{')) {
+                let mut parts = parent.split('\'').skip(1).step_by(2);
+                path += &format!("{}.", parts.next().unwrap());
+                at = parts.next().unwrap();
+            }
+            path + page.get(at).unwrap_or(&"").trim_matches('\'')
+        };
         for (object, root, currency, day) in objects {
+            assert_eq!(far_currency(&object), Some(path(&object).as_str()).filter(|path| path.matches('.').count() > 1), "{object}");
             let Some(ours) = moneys(&object, "c", "r") else {
                 assert_eq!((currency, page.get(object.as_str())), (None, None), "{object}");
                 continue;

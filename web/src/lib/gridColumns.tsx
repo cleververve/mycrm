@@ -142,6 +142,8 @@ export function buildColumns(
   mode: FilterMode = 'panel',
   available: FieldMeta[] = fields,
   editing: ColumnEditing | null = null,
+  /** Валюта компании. */
+  company?: string,
 ): GridColDef<RecordData>[] {
   return fields.map((field) => {
     const rowOps = mode === 'row' ? rowFilterOperators(field, available) : null;
@@ -168,7 +170,7 @@ export function buildColumns(
       if (field.type === 'integer' || field.type === 'decimal') column.type = 'number';
       if (field.type === 'picklist') column.type = 'singleSelect';
       if (field.picklist_values) column.valueOptions = filterOptions(field, filterModel);
-      column.valueFormatter = (value: unknown, row: RecordData) => formatValue(field, value, undefined, columnCurrency(describe, field, row));
+      column.valueFormatter = (value: unknown, row: RecordData) => formatValue(field, value, undefined, columnCurrency(describe, field, row, company));
     }
     if (editing?.fields.has(field.name)) {
       column.editable = true;

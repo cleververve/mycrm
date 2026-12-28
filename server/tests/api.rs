@@ -25440,6 +25440,32 @@ async fn usage_above_the_included_is_invoiced(db: PgPool) {
     assert_eq!(sql_text(&db, &format!("SELECT (next_on = crm.add_periods(current_date, 1, 'Month'))::text FROM crm.subscription_billing WHERE subscription_id = '{live}'")).await, "true");
 }
 
+/// Список ступеней отдаёт валюту их прайс-листа — через две ссылки, если прайс-листы роли открыты; других таких путей нет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn usage_tiers_come_with_the_currency_of_their_price_book(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let product = u.create("root", "product", json!({ "name": "Storage" })).await;
+    for (currency, above) in [("EUR", 10), ("USD", 20)] {
+        let book = u.create("root", "pricebook", json!({ "name": currency, "currency": currency })).await;
+        let entry = u.create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": 1 })).await;
+        u.create("root", "usage_tier", json!({ "pricebook_entry_id": entry, "above_quantity": above, "unit_price": 0.5 })).await;
+    }
+    let list = "records/usage_tier?sort=above_quantity&include=pricebook_entry_id.pricebook_id.currency";
+    let currencies = |body: &Value| body["records"].as_array().unwrap().iter().map(|r| r["pricebook_entry_id.pricebook_id.currency"].clone()).collect::<Vec<_>>();
+    assert_eq!(currencies(&u.ok("root", "GET", list, None).await), ["EUR", "USD"]);
+
+    let role = u.give_role("dana", "Prices", json!({ "usage_tier": full(), "pricebook_entry": full(), "pricebook": full(), "product": full() })).await;
+    assert_eq!(currencies(&u.ok("dana", "GET", list, None).await), ["EUR", "USD"]);
+    // Сами эти поля роль закрыть не может: у цены и прайс-листа они открыты всегда.
+    set_rights(&u, &role, json!({ "usage_tier": full(), "pricebook_entry": full(), "product": full() })).await;
+    u.refused("dana", "GET", list, None, "forbidden").await;
+
+    for path in ["pricebook_entry_id.pricebook_id.name", "pricebook_entry_id.product_id.name"] {
+        u.refused("root", "GET", &format!("records/usage_tier?include={path}"), None, "unknown_field").await;
+    }
+    u.refused("root", "GET", "records/usage_tier?sort=pricebook_entry_id.pricebook_id.currency", None, "unknown_field").await;
+}
+
 /// Остаток прошлых периодов, ступени, минимум, доля неполного периода и наибольшее значение.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn usage_terms_of_every_kind(db: PgPool) {

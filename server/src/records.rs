@@ -769,11 +769,15 @@ impl<'a> Selection<'a> {
         self
     }
 
-    /// Добавляет к каждой записи поля связанных: ключ `account_id.industry`.
+    /// Добавляет к каждой записи поля связанных: ключ `account_id.industry`, а через две ссылки — только валюта самих записей.
     async fn include(mut self, conn: &mut PgConnection, fields: &[&str]) -> Result<Self, ApiError> {
         if !fields.is_empty() {
             for field in fields {
-                self.source.connect(conn, field).await?;
+                if currencies::far_currency(&self.obj.name) == Some(*field) {
+                    self.source.connect_currency(conn, field).await?;
+                } else {
+                    self.source.connect(conn, field).await?;
+                }
             }
             self.output = format!("{} || {}", self.output, self.source.json(fields)?);
         }

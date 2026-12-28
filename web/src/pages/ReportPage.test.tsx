@@ -141,6 +141,31 @@ describe('ReportPage', () => {
     expect(await shown(true)).toBe('Close Date (quarter)|Sum of Amount (USD)|Plan|% of plan|Records');
   });
 
+  it('shows as many decimals as the currency of the totals has', async () => {
+    const fields = [...FIELDS.filter((f) => f.name !== 'amount'), ...['amount', 'expected'].map((name) => testField(name, 'decimal', { label: name, scale: 2, money: true })), testField('qty', 'decimal', { label: 'qty', scale: 2 }), testField('close_date', 'date')];
+    mocks.describe.mockResolvedValue({ ...testInvoice(fields), name: 'opportunity' });
+    const yen = { currency: 'JPY', company_currency: 'KWD', own_currency: 'JPY' };
+    const rows = async (measure: string, compare: string | null, extra: object) => {
+      const definition: ReportDefinition = { ...DEFINITION, object: 'opportunity', measure: { function: 'sum', field: measure }, group: { field: 'close_date', by: 'quarter' }, filter: { conditions: [] }, plan: true, ...(compare ? { compare: { function: 'sum', field: compare } } : {}) };
+      mocks.report.mockResolvedValue(saved({ object: 'opportunity', definition }));
+      const groups = [{ key: '2027-01-01', label: null, value: '1200.00', compare: '300.50', count: 1, cells: {} }];
+      mocks.runReport.mockResolvedValue({ ...RESULT, total: { value: '1200.00', compare: '300.50', count: 1 }, groups, plan: { '2027-01-01': '2400.00' }, ...extra });
+      open('/reports/R1');
+      const found = within(await screen.findByRole('table')).getAllByRole('row').slice(1).map((row) => [...row.children].slice(1).map((c) => c.textContent));
+      cleanup();
+      return found;
+    };
+    expect(await rows('amount', 'expected', { ...yen, plan_currency: 'JPY' })).toEqual([['1,200', '300.5', '2,400', '50%', '1'], ['1,200', '300.5', '', '1']]);
+    // Первое число — не деньги: план рядом с ним — в валюте компании.
+    expect(await rows('qty', 'amount', { ...yen, plan_currency: 'KWD' })).toEqual([['1,200.00', '300.5', '2,400.000', '50%', '1'], ['1,200.00', '300.5', '', '1']]);
+    // На графике — так же.
+    mocks.report.mockResolvedValue(saved({ object: 'opportunity', definition: { ...DEFINITION, object: 'opportunity', chart: 'number', group: null, filter: { conditions: [{ field: 'close_date', op: 'eq', value: 'this_quarter' }] }, plan: true } }));
+    mocks.runReport.mockResolvedValue({ ...RESULT, ...yen, total: { value: '1200.00', count: 1 }, groups: [], group_count: 0, plan: '2400.00', plan_currency: 'JPY' });
+    open('/reports/R1');
+    expect(await screen.findByText('1,200')).toBeTruthy();
+    expect(screen.getByText('50% of the plan 2,400')).toBeTruthy();
+  });
+
   it('shows a second number and the sales plan next to the first', async () => {
     const deals: ReportDefinition = { ...DEFINITION, object: 'opportunity', group: { field: 'close_date', by: 'quarter' }, filter: { conditions: [] } };
     const fields = [...FIELDS, testField('expected', 'decimal', { label: 'Expected' }), testField('close_date', 'date', { label: 'Close Date' })];
