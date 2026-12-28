@@ -56,22 +56,33 @@ const PARENTS: Record<string, { link: string; object: string }> = {
   usage_tier: { link: 'pricebook_entry_id', object: 'pricebook_entry' },
 };
 
+/** Рядом с валютой записи за ссылкой просят её Id: `quote_id.currency` — `quote_id.id`; у валюты самой записи это её Id. */
+const holderId = (path: string): string => path.replace(/[^.]+$/, 'id');
+
 /**
  * Валюта из записи. Пустая читается, как на сервере: у себестоимости — доллары, у прочих сумм — валюта компании (`company`).
- * Закрытой ролью в записи нет вовсе — `undefined`.
+ * Закрытой ролью в записи нет вовсе — `undefined`. Запись за ссылкой не видна — сервер отдаёт её поля пустыми, как и пустую валюту;
+ * отличает их Id, и без него валюта неизвестна. До валюты за двумя ссылками его не спрашивают: у прайс-листа она есть всегда.
  */
 function read(record: RecordData, path: string, company?: string): unknown {
   const value = record[path];
   if (value !== null) return value;
+  if (typeof record[holderId(path)] !== 'string') return undefined;
   return path.endsWith('cost_currency') ? 'USD' : company;
 }
 
-/** Валюта сумм записи; у строки документа её читает `load` из самого документа. */
-export async function currencyOf(object: string, record: RecordData, load: (object: string, id: string) => Promise<RecordData>, company?: string): Promise<unknown> {
+/** Запись, в валюте которой суммы другой, — какой её прочли: саму валюту называет `ownCurrency`. */
+export interface CurrencyHolder {
+  object: string;
+  record: RecordData;
+}
+
+/** Чья валюта у сумм записи: её самой, а у строки документа — документа, и его отдаёт `load`; `null` — ссылки на него нет. */
+export async function currencyHolder(object: string, record: RecordData, load: (object: string, id: string) => Promise<RecordData>): Promise<CurrencyHolder | null> {
   const parent = PARENTS[object];
-  if (!parent) return ownCurrency(object, record, company);
+  if (!parent) return { object, record };
   const id = record[parent.link];
-  return typeof id === 'string' ? currencyOf(parent.object, await load(parent.object, id), load, company) : undefined;
+  return typeof id === 'string' ? currencyHolder(parent.object, await load(parent.object, id), load) : null;
 }
 
 /** Валюта, известная из самой записи; `company` — валюта компании: в ней суммы записей без своей и с пустой. */
@@ -124,6 +135,9 @@ export function columnCurrency(describe: ObjectDescribe, field: FieldMeta, row: 
   return owner && inCompanyCurrency(owner) ? company : undefined;
 }
 
+/** Что просят у сервера ради валюты за ссылкой: её саму и Id записи, чья она (`read`). */
+export const currencyFields = (path: string): string[] => (path.split('.').length === 2 ? [path, holderId(path)] : [path]);
+
 /** Поля связанных записей с валютой этих колонок: их запрашивают вместе с колонками. Закрытого ролью среди `available` нет; `far` — валюта за двумя ссылками, если она открыта (`ListFields`). */
 export const currencyColumns = (describe: ObjectDescribe, columns: readonly FieldMeta[], available: readonly FieldMeta[], far?: string | null): string[] =>
-  columns.flatMap((field) => columnPath(describe, field) ?? []).filter((path) => path.includes('.') && (path === far || available.some((f) => f.name === path)));
+  columns.flatMap((field) => columnPath(describe, field) ?? []).filter((path) => path.includes('.') && (path === far || available.some((f) => f.name === path))).flatMap(currencyFields);

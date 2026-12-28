@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { FieldMeta, ObjectDescribe, RecordData } from '../api';
-import { columnCurrency, currencyColumns, currencyDigits, currencyLink, currencyOf, currencyPath, farCurrency, otherSide, ownCurrency, parseRate, shortRate } from './currencies';
+import { columnCurrency, currencyColumns, currencyDigits, currencyHolder, currencyLink, currencyPath, farCurrency, otherSide, ownCurrency, parseRate, shortRate } from './currencies';
 import { formatValue } from './fields';
 
 describe('exchange rates', () => {
@@ -45,11 +45,14 @@ describe('the currency of a record', () => {
       'pricebook_entry E1': record({ pricebook_id: 'B1' }),
       'pricebook B1': record({ currency: 'KWD' }),
     };
-    const of = (object: string, more: object) => currencyOf(object, record(more), async (parent, id) => documents[`${parent} ${id}`]!);
+    const of = async (object: string, more: object) => {
+      const holder = await currencyHolder(object, record(more), async (parent, id) => documents[`${parent} ${id}`]!);
+      return holder && ownCurrency(holder.object, holder.record);
+    };
     expect(await Promise.all([
       of('opportunity', { currency: 'EUR' }), of('quote_line', { quote_id: 'Q1' }), of('usage_tier', { pricebook_entry_id: 'E1' }), of('quote_line', {}),
       of('product', { cost_currency: null }), of('product', {}), of('account', { currency: 'EUR' }),
-    ])).toEqual(['EUR', 'JPY', 'KWD', undefined, 'USD', undefined, undefined]);
+    ])).toEqual(['EUR', 'JPY', 'KWD', null, 'USD', undefined, undefined]);
     expect([currencyPath('quote'), currencyPath('quote_line'), currencyPath('usage_tier'), currencyPath('account')]).toEqual(['currency', 'quote_id.currency', 'pricebook_entry_id.pricebook_id.currency', null]);
     expect([currencyLink('quote'), currencyLink('usage_tier')]).toEqual([null, 'pricebook_entry_id']);
   });
@@ -59,9 +62,9 @@ describe('the currency of a record', () => {
     const line = { name: 'quote_line', fields: [] } as unknown as ObjectDescribe;
     const [own, deal, account, plain] = [field('total'), field('opportunity_id.amount'), field('account_id.annual_revenue'), field('opportunity_id.probability', { money: false })];
     const available = [field('currency'), field('opportunity_id.currency'), field('quote_id.currency')];
-    expect(currencyColumns(quote, [own, deal, account, plain], available)).toEqual(['opportunity_id.currency']);
+    expect(currencyColumns(quote, [own, deal, account, plain], available)).toEqual(['opportunity_id.currency', 'opportunity_id.id']);
     expect(currencyColumns(quote, [plain], available)).toEqual([]);
-    expect(currencyColumns(line, [own], available)).toEqual(['quote_id.currency']);
+    expect(currencyColumns(line, [own], available)).toEqual(['quote_id.currency', 'quote_id.id']);
     expect(currencyColumns(line, [own], [])).toEqual([]);
     const tier = { name: 'usage_tier', fields: [] } as unknown as ObjectDescribe;
     const far = farCurrency('usage_tier')!;
@@ -72,7 +75,10 @@ describe('the currency of a record', () => {
     expect(columnCurrency(line, own, row)).toBe('KWD');
     // Валюта пуста или своей нет — валюта компании; закрыта (в записи её нет) и у не-денег — её не подставляют.
     expect([own, deal, account, plain].map((f) => columnCurrency(quote, f, record({ currency: null }), 'JPY'))).toEqual(['JPY', undefined, 'JPY', undefined]);
-    expect(columnCurrency(quote, deal, record({ 'opportunity_id.currency': null }), 'JPY')).toBe('JPY');
+    const behind = (id: unknown) => columnCurrency(quote, deal, record({ 'opportunity_id.currency': null, 'opportunity_id.id': id }), 'JPY');
+    // Записи за ссылкой не видно — все её поля пусты, и о валюте это ничего не говорит.
+    expect([behind('O1'), behind(null), behind(undefined)]).toEqual(['JPY', undefined, undefined]);
+    expect(columnCurrency({ ...line, name: 'usage_tier' }, own, record({ [far.path]: null }), 'JPY')).toBeUndefined();
     // Валюта компании неизвестна — не подставляют ничего.
     expect(columnCurrency(quote, own, record({ currency: null }))).toBeUndefined();
     expect(ownCurrency('product', record({ cost_currency: null }), 'JPY')).toBe('USD');

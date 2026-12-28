@@ -43,6 +43,7 @@ import {
   detailObjects,
   formFields,
   initialFormValues,
+  isReference,
   lookupIds,
   presetFromParams,
   validateValues,
@@ -51,7 +52,7 @@ import {
   withSeen,
   type FormValues,
 } from '../lib/fields';
-import { currencyLink, currencyOf, ownCurrency } from '../lib/currencies';
+import { currencyHolder, currencyLink, ownCurrency, type CurrencyHolder } from '../lib/currencies';
 import { inSentence, t } from '../lib/i18n';
 import { USAGE_RECORD_OBJECT } from '../lib/usage';
 import { INVOICE_LINE_OBJECT, INVOICE_OBJECT } from '../lib/invoices';
@@ -93,19 +94,21 @@ interface Loaded {
   page: RecordPageLayout;
   record: RecordData | null;
   names: NameMap;
-  /** Валюта документа, строка которого эта запись. */
-  documentCurrency: unknown;
+  /** Документ, строка которого эта запись: валюта у них одна. */
+  holder: CurrencyHolder | null;
   /** Значения новой записи из адреса страницы, например главная запись. */
   preset: Record<string, string>;
 }
+
+/** Документ с валютой этой записи; своя у неё, документ закрыт или не прочитался — `null`. */
+const readHolder = async (object: string, record: RecordData, signal?: AbortSignal): Promise<CurrencyHolder | null> =>
+  currencyLink(object) === null ? null : currencyHolder(object, record, (parent, id) => api.getRecord(parent, id, signal)).catch(() => null);
 
 /** Карточка записи: просмотр, правка и создание (маршрут `/o/:object/new`). */
 export function RecordPage() {
   const { object = '', id } = useParams();
   const [searchParams] = useSearchParams();
-  const { me } = useObjects();
-  const isAdmin = me?.is_admin === true;
-  const company = me?.company_currency;
+  const isAdmin = useObjects().me?.is_admin === true;
   // Значения новой записи берутся из адреса; открытая вкладка к ним не относится,
   // и её переключение не должно перезагружать форму с уже введённым.
   const presetParams = new URLSearchParams(searchParams);
@@ -128,16 +131,10 @@ export function RecordPage() {
       );
       const preset = record ? {} : presetFromParams(describe, new URLSearchParams(query));
       const ids = record ? lookupIds(describe.fields, [record]) : Object.values(preset);
-      const [names, documentCurrency] = await Promise.all([
-        api.names(ids, signal),
-        // Документ закрыт — суммы строки показываются, как задано полем.
-        record && currencyLink(object) !== null
-          ? currencyOf(object, record, (parent, parentId) => api.getRecord(parent, parentId, signal), company).catch(() => undefined)
-          : undefined,
-      ]);
-      return { describe, page, record, names, documentCurrency, preset };
+      const [names, holder] = await Promise.all([api.names(ids, signal), record && readHolder(object, record, signal)]);
+      return { describe, page, record, names, holder, preset };
     },
-    [object, id, query, isAdmin, company],
+    [object, id, query, isAdmin],
   );
 
   if (loaded.error) {
@@ -150,7 +147,7 @@ export function RecordPage() {
   }
   if (!loaded.data || loaded.loading) return <p className="empty">{t('Loading…')}</p>;
 
-  const { describe, page, record, names, documentCurrency, preset } = loaded.data;
+  const { describe, page, record, names, holder, preset } = loaded.data;
   if (!record && !describe.permissions.create) {
     const name = inSentence(describe.label);
     return (
@@ -169,15 +166,15 @@ export function RecordPage() {
       page={page}
       record={record}
       names={names}
-      documentCurrency={documentCurrency}
+      holder={holder}
       preset={preset}
-      onSaved={(saved, savedNames) =>
+      onSaved={(saved, savedNames, savedHolder) =>
         loaded.setData({
           describe,
           page,
           record: saved,
           names: savedNames,
-          documentCurrency,
+          holder: savedHolder,
           preset: {},
         })
       }
@@ -190,15 +187,15 @@ interface ViewProps {
   page: RecordPageLayout;
   record: RecordData | null;
   names: NameMap;
-  documentCurrency: unknown;
+  holder: CurrencyHolder | null;
   preset: Record<string, string>;
-  onSaved: (record: RecordData, names: NameMap) => void;
+  onSaved: (record: RecordData, names: NameMap, holder: CurrencyHolder | null) => void;
 }
 
 /** Сетка полей секции: не больше стольких колонок, сколько задано в форме. */
 const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSProperties;
 
-function RecordView({ describe, page, record, names: loadedNames, documentCurrency, preset, onSaved }: ViewProps) {
+function RecordView({ describe, page, record, names: loadedNames, holder, preset, onSaved }: ViewProps) {
   const navigate = useNavigate();
   const arrived = useLocation().state as { from?: string } | null;
   /** Карточка, со списка которой создают эту запись: Cancel ведёт на неё. Переключение вкладки состояние адреса стирает. */
@@ -206,7 +203,8 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
   const [searchParams, setSearchParams] = useSearchParams();
   const { me, objects } = useObjects();
   const object = describe.name;
-  const currency = documentCurrency ?? (record && ownCurrency(object, record, me?.company_currency));
+  const money = currencyLink(object) === null ? record && { object, record } : holder;
+  const currency = money && ownCurrency(money.object, money.record, me?.company_currency);
   const [editing, setEditing] = useState(record === null);
   // Владелец новой записи — текущий пользователь, как и поставила бы база.
   const [initial, setInitial] = useState<FormValues>(() =>
@@ -351,6 +349,15 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
     setEditing(false);
   };
 
+  /**
+   * Показывает запись, какой она стала. Другая ссылка — другой документ или цена, а с ценой сделка могла перейти в другую валюту:
+   * документ читают заново и до ответа новую сумму не показывают — рядом с ней стоял бы прежний код.
+   */
+  const show = async (fresh: RecordData, freshNames: Promise<NameMap>) => {
+    const relinked = describe.fields.some((f) => isReference(f) && !f.system && fresh[f.name] !== record?.[f.name]);
+    onSaved(fresh, ...(await Promise.all([freshNames, relinked ? readHolder(object, fresh) : holder])));
+  };
+
   const save = async (accept = false) => {
     // Поле, которого форма сейчас не показывает ни на одной вкладке, исправить нельзя: оно и не мешает.
     const leftover = [...sectionFields.values()].flat().find((name) => typed[name]?.trim());
@@ -399,7 +406,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
       }
       if (record) {
         // Запись уже сохранена: без названий связанных записей видны их id, а правка всё равно закончена.
-        onSaved(saved, await api.names(lookupIds(describe.fields, [saved])).catch(() => names));
+        await show(saved, api.names(lookupIds(describe.fields, [saved])).catch(() => names));
         setEditing(false);
       } else {
         leaving.current = true;
@@ -415,7 +422,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
         if (fresh) {
           seen.current = withFresh(seen.current ?? record, fresh, clashing);
           setInitial((shown) => withFresh(shown, initialFormValues(describe, fresh), clashing));
-          onSaved(fresh, await api.names(lookupIds(describe.fields, [fresh])).catch(() => names));
+          await show(fresh, api.names(lookupIds(describe.fields, [fresh])).catch(() => names));
         }
       }
     } finally {
@@ -447,7 +454,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
     if (!record) return;
     try {
       const fresh = await api.getRecord(object, record.id);
-      onSaved(fresh, await api.names(lookupIds(describe.fields, [fresh])));
+      await show(fresh, api.names(lookupIds(describe.fields, [fresh])));
       setRereads((n) => n + 1);
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 404)) throw e;

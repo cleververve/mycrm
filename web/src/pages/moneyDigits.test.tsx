@@ -2,9 +2,9 @@
 // Деньги — с кодом валюты и столькими знаками, сколько у неё принято: карточка, список, доска и связанный список (docs/currencies.md).
 import { readFileSync } from 'node:fs';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { ApiError, type FieldMeta, type ListQuery, type ListView, type RecordData } from '../api';
 import { NO_FILTER } from '../lib/filters';
@@ -16,13 +16,27 @@ import { RecordPage } from './RecordPage';
 
 const mocks = vi.hoisted(() => ({
   describe: vi.fn(), getLayout: vi.fn(), getRecord: vi.fn(), names: vi.fn(), listRecords: vi.fn(), listViews: vi.fn(), countColumns: vi.fn(), listColumn: vi.fn(),
-  recordFlows: vi.fn(), recordHistory: vi.fn(),
+  recordFlows: vi.fn(), recordHistory: vi.fn(), updateRecord: vi.fn(),
 }));
+/** Валюта компании и те, кому сказать, что её сменили. */
+const session = vi.hoisted(() => ({ company: 'JPY', listeners: new Set<() => void>() }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
+
+/** Решение по согласованию: карточку после него перечитывают. */
+vi.mock('../components/RecordApproval', () => ({ RecordApproval: ({ onChanged }: { onChanged: () => void }) => <button onClick={onChanged}>Approve</button> }));
 
 const PERMISSIONS = { read: true, create: false, edit: false, delete: false, view_all: false, modify_all: false };
 const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook', 'order_line', 'note', 'visit', 'usage_tier', 'place', 'opportunity', 'opportunity_product', 'quote'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
-vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false, company_currency: 'JPY' }, reload: () => {} }) }));
+vi.mock('../App', async () => {
+  const { useSyncExternalStore } = await import('react');
+  const listen = (listener: () => void) => (session.listeners.add(listener), () => session.listeners.delete(listener));
+  return {
+    useObjects: () => {
+      const company_currency = useSyncExternalStore(listen, () => session.company);
+      return { objects: OBJECTS, me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false, company_currency }, reload: () => {} };
+    },
+  };
+});
 
 const field = (name: string, type = 'text', extra: object = {}) =>
   ({ name, label: name, type, required: false, read_only: false, system: false, custom: false, scale: null, references: null, controlling_field: null, picklist_values: null, dependencies: null, rollup: null, formula: null, track_history: false, money: false, ...extra }) as unknown as FieldMeta;
@@ -126,7 +140,7 @@ test('a related list of the parts of this document', async () => {
 test('a related list whose rows have currencies of their own', async () => {
   mocks.getRecord.mockResolvedValue({ id: 'X1', name: 'Gizmo' });
   mocks.listRecords.mockImplementation(async (_: string, { include }: ListQuery) => {
-    expect(include).toEqual(['pricebook_id.currency']);
+    expect(include).toEqual(['pricebook_id.currency', 'pricebook_id.id']);
     return listed({ unit_price: 1200, 'pricebook_id.currency': 'JPY' }, { unit_price: 1300, 'pricebook_id.currency': 'EUR' });
   });
   show('/o/gizmo/X1?tab=related');
@@ -164,7 +178,7 @@ test('a list asks for the currency of the document together with the amounts', a
   show('/o/payment');
   await screen.findByText('1,200');
   expect(cells('amount')).toEqual(['1,200 JPY', '1,300.000 KWD']);
-  expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency']);
+  expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency', 'invoice_id.id']);
   cleanup();
   // Сумму не показывают — и валюта не нужна.
   view({ columns: ['name'] });
@@ -179,7 +193,7 @@ test('a board of the parts of documents', async () => {
   mocks.listColumn.mockResolvedValue(listed({ amount: 1200, 'invoice_id.currency': 'JPY', status: 'Open' }));
   show('/o/payment');
   await waitFor(() => expect(shown('amount')).toBe('1,200 JPY'));
-  expect(mocks.listColumn.mock.calls[0]![3].include).toEqual(['invoice_id.currency']);
+  expect(mocks.listColumn.mock.calls[0]![3].include).toEqual(['invoice_id.currency', 'invoice_id.id']);
 });
 
 test('amounts of records without a currency are in that of the company', async () => {
@@ -260,7 +274,7 @@ test('an amount behind a link is in the currency of that record', async () => {
     show('/o/payment');
     await screen.findByText('1,200');
     expect(cells('invoice_id.total')).toEqual(['1,200 JPY']);
-    expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency', 'invoice_id.total']);
+    expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency', 'invoice_id.id', 'invoice_id.total']);
   } finally {
     FIELDS.invoice!.pop();
   }
@@ -346,10 +360,11 @@ test('an opportunity without a currency is in that of the company, and so is wha
     cleanup();
     for (const [object, name] of [['opportunity_product', 'total_price'], ['quote', 'opportunity_id.amount']] as const) {
       view({ columns: ['name', name] });
-      mocks.listRecords.mockResolvedValue(listed({ [name]: 900, 'opportunity_id.currency': null }));
+      // Во второй строке сделки не видно: о её валюте ничего не известно, как и на карточке.
+      mocks.listRecords.mockResolvedValue(listed({ [name]: 900, 'opportunity_id.currency': null, 'opportunity_id.id': 'O1' }, { [name]: 900, 'opportunity_id.currency': null, 'opportunity_id.id': null }));
       show(`/o/${object}`);
       await screen.findByText('900');
-      expect(cells(name)).toEqual(['900 JPY']);
+      expect(cells(name)).toEqual(['900 JPY', '900.00']);
       cleanup();
     }
     view({ board: { column: 'status', lane: null, fields: ['amount'], closed_days: null }, filter: NO_FILTER });
@@ -361,4 +376,115 @@ test('an opportunity without a currency is in that of the company, and so is wha
     for (const name of ['opportunity', 'opportunity_product', 'quote']) delete FIELDS[name];
     delete related.opportunity;
   }
+});
+
+test('a board and a related list tell a document without a currency from one that is not seen', async () => {
+  view({ board: { column: 'status', lane: null, fields: ['amount'], closed_days: 14 }, filter: NO_FILTER });
+  mocks.countColumns.mockResolvedValue({ columns: [{ value: 'Open', total: 1, older: 0 }] });
+  for (const [id, text] of [['I1', '1,200 JPY'], [null, '1,200.00']] as const) {
+    mocks.listColumn.mockResolvedValue(listed({ amount: 1200, 'invoice_id.currency': null, 'invoice_id.id': id, status: 'Open' }));
+    show('/o/payment');
+    await waitFor(() => expect(shown('amount')).toBe(text));
+    cleanup();
+  }
+  mocks.getRecord.mockResolvedValue({ id: 'X1', name: 'Gizmo' });
+  // Другой объект: у `pricebook_entry` валюту этому человеку уже закрыли выше, и её больше не спрашивают.
+  related.gizmo = 'payment.gizmo_id';
+  FIELDS.payment!.push(field('gizmo_id', 'lookup', { references: 'gizmo' }));
+  try {
+    mocks.listRecords.mockResolvedValue(listed({ amount: 1200, 'invoice_id.currency': null, 'invoice_id.id': 'I1' }, { amount: 1200, 'invoice_id.currency': null, 'invoice_id.id': null }));
+    show('/o/gizmo/X1?tab=related');
+    await screen.findByText('Row 0');
+    expect(column('amount')).toEqual(['1,200 JPY', '1,200.00']);
+    expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency', 'invoice_id.id']);
+  } finally {
+    FIELDS.payment!.pop();
+    related.gizmo = 'pricebook_entry.gizmo_id';
+  }
+});
+
+describe('the page of a product of a deal', () => {
+  const PRODUCT = { id: 'P1', name: 'P1', total_price: 900, note: 'a', opportunity_id: 'O1', pricebook_entry_id: 'E1', _access: { read: true, edit: true, delete: true, share: true } };
+  /** Чтения сделки: сколько их было и какой она станет. */
+  const deals = () => mocks.getRecord.mock.calls.filter(([object]) => object === 'opportunity').length;
+  beforeEach(() => {
+    Object.assign(FIELDS, {
+      opportunity: [field('currency')],
+      opportunity_product: [money('total_price'), field('note'), field('opportunity_id', 'masterdetail', { references: 'opportunity' }), field('pricebook_entry_id', 'lookup', { references: 'pricebook_entry' })],
+    });
+    const all = mocks.describe.getMockImplementation()!;
+    mocks.describe.mockImplementation(async (name: string) => ({ ...(await all(name)), permissions: { ...PERMISSIONS, edit: true } }));
+  });
+  afterEach(() => {
+    session.company = 'JPY';
+    for (const name of ['opportunity', 'opportunity_product']) delete FIELDS[name];
+  });
+  const open = async (currency: string | null) => {
+    mocks.getRecord.mockImplementation(async (object: string) => (object === 'opportunity' ? { id: 'O1', name: 'Deal', currency } : PRODUCT));
+    show('/o/opportunity_product/P1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    fireEvent.change(document.querySelector('#field-note')!, { target: { value: 'b' } });
+  };
+  const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+  test('takes the currency the deal has after another price, and shows no amount before it is known', async () => {
+    await open('EUR');
+    mocks.updateRecord.mockResolvedValue({ ...PRODUCT, note: 'b', total_price: 1200, pricebook_entry_id: 'E2' });
+    let answer = (_: object) => {};
+    mocks.getRecord.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    save();
+    await waitFor(() => expect(deals()).toBe(2));
+    expect(screen.queryByText('1,200.00')).toBeNull();
+    await act(async () => answer({ id: 'O1', name: 'Deal', currency: 'JPY' }));
+    await screen.findByRole('button', { name: 'Edit' });
+    expect(shown('total_price')).toBe('1,200 JPY');
+  });
+
+  test('shows the new amount together with the new currency when the page is read again', async () => {
+    const all = mocks.describe.getMockImplementation()!;
+    mocks.describe.mockImplementation(async (name: string) => ({ ...(await all(name)), approvals: true }));
+    mocks.getRecord.mockImplementation(async (object: string) => (object === 'opportunity' ? { id: 'O1', name: 'Deal', currency: 'EUR' } : PRODUCT));
+    show('/o/opportunity_product/P1');
+    const button = await screen.findByRole('button', { name: 'Approve' });
+    let answer = (_: object) => {};
+    mocks.getRecord.mockImplementation((object: string) =>
+      object === 'opportunity' ? new Promise((resolve) => (answer = resolve)) : Promise.resolve({ ...PRODUCT, total_price: 1200, pricebook_entry_id: 'E2' }),
+    );
+    fireEvent.click(button);
+    await waitFor(() => expect(deals()).toBe(2));
+    await act(async () => {});
+    expect(shown('total_price')).toBe('900.00 EUR');
+    await act(async () => answer({ id: 'O1', name: 'Deal', currency: 'JPY' }));
+    expect(shown('total_price')).toBe('1,200 JPY');
+  });
+
+  test('names no currency when the deal cannot be read again', async () => {
+    await open('EUR');
+    mocks.updateRecord.mockResolvedValue({ ...PRODUCT, note: 'b', pricebook_entry_id: 'E2' });
+    mocks.getRecord.mockRejectedValue(new ApiError(404, 'not_found', 'no', null));
+    save();
+    await screen.findByRole('button', { name: 'Edit' });
+    expect(shown('total_price')).toBe('900.00');
+  });
+
+  test('does not ask for the deal again when no link has changed', async () => {
+    await open('EUR');
+    mocks.updateRecord.mockResolvedValue({ ...PRODUCT, note: 'b', total_price: 1200 });
+    save();
+    await screen.findByRole('button', { name: 'Edit' });
+    expect([shown('total_price'), deals()]).toEqual(['1,200.00 EUR', 1]);
+  });
+
+  test('keeps what is typed when the currency of the company changes', async () => {
+    await open(null);
+    const reads = mocks.getRecord.mock.calls.length;
+    act(() => {
+      session.company = 'KWD';
+      for (const listener of session.listeners) listener();
+    });
+    await act(async () => {});
+    expect([document.querySelector<HTMLInputElement>('#field-note')!.value, mocks.getRecord.mock.calls.length]).toEqual(['b', reads]);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(shown('total_price')).toBe('900.000 KWD'));
+  });
 });

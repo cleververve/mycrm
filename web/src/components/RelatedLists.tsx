@@ -3,7 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { api, ApiError, type ObjectDescribe, type RecordData, type RelatedListItem } from '../api';
 import { useObjects } from '../App';
 import { useAsync } from '../hooks';
-import { columnCurrency, currencyLink, currencyPath } from '../lib/currencies';
+import { columnCurrency, currencyFields, currencyLink, currencyPath } from '../lib/currencies';
 import { lookupIds } from '../lib/fields';
 import { relatedListUrl } from '../lib/filters';
 import { t } from '../lib/i18n';
@@ -50,7 +50,7 @@ export function RelatedList({ item, describe, record, currency, version = 0 }: P
       const columns = listColumns(item, child);
       const list =
         asks && columns.some((column) => column.money)
-          ? await api.listRecords(object, { ...query, sort, include: [far] }, signal).catch(async (e: unknown) => {
+          ? await api.listRecords(object, { ...query, sort, include: currencyFields(far) }, signal).catch(async (e: unknown) => {
               if (!(e instanceof ApiError) || e.status >= 500) throw e;
               // Валюта закрыта ролью: список нужен и без неё.
               const found = await plain(sort);
