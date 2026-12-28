@@ -885,30 +885,21 @@ dependencies = [
 [[package]]
 name = "flowman-alloc"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 
 [[package]]
 name = "flowman-client"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
- "hmac",
- "http-body-util",
- "hyper",
- "hyper-util",
  "serde",
  "serde_json",
- "sha2",
- "tokio",
- "tokio-rustls",
- "url",
- "webpki-roots",
 ]
 
 [[package]]
 name = "flowman-connectors"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -936,7 +927,7 @@ dependencies = [
 [[package]]
 name = "flowman-engine"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
  "flowman-jq",
  "flowman-model",
@@ -951,7 +942,7 @@ dependencies = [
 [[package]]
 name = "flowman-jq"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
  "memchr",
  "num-bigint 0.4.8",
@@ -963,7 +954,7 @@ dependencies = [
 [[package]]
 name = "flowman-model"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
  "jiff",
  "serde",
@@ -973,7 +964,7 @@ dependencies = [
 [[package]]
 name = "flowman-schema"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
  "flowman-jq",
  "num-bigint 0.4.8",
@@ -987,7 +978,7 @@ dependencies = [
 [[package]]
 name = "flowman-server"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
  "argon2",
  "axum",
@@ -1016,7 +1007,7 @@ dependencies = [
 [[package]]
 name = "flowman-store"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f#dd7c7403c3dbf24b3d5c525d6d33c6e70f36403f"
+source = "git+https://github.com/cleververve/flowman.git?rev=7134d75d0f1c220397898848c2219593ffed905a#7134d75d0f1c220397898848c2219593ffed905a"
 dependencies = [
  "ring",
  "serde",
@@ -2193,7 +2184,6 @@ dependencies = [
  "argon2",
  "axum",
  "flate2",
- "flowman-client",
  "flowman-server",
  "futures-util",
  "getrandom 0.4.4",
@@ -2221,7 +2211,6 @@ dependencies = [
  "typst-assets",
  "typst-layout",
  "typst-pdf",
- "url",
 ]
 
 [[package]]

@@ -13,7 +13,6 @@ import { FlowPage } from './FlowPage';
 const app = vi.hoisted(() => ({ objects: [] as unknown[], me: null as unknown }));
 vi.mock('../App', () => ({ useObjects: () => app }));
 
-const SECRET = 'not-a-real-secret-0123';
 const flow = (extra: Partial<Flow> = {}): Flow => ({
   id: 'F1',
   kind: 'events',
@@ -26,10 +25,8 @@ const flow = (extra: Partial<Flow> = {}): Flow => ({
   ignored_user: { id: 'U7', name: 'Robot' },
   condition: null,
   on_failure: null,
-  is_own: false,
-  flow_id: null,
-  flow_name: null,
-  host: 'flows.example.com',
+  flow_id: 8,
+  flow_name: 'Send to billing',
   counts: { pending: 3, failed: 1 },
   last_done_at: null,
   ...extra,
@@ -62,16 +59,12 @@ const FLOWS = '/api/objects/invoice/flows';
 const refused = (status: number, code: string, message: string, field: string | null = null): [number, unknown] => [status, { error: { code, message, field } }];
 const requests = (method: string, path: string) => sent.filter((r) => r.method === method && r.path.split('?')[0] === path);
 
-/** Flowman подключён, и в его списке эти флоу. */
-const CONNECTED = { url: 'https://flows.example.com/', token_tail: 'wxyz' };
+/** Флоу, которые можно выбрать. */
 const LISTED = [
   { id: 7, name: 'Check the discount', description: 'Refuses more than 30%' },
   { id: 8, name: 'Send to billing', description: null },
 ];
-function connect(flows: unknown[] = LISTED) {
-  routes['GET /api/flowman'] = () => [200, CONNECTED];
-  routes['GET /api/flowman/flows'] = () => [200, { flows, is_own: false }];
-}
+const list = (flows: unknown[]) => (routes['GET /api/flowman/flows'] = () => [200, { flows }]);
 /** Флоу до сохранения со всем, что у него бывает. */
 const before = (extra: Partial<Flow> = {}) =>
   flow({
@@ -111,7 +104,7 @@ beforeEach(() => {
       ]),
     ],
     [`GET ${FLOWS}`]: () => [200, { flows: [flow()] }],
-    'GET /api/flowman': () => [200, null],
+    'GET /api/flowman/flows': () => [200, { flows: LISTED }],
     [`GET ${FLOWS}/F1/deliveries`]: () => [200, { total: 0, rows: [] }],
   };
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
@@ -163,7 +156,7 @@ describe('the flows of an object', () => {
     open();
     expect((await screen.findByRole('link', { name: 'Send to billing' })).getAttribute('href')).toBe('/setup/invoice/flows/F1');
     const [, first, second] = screen.getAllByRole('row').map((row) => [...row.querySelectorAll('td')].slice(0, 7).map((cell) => cell.textContent));
-    expect(first).toEqual(['Send to billing', 'After saving: Created, Changed', 'flows.example.com', 'Yes', '3', '1', '–']);
+    expect(first).toEqual(['Send to billing', 'After saving: Created, Changed', 'Send to billing', 'Yes', '3', '1', '–']);
     expect(second!.slice(3, 6)).toEqual(['No', '3', '1']);
     expect(second![6]).toContain('2026');
     expect(screen.getByRole('link', { name: 'New flow' }).getAttribute('href')).toBe('/setup/invoice/flows/new');
@@ -249,8 +242,7 @@ describe('a flow', () => {
     click('Save');
     // Чего не хватает — у полей, фокус — в первом из них; серверу ничего не ушло.
     screen.getByText('Choose at least one event.');
-    screen.getByText('Enter the webhook address of the flow.');
-    screen.getByText('Enter or generate the signing secret.');
+    screen.getByText('Choose a flow.');
     expect(document.activeElement).toBe(input('Created'));
     expect(requests('POST', FLOWS)).toEqual([]);
 
@@ -262,11 +254,7 @@ describe('a flow', () => {
     fireEvent.click(group('Record fields to send').getByLabelText('Number'));
     fireEvent.focus(input('Ignore changes made by'));
     fireEvent.mouseDown(await screen.findByRole('option', { name: 'Robot' }));
-    type('Webhook URL', 'https://flows.example.com/webhook/abc');
-    type('Signing secret', 'short');
-    click('Save');
-    screen.getByText('The secret must be 16 to 200 characters long.');
-    type('Signing secret', SECRET);
+    fireEvent.click(await screen.findByRole('radio', { name: 'Send to billing' }));
     click('Save');
     await waitFor(() => expect(router.state.location.pathname).toBe('/setup/invoice/flows/F9'));
     expect(requests('POST', FLOWS).map((r) => r.body)).toEqual([
@@ -277,41 +265,10 @@ describe('a flow', () => {
         watched_fields: ['stage'],
         sent_fields: ['name', 'last_modified_date'],
         ignored_user_id: 'U7',
-        url: 'https://flows.example.com/webhook/abc',
-        secret: SECRET,
+        flow_id: 8,
+        flow_name: 'Send to billing',
       },
     ]);
-  });
-
-  it('keeps the saved address and secret unless new ones are typed', async () => {
-    routes[`PUT ${FLOWS}/F1`] = (body) => [200, flow({ label: (body as { label: string }).label, host: 'other.example.com' })];
-    open('F1');
-    await screen.findByLabelText('Name');
-    expect([input('Webhook URL').value, input('Signing secret').value]).toEqual(['', '']);
-    screen.getByText('An address on flows.example.com is saved; leave blank to keep.');
-    screen.getByText('Saved; leave blank to keep.');
-    expect([input('Signing secret').type, input('Signing secret').autocomplete]).toEqual(['password', 'new-password']);
-    type('Name', 'Renamed');
-    click('Save');
-    await screen.findByText('Saved.');
-    expect(requests('PUT', `${FLOWS}/F1`)[0]!.body).toEqual({
-      label: 'Renamed',
-      is_active: true,
-      events: ['created', 'changed'],
-      watched_fields: ['amount'],
-      sent_fields: ['name', 'amount'],
-      ignored_user_id: 'U7',
-    });
-    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Renamed' }));
-
-    type('Webhook URL', 'http://other.example.com/webhook/x');
-    type('Signing secret', SECRET);
-    click('Save');
-    await waitFor(() => expect(requests('PUT', `${FLOWS}/F1`)).toHaveLength(2));
-    expect(requests('PUT', `${FLOWS}/F1`)[1]!.body).toMatchObject({ url: 'http://other.example.com/webhook/x', secret: SECRET });
-    // Сохранённое со страницы уходит.
-    await waitFor(() => expect([input('Webhook URL').value, input('Signing secret').value]).toEqual(['', '']));
-    screen.getByText('An address on other.example.com is saved; leave blank to keep.');
   });
 
   it('watches fields only for the changed event', async () => {
@@ -333,61 +290,37 @@ describe('a flow', () => {
   });
 
   it('shows a refusal at its field, and one about no field above the form', async () => {
-    routes[`PUT ${FLOWS}/F1`] = () => refused(422, 'validation_failed', 'the address must end with /webhook/<id>', 'url');
+    routes[`PUT ${FLOWS}/F1`] = () => refused(422, 'validation_failed', 'the name is taken', 'label');
     open('F1');
     await screen.findByLabelText('Name');
-    type('Webhook URL', 'https://flows.example.com/');
+    type('Name', 'Billing');
     click('Save');
-    const message = await screen.findByText('the address must end with /webhook/<id>');
-    const url = input('Webhook URL');
-    expect([url.getAttribute('aria-invalid'), url.getAttribute('aria-describedby')]).toEqual(['true', message.id]);
-    expect(document.activeElement).toBe(url);
+    const message = await screen.findByText('the name is taken');
+    const name = input('Name');
+    expect([name.getAttribute('aria-invalid'), name.getAttribute('aria-describedby')]).toEqual(['true', message.id]);
+    expect(document.activeElement).toBe(name);
     expect(screen.queryByRole('alert')).toBeNull();
     // Набранное осталось; исправляют — ошибка уходит.
-    expect(url.value).toBe('https://flows.example.com/');
-    type('Webhook URL', 'https://flows.example.com/webhook/a');
-    expect(screen.queryByText('the address must end with /webhook/<id>')).toBeNull();
+    expect(name.value).toBe('Billing');
+    type('Name', 'Billing 2');
+    expect(screen.queryByText('the name is taken')).toBeNull();
 
     routes[`PUT ${FLOWS}/F1`] = () => refused(409, 'conflict', 'someone else is saving it');
     click('Save');
     expect((await screen.findByRole('alert')).textContent).toBe('someone else is saving it');
   });
 
-  it('generates a secret, shows it until it is saved and never puts it into the YAML', async () => {
-    const writeText = vi.fn(async (_text: string) => {});
-    vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: { writeText } } }));
-    routes[`PUT ${FLOWS}/F1`] = () => [200, flow()];
-    open('F1');
-    await screen.findByLabelText('Name');
-    click('Generate');
-    const secret = screen.getByLabelText('Generated secret').textContent!;
-    expect(secret).toMatch(/^[0-9a-f]{64}$/);
-    expect(input('Signing secret').value).toBe(secret);
-    click('Copy secret');
-    await screen.findByText('Copied.');
-    expect(writeText).toHaveBeenLastCalledWith(secret);
-    click('Copy YAML');
-    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
-    expect(writeText).toHaveBeenLastCalledWith(
-      'schedule:\n  webhook:\n    respond: accepted\n    dedupe:\n      key: ".payload.id"\n    hmac:\n      credential: crm-invoice\n',
-    );
-    click('Save');
-    await screen.findByText('Saved.');
-    expect(requests('PUT', `${FLOWS}/F1`)[0]!.body).toMatchObject({ secret });
-    expect(screen.queryByLabelText('Generated secret')).toBeNull();
-  });
-
   it('asks before leaving a draft', async () => {
     const router = open('F1');
     await screen.findByLabelText('Name');
     expect(closingWarns()).toBe(false);
-    type('Signing secret', SECRET);
+    type('Name', 'Draft');
     expect(closingWarns()).toBe(true);
     fireEvent.click(screen.getByRole('link', { name: 'Elsewhere' }));
     await screen.findByRole('alertdialog');
     click('Keep editing');
     expect(router.state.location.pathname).toBe('/setup/invoice/flows/F1');
-    expect(input('Signing secret').value).toBe(SECRET);
+    expect(input('Name').value).toBe('Draft');
     fireEvent.click(screen.getByRole('link', { name: 'Elsewhere' }));
     await screen.findByRole('alertdialog');
     click('Leave');
@@ -401,8 +334,7 @@ describe('a flow', () => {
     await screen.findByLabelText('Name');
     type('Name', 'Billing');
     fireEvent.click(input('Created'));
-    type('Webhook URL', 'https://flows.example.com/webhook/abc');
-    type('Signing secret', SECRET);
+    fireEvent.click(await screen.findByRole('radio', { name: 'Send to billing' }));
     click('Save');
     await waitFor(() => expect(requests('POST', FLOWS)).toHaveLength(1));
     fireEvent.click(screen.getByRole('link', { name: 'Elsewhere' }));
@@ -430,8 +362,7 @@ describe('a flow', () => {
     screen.getByText(/even if the user who pressed the button cannot see them/);
     screen.getByText(/An inactive button is not shown/);
     type('Name', 'Send to billing');
-    type('Webhook URL', 'https://flows.example.com/webhook/abc');
-    type('Signing secret', SECRET);
+    fireEvent.click(await screen.findByRole('radio', { name: 'Send to billing' }));
     click('Save');
     screen.getByText('Choose at least one role.');
     expect(document.activeElement).toBe(input('Roles that see the button'));
@@ -446,19 +377,17 @@ describe('a flow', () => {
     click('Save');
     await waitFor(() => expect(router.state.location.pathname).toBe('/setup/invoice/flows/F9'));
     expect(requests('POST', FLOWS).map((r) => r.body)).toEqual([
-      { kind: 'button', roles: ['R2'], label: 'Send to billing', is_active: true, events: [], watched_fields: [], sent_fields: [], ignored_user_id: null, url: 'https://flows.example.com/webhook/abc', secret: SECRET },
+      { kind: 'button', roles: ['R2'], label: 'Send to billing', is_active: true, events: [], watched_fields: [], sent_fields: [], ignored_user_id: null, flow_id: 8, flow_name: 'Send to billing' },
     ]);
   });
 
-  it('shows the saved button, and what to paste so that Flowman reports the end', async () => {
+  it('shows the saved button', async () => {
     const button = flow({ kind: 'button', events: [], watched_fields: [], ignored_user: null, roles: [{ id: 'R1', name: 'Sales' }] });
     routes[`GET ${FLOWS}`] = () => [200, { flows: [button] }];
     routes[`PUT ${FLOWS}/F1`] = () => refused(400, 'validation_failed', 'role "R1" not found', 'roles');
     open('F1');
     await screen.findByLabelText('Name');
     expect([input('When a button is pressed').checked, input('After the record is saved').checked]).toEqual([true, false]);
-    // eslint-disable-next-line no-template-curly-in-string -- подстановку делает Flowman
-    expect(screen.getByLabelText('Report of the end').textContent).toBe('onEnd:\n  endpoint: "cred://api/flow-runs/${ .payload.id }"\n  credentials: mycrm\n');
     type('Name', 'Renamed');
     click('Save');
     await screen.findByText('role "R1" not found');
@@ -486,10 +415,8 @@ describe('the moment, the flow and the records', () => {
   it.each([
     ['before a save', before(), { kind: 'before', on_failure: 'skip', flow_id: 7, flow_name: 'Check the discount', condition: before().condition }],
     ['after a save', before({ kind: 'events', on_failure: null, events: ['changed', 'restored'] }), { flow_id: 7, flow_name: 'Check the discount', condition: before().condition, events: ['changed', 'restored'] }],
-    ['after a save, by address', flow({ condition: before().condition }), { condition: before().condition }],
     ['with an expression', before({ condition: { conditions: [...before().condition!.conditions], expression: 'NOT 1 OR 2' } }), { kind: 'before', on_failure: 'skip', flow_id: 7, flow_name: 'Check the discount', condition: { conditions: before().condition!.conditions, expression: 'NOT 1 OR 2' } }],
   ])('are sent back as they were: %s', async (_name, one, own) => {
-    connect();
     await openSaved(one);
     await renamed();
     expect(saved()).toEqual([
@@ -498,7 +425,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('are sent back as they were: a button with a chosen flow', async () => {
-    connect();
     await openSaved(flow({ kind: 'button', events: [], watched_fields: [], ignored_user: null, roles: [{ id: 'R1', name: 'Sales' }], flow_id: 8, flow_name: 'Send to billing' }));
     await renamed();
     expect(saved()).toEqual([
@@ -506,14 +432,12 @@ describe('the moment, the flow and the records', () => {
     ]);
   });
 
-  it('start a new flow with the list of the connected Flowman', async () => {
-    connect();
+  it('start a new flow with the list of Flowman', async () => {
     routes[`POST ${FLOWS}`] = () => [201, flow({ id: 'F9' })];
     routes[`GET ${FLOWS}/F9/deliveries`] = () => [200, { total: 0, rows: [] }];
     const router = open('new');
     // Описание — у самого выбора.
     await screen.findByRole('radio', { name: 'Check the discount', description: 'Refuses more than 30%' });
-    expect(screen.queryByLabelText('Webhook URL')).toBeNull();
     type('Name', 'Discounts');
     fireEvent.click(input('Created'));
     click('Save');
@@ -540,18 +464,14 @@ describe('the moment, the flow and the records', () => {
     ]);
   });
 
-  it('keep what was typed for another moment and source, and send only what the chosen one has', async () => {
-    connect();
+  it('keep what was typed for another moment, and send only what the chosen one has', async () => {
     routes['GET /api/records/role'] = () => [200, { records: [{ id: 'R1', name: 'Sales' }], total: 1, limit: 8, offset: 0 }];
     await openSaved(before({ kind: 'events', on_failure: null, events: ['changed', 'restored'] }));
     await screen.findByRole('radio', { name: 'Send to billing' });
-    fireEvent.click(input('Webhook address'));
-    type('Webhook URL', 'https://flows.example.com/webhook/abc');
-    type('Signing secret', SECRET);
 
-    // До сохранения адреса и возврата из корзины не бывает.
+    // До сохранения возврата из корзины не бывает.
     fireEvent.click(input('Before the record is saved'));
-    expect([screen.queryByLabelText('Webhook URL'), screen.queryByLabelText('Restored'), screen.queryByLabelText('Webhook address')]).toEqual([null, null, null]);
+    expect(screen.queryByLabelText('Restored')).toBeNull();
     expect(input('Do not save the record').checked).toBe(true);
     fireEvent.click(input('Save without it'));
     fireEvent.click(input('Created'));
@@ -564,18 +484,15 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('come back when the moment is switched there and back', async () => {
-    connect();
     await openSaved(before({ kind: 'events', on_failure: null, events: ['changed', 'restored'] }));
-    fireEvent.click(input('Webhook address'));
-    type('Webhook URL', 'https://flows.example.com/webhook/abc');
-    type('Signing secret', SECRET);
+    fireEvent.click(await screen.findByRole('radio', { name: 'Send to billing' }));
     fireEvent.click(input('Before the record is saved'));
     fireEvent.click(input('Deleted'));
     fireEvent.click(input('When a button is pressed'));
     expect(screen.queryByRole('radiogroup', { name: 'Which records' })).toBeNull();
     fireEvent.click(input('After the record is saved'));
     expect([input('Restored').checked, input('Deleted').checked]).toEqual([true, true]);
-    expect([input('Webhook URL').value, input('Signing secret').value]).toEqual(['https://flows.example.com/webhook/abc', SECRET]);
+    screen.getByText('Chosen flow: Send to billing');
     // Условие — и то, что в редакторе, и то, что уйдёт.
     fireEvent.click(input('All records'));
     expect(screen.queryByRole('group', { name: 'Condition 1' })).toBeNull();
@@ -585,12 +502,11 @@ describe('the moment, the flow and the records', () => {
     await waitFor(() => expect(saved()).toHaveLength(1));
     expect(saved()[0]).toEqual({
       label: 'Discounts', is_active: true, events: ['changed', 'deleted', 'restored'], watched_fields: ['amount'], sent_fields: ['name', 'amount'], ignored_user_id: 'U7',
-      condition: before().condition, url: 'https://flows.example.com/webhook/abc', secret: SECRET,
+      condition: before().condition, flow_id: 8, flow_name: 'Send to billing',
     });
   });
 
   it('are sent back as they were when only another condition is touched', async () => {
-    connect();
     routes['GET /api/objects/invoice'] = () => [
       200,
       testInvoice([
@@ -629,7 +545,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('are created once, however many times they are sent', async () => {
-    connect();
     let answer!: (created: Answer) => void;
     routes[`POST ${FLOWS}`] = () => new Promise<Answer>((resolve) => (answer = resolve));
     routes[`GET ${FLOWS}/F9/deliveries`] = () => [200, { total: 0, rows: [] }];
@@ -649,7 +564,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('take the reader to what has to be finished', async () => {
-    connect();
     await openSaved(before({ condition: null }));
     fireEvent.click(input('Only records that meet conditions'));
     click('Save');
@@ -667,7 +581,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('take the reader to an unfinished condition, not to an empty row above it', async () => {
-    connect();
     await openSaved(before({ condition: null }));
     fireEvent.click(input('Only records that meet conditions'));
     click('Add condition');
@@ -679,7 +592,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('say that a flow before a save sees only the chosen fields', async () => {
-    connect();
     await openSaved(before({ sent_fields: [] }));
     const NOTHING = /^No fields are chosen: the flow does not see any values/;
     screen.getByText(NOTHING);
@@ -693,7 +605,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('leave the conditions and the events behind when a button starts the flow', async () => {
-    connect();
     routes['GET /api/records/role'] = () => [200, { records: [{ id: 'R1', name: 'Sales' }], total: 1, limit: 8, offset: 0 }];
     await openSaved(before({ roles: [{ id: 'R1', name: 'Sales' }] }));
     fireEvent.click(input('When a button is pressed'));
@@ -705,19 +616,7 @@ describe('the moment, the flow and the records', () => {
     });
   });
 
-  it('need an address of their own when the list is left', async () => {
-    connect();
-    await openSaved(before({ kind: 'events', on_failure: null }));
-    fireEvent.click(input('Webhook address'));
-    expect(screen.queryByText(/is saved; leave blank to keep/)).toBeNull();
-    click('Save');
-    screen.getByText('Enter the webhook address of the flow.');
-    screen.getByText('Enter or generate the signing secret.');
-    expect(saved()).toEqual([]);
-  });
-
   it('drop the conditions only when every record is chosen', async () => {
-    connect();
     await openSaved(before());
     fireEvent.click(input('All records'));
     click('Save');
@@ -726,7 +625,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('are not saved with conditions left unfinished', async () => {
-    connect();
     await openSaved(before({ condition: null }));
     fireEvent.click(input('Only records that meet conditions'));
     click('Save');
@@ -743,7 +641,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('ask about the fields of related records too, but not what only validation rules know', async () => {
-    connect();
     app.objects = [{ name: 'account', label: 'Account' } as ObjectInfo];
     routes['GET /api/objects/invoice'] = () => [
       200,
@@ -759,7 +656,6 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('show a refusal of the conditions, of the flow and of the choice where they are', async () => {
-    connect();
     await openSaved(before());
     const refuse = async (answer: Answer, label: string) => {
       routes[`PUT ${FLOWS}/F1`] = () => answer;
@@ -782,23 +678,21 @@ describe('the moment, the flow and the records', () => {
     expect((await screen.findByRole('alert')).textContent).toBe('filter by "amount": not a number');
   });
 
-  it('can be saved while Flowman does not answer', async () => {
-    connect();
-    routes['GET /api/flowman/flows'] = () => refused(502, 'flowman_unavailable', 'Flowman did not answer');
+  it('can be saved while the flows do not work', async () => {
+    routes['GET /api/flowman/flows'] = () => refused(503, 'flowman_unavailable', 'the flows do not work now');
     await openSaved(before());
-    expect((await screen.findByRole('alert')).textContent).toBe('Flowman did not answer');
+    expect((await screen.findByRole('alert')).textContent).toBe('the flows do not work now');
     screen.getByText('Chosen flow: Check the discount');
-    expect(screen.getByRole('link', { name: 'Flowman connection' }).getAttribute('href')).toBe('/flowman-connection');
     await renamed();
     expect(saved()[0]).toMatchObject({ flow_id: 7, flow_name: 'Check the discount' });
-    routes['GET /api/flowman/flows'] = () => [200, { flows: LISTED, is_own: false }];
+    list(LISTED);
     click('Try again');
     expect((await screen.findByRole<HTMLInputElement>('radio', { name: 'Check the discount' })).checked).toBe(true);
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('warn that the chosen flow is no longer in the list, and keep it', async () => {
-    connect([LISTED[1]]);
+    list([LISTED[1]]);
     await openSaved(before());
     await screen.findByText(/^This flow is no longer in the list of Flowman/);
     await renamed();
@@ -806,9 +700,10 @@ describe('the moment, the flow and the records', () => {
   });
 
   it('do not take another flow with the same number for the chosen one', async () => {
-    connect([{ id: 7, name: 'Delete old deals', description: null }]);
+    // Пробел на конце сервер отбросит: сравнивать надо уже без него.
+    list([{ id: 7, name: 'Delete old deals ', description: null }]);
     await openSaved(before());
-    await screen.findByText(/is now called “Delete old deals”/);
+    await screen.findByText(/is now called “Delete old deals /);
     const other = screen.getByRole<HTMLInputElement>('radio', { name: 'Delete old deals' });
     expect(other.checked).toBe(false);
     fireEvent.click(other);
@@ -819,41 +714,46 @@ describe('the moment, the flow and the records', () => {
     expect(saved()[0]).toMatchObject({ flow_id: 7, flow_name: 'Delete old deals' });
   });
 
-  it('lead to the connection when there is none', async () => {
-    open('new');
-    await screen.findByLabelText('Webhook URL');
+  it('say what to put into the flow, and what a flow before a save may do', async () => {
+    const WITHIN = /are a part of this save/;
+    await openSaved(before({ kind: 'events', on_failure: null }));
+    screen.getByText(/The changes a flow makes do not start it again/);
+    expect(screen.getByRole('link', { name: 'Open the flows' }).getAttribute('href')).toBe('/flowman/');
+    expect(screen.getByLabelText('Flow trigger').textContent).toBe('schedule:\n  mycrm: {}\n');
+    expect(screen.queryByText(WITHIN)).toBeNull();
+    expect(screen.queryByLabelText('Example of an answer')).toBeNull();
     fireEvent.click(input('Before the record is saved'));
-    expect(screen.getByRole('link', { name: 'Connect Flowman' }).getAttribute('href')).toBe('/flowman-connection');
-    expect(requests('GET', '/api/flowman/flows')).toEqual([]);
-    type('Name', 'Discounts');
-    fireEvent.click(input('Created'));
-    click('Save');
-    screen.getByText('Choose a flow.');
-    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Connect Flowman' }));
-  });
-
-  it('remind of the user the flow writes as, and what a flow before a save may do', async () => {
-    connect();
-    const LOOP = /starts itself again and again/;
-    const LOCKED = /must not write the same record with a step/;
-    await openSaved(before({ kind: 'events', on_failure: null, ignored_user: null }));
-    const hint = screen.getByText(LOOP);
-    expect(document.getElementById(input('Ignore changes made by').getAttribute('aria-describedby')!)!.contains(hint)).toBe(true);
-    expect(screen.queryByText(LOCKED)).toBeNull();
-    fireEvent.click(input('Changed'));
-    expect(screen.queryByText(LOOP)).toBeNull();
-    fireEvent.click(input('Changed'));
-    fireEvent.click(input('Before the record is saved'));
-    expect(screen.queryByText(LOOP)).toBeNull();
-    screen.getByText(LOCKED);
+    screen.getByText(WITHIN);
     expect(screen.getByLabelText('Flow trigger').textContent).toBe('schedule:\n  mycrm: {}\n');
     expect(screen.getByLabelText('Example of an answer').textContent).toContain('${ {changes: [');
   });
 
+  it('have to be chosen again when the flow was in a separate Flowman', async () => {
+    const left = flow({ is_active: false, flow_id: null, flow_name: 'Old billing' });
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [left] }];
+    open();
+    await screen.findByRole('link', { name: 'Send to billing' });
+    expect([...screen.getAllByRole('row')[1]!.querySelectorAll('td')].slice(2, 4).map((cell) => cell.textContent)).toEqual(['Not chosen', 'No']);
+    cleanup();
+
+    const LEFT = /was in a separate Flowman, which CRM no longer calls/;
+    await openSaved(left);
+    expect(screen.getByText(LEFT).textContent).toContain('It was called “Old billing”.');
+    fireEvent.click(input('Active'));
+    click('Save');
+    screen.getByText('Choose a flow.');
+    expect(saved()).toEqual([]);
+    routes[`PUT ${FLOWS}/F1`] = () => [200, flow()];
+    fireEvent.click(await screen.findByRole('radio', { name: 'Send to billing' }));
+    click('Save');
+    await screen.findByText('Saved.');
+    expect(saved()[0]).toMatchObject({ is_active: true, flow_id: 8, flow_name: 'Send to billing' });
+    expect(screen.queryByText(LEFT)).toBeNull();
+  });
+
   it('look for the runs of a flow before a save in Flowman, not among deliveries', async () => {
-    connect();
     await openSaved(before());
-    expect(screen.getByRole('link', { name: 'Open Executions in Flowman' }).getAttribute('href')).toBe('https://flows.example.com/executions');
+    expect(screen.getByRole('link', { name: 'Open Executions in Flowman' }).getAttribute('href')).toBe('/flowman/executions');
     expect(screen.queryByRole('region', { name: 'Deliveries' })).toBeNull();
     // Стал флоу после сохранения — появились и доставки.
     routes[`PUT ${FLOWS}/F1`] = () => [200, before({ kind: 'events', on_failure: null })];
@@ -866,7 +766,6 @@ describe('the moment, the flow and the records', () => {
 
 describe('deliveries of a flow', () => {
   it('stay in sight while some are left after the switch to before a save', async () => {
-    connect();
     routes[`GET ${FLOWS}/F1/deliveries`] = () => [200, { total: 1, rows: [delivery()] }];
     await openSaved(before({ kind: 'events', on_failure: null, counts: { pending: 0, failed: 1 } }));
     routes[`PUT ${FLOWS}/F1`] = () => [200, before({ counts: { pending: 0, failed: 1 } })];
@@ -885,8 +784,8 @@ describe('deliveries of a flow', () => {
       delivery(),
       delivery({ id: 'D2', event: 'deleted', record_id: 'a01000002', record_name: null, status: 'pending', attempts: 1, next_try_at: '2027-03-04T08:00:00Z', error: 'no connection', finished_date: null }),
       delivery({ id: 'D3', event: 'created', status: 'done', attempts: 1, error: null, run_id: '481' }),
-      // Доставлено, но флоу настроен не так: предупреждение видно и здесь.
-      delivery({ id: 'D4', event: 'created', status: 'done', attempts: 1, error: 'the flow answers with its output: set respond: accepted', run_id: null }),
+      // Предупреждение о доставленном: так писали до миграции 0112.
+      delivery({ id: 'D4', event: 'created', status: 'done', attempts: 1, error: 'made-up warning', run_id: null }),
     ];
     routes[`GET ${DELIVERIES}`] = () => [200, { total: 4, rows }];
     open('F1');
@@ -899,7 +798,7 @@ describe('deliveries of a flow', () => {
     // Карточки нет — нет и ссылки.
     expect(screen.queryByRole('link', { name: 'a01000002' })).toBeNull();
     expect(done!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', '', '481']);
-    expect(warned!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', 'the flow answers with its output: set respond: accepted', '–']);
+    expect(warned!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', 'made-up warning', '–']);
     expect(screen.getAllByRole('button', { name: /^Retry (?!all)/ })).toHaveLength(1);
   });
 
@@ -1011,61 +910,5 @@ describe('deliveries of a flow', () => {
     await screen.findByText('Nothing has been sent yet.');
     type('Status', 'failed');
     await screen.findByText('No deliveries with this status.');
-  });
-});
-
-describe('flows of the CRM itself', () => {
-  const own = (flows: unknown[] = LISTED) => {
-    app.me = { flows: true };
-    routes['GET /api/flowman/flows'] = () => [200, { flows, is_own: true }];
-  };
-
-  it('offers them without a connection and says whose flow is chosen', async () => {
-    own();
-    routes[`POST ${FLOWS}`] = () => [201, flow({ id: 'F2' })];
-    open('new');
-    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Billing' } });
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Created' }));
-    fireEvent.click(await screen.findByRole('radio', { name: /Send to billing/ }));
-    expect(screen.queryByText(/Flowman is not connected/)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(requests('POST', FLOWS)).toHaveLength(1));
-    expect(requests('POST', FLOWS)[0]?.body).toMatchObject({ is_own: true, flow_id: 8, flow_name: 'Send to billing' });
-  });
-
-  it('does not ask for a credential or for a user to ignore', async () => {
-    own();
-    await openSaved(flow({ is_own: true, flow_id: 8, flow_name: 'Send to billing', host: null, ignored_user: null }));
-    expect(await screen.findByText(/mycrm: \{\}/)).toBeTruthy();
-    expect(screen.queryByText(/is a credential of the type/)).toBeNull();
-    expect(screen.queryByText(/starts itself again and again/)).toBeNull();
-    expect(screen.getByText(/The changes a flow makes do not start it again/)).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Open the flows' }).getAttribute('href')).toBe('/flowman/');
-  });
-
-  it('leads from a flow before the save to its runs', async () => {
-    own();
-    await openSaved(before({ is_own: true, host: null }));
-    expect(screen.getByRole('link', { name: 'Open Executions in Flowman' }).getAttribute('href')).toBe('/flowman/executions');
-    expect(screen.getByText(/are a part of this save/)).toBeTruthy();
-  });
-
-  it('does not take a flow of another Flowman for its own with the same number', async () => {
-    own();
-    await openSaved(before({ is_own: false }));
-    expect(await screen.findByText(/This flow is in the connected Flowman/)).toBeTruthy();
-    const same = screen.getByRole<HTMLInputElement>('radio', { name: /Check the discount/ });
-    expect(same.checked).toBe(false);
-    fireEvent.click(same);
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(saved()).toHaveLength(1));
-    expect(saved()[0]).toMatchObject({ is_own: true, flow_id: 7 });
-  });
-
-  it('says so when its own flows do not work and the list is of another Flowman', async () => {
-    connect();
-    await openSaved(before({ is_own: true, host: null }));
-    expect(await screen.findByText(/its own flows do not work now/)).toBeTruthy();
-    expect(screen.queryByText(/no longer in the list/)).toBeNull();
   });
 });

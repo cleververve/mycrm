@@ -250,7 +250,6 @@ fn routes() -> Vec<(&'static str, String)> {
 /// Договор (`docs/program-access.md`), а не список сервера: разойдутся — тест упадёт.
 fn is_for_programs(method: &str, path: &str) -> bool {
     path.starts_with("/api/records/") && path != "/api/records/{object}/{id}/translations" && !path.starts_with("/api/records/{object}/{id}/flows")
-        || (method, path) == ("POST", "/api/flow-runs/{call}")
         || matches!((method, path), ("GET", "/api/objects" | "/api/objects/{object}" | "/api/me" | "/api/search" | "/api/phone-matches") | ("POST", "/api/names"))
 }
 
@@ -523,7 +522,7 @@ async fn a_change_by_a_program_starts_flows_that_do_not_ignore_it(db: PgPool) {
     crm.ok("root", "PATCH", "objects/account/fields/account_number", Some(json!({ "external_id": true }))).await;
     for (label, ignored) in [("Hears all", Value::Null), ("Ignores dana", json!(crm.ids["dana"]))] {
         let flow = json!({ "label": label, "is_active": true, "events": ["created", "changed"], "watched_fields": [], "sent_fields": ["phone"],
-            "ignored_user_id": ignored, "url": "https://flows.example/webhook/made-up", "secret": "made-up secret for the tests" });
+            "ignored_user_id": ignored, "flow_id": 3, "flow_name": "Made up" });
         crm.ok("root", "POST", "objects/account/flows", Some(flow)).await;
     }
     let path = "records/account/by/account_number/A-1";

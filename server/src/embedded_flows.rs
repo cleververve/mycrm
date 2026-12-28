@@ -72,9 +72,9 @@ impl Flows {
     /// `crm` — приложение CRM: к нему идут шаги `mycrm`. `flowman` — его же, `AppState::flowman`: через него записи найдут эти
     /// флоу. `var` — переменные окружения. Зовётся внутри tokio.
     pub async fn start(db: &PgPool, flowman: &Flowman, crm: Router, start: Start, var: impl Fn(&str) -> Option<String>) -> Self {
-        flowman.own_starts();
+        flowman.starts();
         let flows = Self::started(db, crm, start, var).await;
-        flowman.own_started(if let Self::Work(own) = &flows { Some(own) } else { None });
+        flowman.started(if let Self::Work(engine) = &flows { Some(engine.clone()) } else { None });
         flows
     }
 
@@ -217,7 +217,7 @@ impl Records for OwnRecords {
 }
 
 /// Концы запусков, которые начали записи.
-struct Runs(PgPool);
+pub struct Runs(pub PgPool);
 
 impl Ends for Runs {
     fn ended<'a>(&'a self, call: &'a str, ended: Ended) -> BoxFuture<'a, bool> {

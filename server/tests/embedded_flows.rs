@@ -81,7 +81,8 @@ async fn start_over(db: &PgPool, key: Option<&str>, start: Start, within: impl F
         "CRM_FLOWS_DATABASE_MAX_OPEN_CONNS" => Some("5".to_owned()),
         _ => None,
     };
-    let mut state = AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Health::default() };
+    // На занятой машине обычного срока пачки не хватает и тысяче коротких обращений, а сроки эти тесты не проверяют.
+    let mut state = AppState { db: db.clone(), secure_cookies: true, trigger_time: 6 * TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Health::default() };
     let flows = Flows::start(db, &state.flowman.clone(), within(app(state.clone())), start, var).await;
     state.health = Health::with_flows(flows.work());
     let flowman = state.flowman.clone();
@@ -228,7 +229,7 @@ async fn flows_have_their_own_place(db: PgPool) {
     assert_eq!(page.text, "the editor of flows");
     assert!(page.headers["content-security-policy"].to_str().unwrap().contains("script-src 'self'"));
     assert_eq!(crm.get("/flowman", &root).await.headers["location"], "/flowman/");
-    assert_eq!(crm.get("/flowman-connection", &root).await.status, 404);
+    assert_eq!(crm.get("/flowman-other", &root).await.status, 404);
 
     let plain = crm.get("/flowman/assets/app.js", &root).await;
     let packed = crm.send("GET", "/flowman/assets/app.js", &[("cookie", &root), ("accept-encoding", "gzip")], None).await;
@@ -429,7 +430,8 @@ async fn the_crm_works_without_flows(db: PgPool) {
     expect(start(&db, Some(OTHER_KEY), USUAL).await, &root, json!(false), "log").await;
 }
 
-/// Настоящая программа: флоу в ней работают, а проба на копии ни одного не начинает. Доставки прежних флоу — в `flows.rs`.
+/// Настоящая программа: флоу в ней работают и её записи их зовут, остановка не оставляет доставок в аренде, а проба на копии ни
+/// одного не начинает.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_program_runs_flows_and_a_rehearsal_does_not(db: PgPool) {
     let crm = start(&db, Some(KEY), USUAL).await;
@@ -477,7 +479,26 @@ async fn the_program_runs_flows_and_a_rehearsal_does_not(db: PgPool) {
     let made = ask(&address, "POST", "/flowman/api/flows", &often.to_string()).await;
     assert!(made.starts_with("HTTP/1.1 20"), "{made}");
     crm.more(DONE, 0).await;
+    let mut called = flow("called");
+    called["definition"]["schedule"] = json!({"mycrm": {}});
+    let called = ask(&address, "POST", "/flowman/api/flows", &called.to_string()).await;
+    let called: Value = serde_json::from_str(called.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let subscription = json!({"label": "x", "is_active": true, "events": ["created"], "watched_fields": [], "sent_fields": [], "ignored_user_id": null,
+                              "flow_id": called["id"], "flow_name": "called"});
+    let made = ask(&address, "POST", "/api/objects/account/flows", &subscription.to_string()).await;
+    assert!(made.starts_with("HTTP/1.1 201"), "{made}");
+    let save = async |name: &str| assert!(ask(&address, "POST", "/api/records/account", &json!({ "name": name }).to_string()).await.starts_with("HTTP/1.1 201"));
+    save("Quick").await;
+    crm.more("SELECT count(*) FROM crm.flow_delivery WHERE run_status = 'completed'", 0).await;
+    // Начать запуск нельзя, пока таблица занята: остановка застанет вызов в пути.
+    let mut held = db.begin().await.unwrap();
+    sqlx::raw_sql("LOCK TABLE flowman.executions IN EXCLUSIVE MODE").execute(&mut *held).await.unwrap();
+    save("Slow").await;
+    crm.more("SELECT count(*) FROM crm.flow_delivery WHERE status = 'sending'", 0).await;
     assert!(stop(server).await.success());
+    let left: Vec<(String, i32)> = sqlx::query_as("SELECT status, attempts FROM crm.flow_delivery ORDER BY number").fetch_all(&db).await.unwrap();
+    assert_eq!(left, [("done".to_string(), 1), ("pending".to_string(), 1)]);
+    held.rollback().await.unwrap();
 
     let all = "SELECT count(*) FROM flowman.executions";
     let before = crm.number(all).await;

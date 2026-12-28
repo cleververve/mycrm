@@ -97,7 +97,7 @@ export function FlowList({ object }: { object: string }) {
                   {startedBy(flow)}
                   {flow.condition !== null && <div className="hint">{t('Only records that meet conditions')}</div>}
                 </td>
-                <td>{flow.flow_name ?? flow.host}</td>
+                <td>{flow.flow_id === null ? t('Not chosen') : flow.flow_name}</td>
                 <td>{flow.is_active ? t('Yes') : t('No')}</td>
                 {/* У флоу до сохранения доставок обычно нет: ноль ничего бы не значил. */}
                 <td>{hasDeliveries(flow) ? flow.counts.pending : '–'}</td>

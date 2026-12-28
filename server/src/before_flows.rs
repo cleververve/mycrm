@@ -1,16 +1,13 @@
 //! Флоу до сохранения (MC-74, контракт — `docs/flows.md`): вся группа пачки — один вызов, и сохранение ждёт ответа. Флоу
 //! меняет поля записей или отклоняет их, как before-триггер, и идёт раньше триггеров: [`Run::fire_all`].
 //!
-//! Флоу встроенного Flowman вызывают функцией (MC-84), подключённого — по сети.
-//!
 //! Сбой вызова — отказ записям либо, по настройке, сохранение без флоу; отказ самого флоу действует всегда. В журнал и в
-//! текст ошибки не идут ни слова Flowman, ни адрес, ни данные.
+//! текст ошибки не идут ни слова Flowman, ни данные.
 
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use flowman_client::{Called, Error, Note};
 use flowman_server::{Cause, Refused};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
@@ -21,12 +18,12 @@ use tokio::time::{sleep_until, timeout};
 use crate::batch::same_value;
 use crate::error::{ApiError, FieldError};
 use crate::filter::Moment;
-use crate::flowman::{Chain, Link};
-use crate::{flow_condition, flow_steps};
+use crate::flowman::Chain;
 use crate::meta::ObjectMeta;
 use crate::records::check_references;
 use crate::rules::known_zone;
 use crate::triggers::{Event, Run, Subject, rejected};
+use crate::{flow_condition, flow_steps};
 
 /// Записей в одном вызове.
 const MAX_RECORDS: usize = 200;
@@ -48,8 +45,6 @@ struct Flow {
     watched_fields: Vec<String>,
     sent_fields: Vec<String>,
     flow_id: i64,
-    /// Флоу встроенного Flowman.
-    is_own: bool,
     /// Сбой вызова сохранению не мешает.
     is_optional: bool,
     condition: Option<Value>,
@@ -58,8 +53,6 @@ struct Flow {
 /// Флоу объекта до сохранения, по названию.
 pub(crate) struct Flows {
     list: Vec<Flow>,
-    /// Подключённый Flowman.
-    link: Option<Link>,
     /// Колонки таблицы: у формул и отметок просмотра правки не ищут.
     columns: Vec<String>,
     /// Время транзакции.
@@ -82,7 +75,7 @@ async fn load(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta) -> Resul
         return Ok(flows.clone());
     }
     let list: Vec<Flow> = sqlx::query_as(
-        "SELECT id::text, label, events, watched_fields, sent_fields, flow_id, is_own, on_failure = 'skip' AS is_optional, condition FROM crm.flow_subscription
+        "SELECT id::text, label, events, watched_fields, sent_fields, flow_id, on_failure = 'skip' AS is_optional, condition FROM crm.flow_subscription
           WHERE object_rel = $1::regclass AND kind = 'before' AND is_active AND ignored_user_id IS DISTINCT FROM $2
           ORDER BY lower(label), id",
     )
@@ -93,17 +86,14 @@ async fn load(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta) -> Resul
     let flows = if list.is_empty() {
         None
     } else {
-        let (url, token, columns, at): (Option<String>, Option<String>, _, _) = sqlx::query_as(
-            r#"SELECT url, token,
-                      ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped),
-                      to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
-                 FROM (SELECT) one LEFT JOIN crm.flowman_connection ON true"#,
+        let (columns, at) = sqlx::query_as(
+            r#"SELECT ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped),
+                      to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
         )
         .bind(obj.table())
         .fetch_one(conn)
         .await?;
-        let link = url.zip(token).map(|(url, token)| Link { url, token });
-        Some(Arc::new(Flows { list, link, columns, at }))
+        Some(Arc::new(Flows { list, columns, at }))
     };
     run.before_flows.insert(obj.name.clone(), flows.clone());
     Ok(flows)
@@ -121,7 +111,7 @@ pub(crate) async fn any(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta
 impl Flow {
     /// Флоу, который сам привёл к этой правке, она не запускает.
     fn starts_on(&self, event: Event, chain: &Chain) -> bool {
-        let is_cause = self.is_own && chain.flows().contains(&self.flow_id);
+        let is_cause = chain.flows().contains(&self.flow_id);
         !is_cause && event_name(event).is_some_and(|name| self.events.iter().any(|event| event == name))
     }
 
@@ -276,12 +266,7 @@ async fn call(
     });
     let deadline = run.start_deadline(conn).await?;
     let limit = deadline.saturating_duration_since(Instant::now()).min(LONGEST_CALL).min(run.time_limit() / 2);
-    let answered = match &flows.link {
-        _ if flow.is_own => decide(run, conn, flow.flow_id, &body, sent.len(), limit).await?,
-        Some(link) => ask(run, link, flow.flow_id, &body, limit).await.and_then(|output| decisions(output, sent.len())),
-        // Подключение не удалить, пока им пользуются.
-        None => Err(Problem::Unavailable),
-    };
+    let answered = decide(run, conn, flow.flow_id, &body, sent.len(), limit).await?;
     let changes = match answered {
         Ok(changes) => changes,
         Err(problem) => {
@@ -323,7 +308,7 @@ async fn call(
     Ok(())
 }
 
-/// Ответ встроенного флоу о `count` записях. Его шаги `mycrm` исполняет само сохранение, пока ждёт ([`flow_steps`]); ответа нет или он негоден —
+/// Ответ флоу о `count` записях. Его шаги `mycrm` исполняет само сохранение, пока ждёт ([`flow_steps`]); ответа нет или он негоден —
 /// не остаётся и ничего из сделанного ими. `Err` снаружи — поломка соединения.
 async fn decide(run: &mut Run, conn: &mut PgConnection, flow: i64, body: &Value, count: usize, limit: Duration) -> Result<Result<Vec<Change>, Problem>, ApiError> {
     let chain = run.flowman.chain();
@@ -335,9 +320,9 @@ async fn decide(run: &mut Run, conn: &mut PgConnection, flow: i64, body: &Value,
     let end = tokio::time::Instant::now() + limit;
     let mut savepoint = conn.begin().await?;
     let decided = async {
-        let Ok(Some(own)) = timeout(limit, run.flowman.own()).await else { return Err(Problem::Unavailable) };
+        let Ok(Some(engine)) = timeout(limit, run.flowman.engine()).await else { return Err(Problem::Unavailable) };
         let (records, mut asked) = flow_steps::steps();
-        let mut decision = pin!(own.decide(flow, body.to_string().into_bytes(), cause, records));
+        let mut decision = pin!(engine.decide(flow, body.to_string().into_bytes(), cause, records));
         loop {
             // Начатую просьбу доводят до конца: брошенная на полпути, она оставила бы ход сохранения в неизвестном виде. Время
             // каждого запроса к базе ограничено.
@@ -363,33 +348,11 @@ async fn decide(run: &mut Run, conn: &mut PgConnection, flow: i64, body: &Value,
 impl From<Refused> for Problem {
     fn from(refused: Refused) -> Self {
         match refused {
-            Refused::Unknown => Self::Refused(404),
-            Refused::Unfit(_) => Self::Refused(400),
-            Refused::Denied => Self::Refused(403),
+            Refused::Unknown | Refused::Unfit(_) | Refused::Denied => Self::Refused(refused),
             Refused::Busy => Self::Unavailable,
             Refused::Suspended(_) => Self::Unfinished,
             Refused::Failed(_) | Refused::Internal => Self::Failed,
         }
-    }
-}
-
-/// Выход флоу. Запрос брошен — Flowman запуск отменит.
-async fn ask(run: &Run, link: &Link, flow: i64, body: &Value, limit: Duration) -> Result<Value, Problem> {
-    let asked = async { run.flowman.flows(link, limit)?.decide(flow, body).await };
-    match timeout(limit, asked).await {
-        Err(_) => Err(Problem::Silent),
-        Ok(Ok(Called::Output(output))) => Ok(output),
-        Ok(Ok(Called::Note(Note::Suspended { .. }))) => Err(Problem::Unfinished),
-        // Flowman останавливается: запуск он записал, но решения сейчас не даст.
-        Ok(Ok(Called::Note(Note::Accepted { .. }))) => Err(Problem::Unavailable),
-        Ok(Ok(Called::Note(_))) => Err(Problem::Unreadable),
-        Ok(Err(error)) => Err(match error {
-            Error::NotSent(_) | Error::Refused { status: 425 | 429, .. } | Error::Uncertain { status: Some(408 | 502..=504), .. } => Problem::Unavailable,
-            Error::Refused { status, .. } | Error::Uncertain { status: Some(status @ 400..=499), .. } => Problem::Refused(status),
-            Error::Uncertain { status: None, .. } => Problem::Silent,
-            Error::Uncertain { status: Some(200..=299), .. } => Problem::Unreadable,
-            _ => Problem::Failed,
-        }),
     }
 }
 
@@ -398,7 +361,7 @@ async fn ask(run: &Run, link: &Link, flow: i64, body: &Value, limit: Duration) -
 enum Problem {
     Silent,
     Unavailable,
-    Refused(#[allow(dead_code, reason = "код ответа — для журнала")] u16),
+    Refused(#[allow(dead_code, reason = "почему — для журнала")] Refused),
     Failed,
     Unfinished,
     /// Флоу запускают друг друга слишком долго.

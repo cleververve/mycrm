@@ -177,7 +177,7 @@ describe('flows of a record', () => {
   });
 
   it('are not waited for when they are old', async () => {
-    // Флоу без onEnd остаётся начатым навсегда.
+    // Долгий флоу идёт и сутками.
     card.runs = [run({ is_recent: false, status: 'done', run_status: 'started' })];
     await open();
     await passHour();
@@ -297,17 +297,16 @@ describe('flows of a record', () => {
     expect(screen.queryByRole('link')).toBeNull();
     cleanup();
 
-    const url = 'https://flows.example.com/executions';
     card.runs = [
-      { ...runs[1]!, error: null, run_error: 'Communication error: 502', run_id: 41, flowman_url: url },
-      { ...runs[0]!, event: 'changed', error: 'Flowman refused with 404', run_error: null, run_id: null, flowman_url: url },
+      { ...runs[1]!, error: null, run_error: 'Communication error: 502', run_id: 41 },
+      { ...runs[0]!, event: 'changed', error: 'the flow does not exist', run_error: null, run_id: null },
     ];
     await open(true);
     const [failed, refused] = cells();
     expect(failed!.slice(5)).toEqual(['Communication error: 502', 'Run 41']);
-    expect(refused!.slice(5)).toEqual(['Flowman refused with 404', 'Runs']);
+    expect(refused!.slice(5)).toEqual(['the flow does not exist', 'Runs']);
     expect(refused![2]).toBe('DanaChanged');
-    expect(screen.getByRole('link', { name: 'Run 41' }).getAttribute('href')).toBe(url);
+    expect(screen.getByRole('link', { name: 'Run 41' }).getAttribute('href')).toBe('/flowman/executions');
     expect(screen.getAllByRole('link', { name: 'Send to billing' })[0]!.getAttribute('href')).toBe('/setup/invoice/flows/B1');
   });
 });

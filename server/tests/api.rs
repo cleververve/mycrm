@@ -24151,7 +24151,7 @@ async fn an_order_made_by_the_database_starts_a_flow(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     let (s, _) = subscriber(&u).await;
     let flow = json!({ "label": "Orders", "is_active": true, "events": ["created", "changed"], "watched_fields": [], "sent_fields": ["quote_id", "total"],
-        "ignored_user_id": null, "url": "https://flows.example/webhook/made-up", "secret": "made-up secret for the tests" });
+        "ignored_user_id": null, "flow_id": 3, "flow_name": "Made up" });
     u.ok("root", "POST", "objects/sales_order/flows", Some(flow)).await;
     let quote = new_quote(&u, &s.deal, true).await;
     accept_with(&u, &quote, json!([year(&s.seat, 10)])).await;
@@ -26841,7 +26841,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     // Сервер и клиент знают одни и те же страницы.
     let client = include_str!("../../web/src/lib/apps.ts");
     let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
-    assert_eq!(pages.len(), 20);
+    assert_eq!(pages.len(), 19);
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }

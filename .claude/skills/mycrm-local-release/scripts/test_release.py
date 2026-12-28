@@ -500,7 +500,7 @@ class ReleaseTest(unittest.TestCase):
         self.git(folder, 'add', '-A')
         self.git(folder, 'commit', '-qm', text)
         sha = self.git(folder, 'rev-parse', 'HEAD')
-        (self.tree / 'server/Cargo.toml').write_text(f'flowman-client = {{ git = "x", rev = "other" }}\nflowman-server = {{ git = "x", rev = "{sha}" }}\n')
+        (self.tree / 'server/Cargo.toml').write_text(f'flowman-server = {{ git = "x", rev = "{sha}" }}\n')
         self.commit(self.tree, OLD)
         return sha
 

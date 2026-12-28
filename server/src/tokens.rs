@@ -4,9 +4,8 @@
 //! пускает и администратора. В базе — только SHA-256 токена; ни в журнал, ни в ошибку он не попадает.
 
 use axum::Json;
-use axum::extract::{FromRequestParts, MatchedPath, Path, Request, State};
+use axum::extract::{MatchedPath, Path, Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -48,7 +47,6 @@ const FOR_PROGRAMS: &[(&str, &[Method])] = &[
     ("/api/records/{object}/{id}/approval", &[Method::GET, Method::POST]),
     ("/api/records/{object}/{id}/action-plans", &[Method::GET, Method::POST]),
     ("/api/records/{object}/{id}/action-plans/preview", &[Method::GET]),
-    ("/api/flow-runs/{call}", &[Method::POST]),
 ];
 
 /// Пользователь, от имени которого пришла программа; кладут в запрос только [`admit`] и шаг встроенного флоу
@@ -58,19 +56,6 @@ pub struct Program {
     pub user: CurrentUser,
     /// Id токена.
     pub token: String,
-}
-
-/// Для маршрутов, где человеку делать нечего.
-impl FromRequestParts<AppState> for Program {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        if let Some(program) = parts.extensions.get::<Program>() {
-            return Ok(program.clone());
-        }
-        CurrentUser::from_request_parts(parts, state).await?;
-        Err(ApiError::new(StatusCode::FORBIDDEN, "only_for_programs", "only a program with an API token can do this"))
-    }
 }
 
 /// Токен из заголовка `Authorization: Bearer`; негодный заголовок — пустой токен. `None` — заголовка нет, и решает сессия.

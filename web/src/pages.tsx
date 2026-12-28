@@ -38,7 +38,6 @@ const DashboardPage = onDemand(() => import('./pages/DashboardPage'), 'Dashboard
 const Dashboards = onDemand(() => import('./pages/Dashboards'), 'Dashboards');
 const FieldPage = onDemand(() => import('./pages/FieldPage'), 'FieldPage');
 const FlowPage = onDemand(() => import('./pages/FlowPage'), 'FlowPage');
-const FlowmanPage = onDemand(() => import('./pages/FlowmanPage'), 'FlowmanPage');
 const ForecastPage = onDemand(() => import('./pages/ForecastPage'), 'ForecastPage');
 const HomeSetup = onDemand(() => import('./pages/HomeSetup'), 'HomeSetup');
 const ImportPage = onDemand(() => import('./pages/ImportPage'), 'ImportPage');
@@ -106,7 +105,6 @@ const router = createBrowserRouter(
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="billing-settings" element={<BillingSettingsPage />} />
         <Route path="currencies" element={<CurrenciesPage />} />
-        <Route path="flowman-connection" element={<FlowmanPage />} />
         <Route path="languages" element={<LanguagesPage />} />
         <Route path="languages/:code" element={<TranslationsPage />} />
         <Route path="custom-labels" element={<CustomLabelsPage />} />

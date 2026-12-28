@@ -6,10 +6,10 @@
 ## Правка сразу в двух репозиториях
 
 - Пока Flowman не закоммичен — временный раздел в `.cargo/config.toml`, путь до своей рабочей копии:
-  `[patch."https://github.com/cleververve/flowman.git"]`, `flowman-client = { path = "…/rust/client" }`, `flowman-server = { path = "…/rust/server" }`.
+  `[patch."https://github.com/cleververve/flowman.git"]`, `flowman-server = { path = "…/rust/server" }`.
   Он же стирает `source` у `flowman-*` в `server/Cargo.lock`.
-- Перед коммитом, по порядку: закоммитить Flowman; `git checkout -- .cargo/config.toml server/Cargo.lock`; вписать новый полный SHA в `server/Cargo.toml` (два
-  места); `cargo metadata >/dev/null`; в `git diff server/Cargo.lock` должны смениться только строки `source` у `flowman-*` и свои новые зависимости.
+- Перед коммитом, по порядку: закоммитить Flowman; `git checkout -- .cargo/config.toml server/Cargo.lock`; вписать новый полный SHA в `server/Cargo.toml`;
+  `cargo metadata >/dev/null`; в `git diff server/Cargo.lock` должны смениться только строки `source` у `flowman-*` и свои новые зависимости.
   `cargo update -p flowman-server` после подмены отвечает «did not match any packages»: сперва вернуть `Cargo.lock`.
 - Коммита ещё нет на GitHub — cargo берёт его из соседнего репозитория: `CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1
   GIT_CONFIG_KEY_0=url.<путь к flowman>.insteadOf GIT_CONFIG_VALUE_0=https://github.com/cleververve/flowman.git`. Так же запускать `server_tests.py` и `release.py`.

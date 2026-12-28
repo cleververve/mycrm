@@ -224,7 +224,7 @@ describe('the menu', () => {
     await screen.findByText('A page');
     expect(screen.queryByRole('button', { name: /^App: / })).toBeNull();
     expect(menu()).toEqual(['Home', 'Account', 'Lead', 'Product', 'Role', 'Dashboards', 'Reports', 'Price Rules', 'Price Procedures',
-      'Configuration Rules', 'Document Templates', 'Billing Settings', 'Currencies', 'Languages', 'Custom labels', 'Flowman connection', 'Sales Plans', 'Object Manager', 'Apps']);
+      'Configuration Rules', 'Document Templates', 'Billing Settings', 'Currencies', 'Languages', 'Custom labels', 'Sales Plans', 'Object Manager', 'Apps']);
   });
 });
 

@@ -1,20 +1,18 @@
-//! Флоу на карточке записи (MC-71, контракт — `docs/flows.md`): кнопки, последние запуски и сообщение Flowman о конце запуска.
+//! Флоу на карточке записи (MC-71, контракт — `docs/flows.md`): кнопки, последние запуски и чем они кончились.
 //! Нажатие — та же доставка, что и событие записи: отправляет её [`crate::flow_worker`].
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
-use crate::error::{ApiError, ApiJson};
+use crate::error::ApiError;
 use crate::flows::{RUN_STATUS, said, wake};
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::record_not_found;
-use crate::tokens::Program;
 use crate::{AppState, begin_as};
 
 const SHOWN_RUNS: i64 = 10;
@@ -65,8 +63,7 @@ pub async fn of_record(
 }
 
 async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Result<Vec<Value>, ApiError> {
-    // `id` — порядковый номер, а не номер доставки: тем сообщают о конце запуска, и знать его остальным незачем. От адреса
-    // webhook виден один узел, и страницы отдельного запуска, известной по его номеру, у редактора Flowman нет.
+    // `id` — порядковый номер: номер вызова знает только администратор.
     // Свой запрос у каждого из двух: по условию «администратор или нажатие» индекс нажатий не взять.
     let seen = if user.is_admin { "true".to_string() } else { format!("d.event = 'requested' AND {VISIBLE}") };
     let mut runs: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -75,9 +72,7 @@ async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Resu
                     'user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = d.user_id),
                     'created_date', d.created_date, 'is_recent', d.created_date > now() - interval '1 hour',
                     'status', d.status, 'run_status', {RUN_STATUS}, 'run_ended_at', d.run_ended_at)
-                || CASE WHEN $2 THEN jsonb_build_object('error', d.error, 'run_error', d.run_error, 'run_id', d.run_id,
-                                                        'flowman_url', CASE WHEN s.is_own THEN '/flowman/'
-                                                                            ELSE coalesce(substring(s.url FROM '^https?://[^/]+/'), (SELECT rtrim(url, '/') || '/' FROM crm.flowman_connection)) END || 'executions') ELSE '{{}}' END
+                || CASE WHEN $2 THEN jsonb_build_object('error', d.error, 'run_error', d.run_error, 'run_id', d.run_id) ELSE '{{}}' END
            FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id
           WHERE d.record_id = $3 AND d.status <> 'skipped' AND {seen}
           ORDER BY d.number DESC LIMIT $4"
@@ -151,34 +146,6 @@ pub async fn press(
     Ok((StatusCode::ACCEPTED, Json(json!({ "id": number }))))
 }
 
-/// Чем кончился запуск, по словам Flowman (`onEnd`). Ключи, которых CRM не читает (`started_at` и будущие), не мешают.
-#[derive(Deserialize)]
-pub struct Ended {
-    execution_id: i64,
-    status: Status,
-    #[serde(default)]
-    error: Option<RunError>,
-    ended_at: String,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Status {
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-impl Status {
-    fn name(self) -> &'static str {
-        match self {
-            Status::Completed => "completed",
-            Status::Failed => "failed",
-            Status::Cancelled => "cancelled",
-        }
-    }
-}
-
 /// Конец запуска в том виде, в каком его хранят доставки.
 pub(crate) struct RunEnd {
     pub run: i64,
@@ -187,14 +154,6 @@ pub(crate) struct RunEnd {
     pub error: Option<String>,
     /// Секунды от начала 1970 года.
     pub at: f64,
-}
-
-#[derive(Deserialize)]
-struct RunError {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    title: Option<String>,
-    detail: Option<String>,
 }
 
 /// Название (а нет его — вид) ошибки и подробности одной строкой, без управляющих знаков и не длиннее [`MAX_ERROR`]; сказать нечего — `None`.
@@ -209,24 +168,6 @@ pub(crate) fn error_text([kind, title, detail]: [Option<String>; 3]) -> Option<S
         return Some(text).filter(|text| !text.is_empty());
     }
     Some(text.chars().take(MAX_ERROR - 1).chain(['…']).collect())
-}
-
-/// `POST /api/flow-runs/{call}` — запуск этого вызова кончился: 204.
-pub async fn ended(
-    State(state): State<AppState>,
-    _program: Program,
-    Path(call): Path<String>,
-    ApiJson(body): ApiJson<Ended>,
-) -> Result<StatusCode, ApiError> {
-    let Some(at) = seconds(&state.db, &body.ended_at).await? else {
-        return Err(ApiError::bad_request("validation_failed", "ended_at must be a date and time").with_field("ended_at"));
-    };
-    let error = body.error.and_then(|error| error_text([error.kind, error.title, error.detail]));
-    let end = RunEnd { run: body.execution_id, status: body.status.name(), error, at };
-    if note_end(&state.db, &call, &end).await? {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    Err(ApiError::not_found("this delivery does not exist: it may be too old"))
 }
 
 /// Меняет только состояние запуска у всех доставок вызова; `false` — такого вызова нет. Сообщение приходит дважды, не по порядку и
@@ -252,16 +193,6 @@ pub(crate) async fn note_end(db: &PgPool, call: &str, end: &RunEnd) -> Result<bo
     .bind(end.at)
     .fetch_one(db)
     .await
-}
-
-/// Время в секундах; `None` — это не время. База понимает и «infinity» с «tomorrow»: такой конец был бы верен навсегда. Поэтому
-/// время начинается с цифры.
-async fn seconds(db: &PgPool, text: &str) -> Result<Option<f64>, sqlx::Error> {
-    if !text.starts_with(|c: char| c.is_ascii_digit()) || text.contains('\0') {
-        return Ok(None);
-    }
-    let sql = "SELECT CASE WHEN pg_input_is_valid($1, 'timestamptz') THEN extract(epoch FROM $1::timestamptz)::float8 END";
-    sqlx::query_scalar(sql).bind(text).fetch_one(db).await
 }
 
 /// Похож ли текст на номер вызова: сравнивать `call_id::text` значило бы читать всю таблицу.

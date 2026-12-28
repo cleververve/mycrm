@@ -47,7 +47,6 @@ The password is asked on the terminal, or read from the first line of stdin.";
 ///                        (для разработки); по умолчанию cookie только для HTTPS;
 ///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным;
 ///   CRM_BACKUPS        — папка ежедневных копий базы: перестали сниматься — скажет администратору (docs/backup.md);
-///   CRM_FLOWMAN_CA     — файл PEM со своим центром сертификации серверов Flowman, в дополнение к общеизвестным (docs/flows.md);
 ///   CRM_FLOWS_KEY      — ключ, которым зашифрованы учётные данные флоу; без него флоу выключены. Остальные CRM_FLOWS_… и CRM_URL —
 ///                        docs/embedded-flows.md;
 ///   CRM_REHEARSAL      — `true` у пробы на копии базы: сервер отвечает, но сам ничего не начинает и наружу не шлёт;
@@ -210,13 +209,9 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => None,
     };
-    let flowman_roots = match env::var_os("CRM_FLOWMAN_CA") {
-        Some(file) => flow_worker::roots(file.as_ref()).map_err(|e| format!("CRM_FLOWMAN_CA: {e}"))?,
-        None => Vec::new(),
-    };
     let is_rehearsal = flag("CRM_REHEARSAL")?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    let flowman = Flowman::new(flowman_roots);
+    let flowman = Flowman::default();
     let mut state = AppState { db: db.clone(), secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman: flowman.clone(), seats: Seats::default(), limits: Limits::default(), health: Health::default() };
     // Шаги флоу идут к приложению с теми же местами; о том, работают ли флоу, оно ещё не знает, но его об этом и не спросят.
     let start = Start { may_migrate: flag(MIGRATE)?, is_rehearsal };

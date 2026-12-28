@@ -2412,14 +2412,9 @@ export interface FlowInput {
   condition?: ListFilter;
   /** Только у `before`, и там он нужен. */
   on_failure?: FlowOnFailure;
-  /** Флоу встроенного Flowman; без ключа — подключённого. */
-  is_own?: boolean;
-  /** Флоу из списка; тогда адреса и секрета нет. */
-  flow_id?: number;
-  flow_name?: string;
-  /** Адрес и секрет сервер не показывает; при правке нет ключа — останутся прежние. */
-  url?: string;
-  secret?: string;
+  flow_id: number;
+  /** Как флоу называется сейчас. */
+  flow_name: string;
 }
 
 export interface Flow {
@@ -2434,20 +2429,16 @@ export interface Flow {
   ignored_user: { id: string; name: string } | null;
   condition: ListFilter | null;
   on_failure: FlowOnFailure | null;
-  /** Флоу встроенного Flowman, а не подключённого: номера у них свои. */
-  is_own: boolean;
-  /** `null` — вписан адрес webhook. */
+  /** `null` — флоу был у прежнего, отдельного Flowman: подписка выключена, пока не выберут другой. */
   flow_id: number | null;
   /** Как флоу назывался, когда его выбрали. */
   flow_name: string | null;
-  /** Узел сохранённого адреса или подключённого Flowman; у встроенного — `null`. */
-  host: string | null;
   counts: { pending: number; failed: number };
   last_done_at: string | null;
 }
 
 export type DeliveryStatus = 'pending' | 'sending' | 'done' | 'failed';
-/** Чем кончился запуск, по словам Flowman; `started` — ещё не сообщал или сообщать не настроен. */
+/** Чем кончился запуск, по словам Flowman; `started` — ещё не сообщал. */
 export type FlowRunStatus = 'started' | 'completed' | 'failed' | 'cancelled';
 
 export interface FlowDelivery {
@@ -2479,19 +2470,7 @@ export interface FlowDeliveries {
   rows: FlowDelivery[];
 }
 
-/** Подключение Flowman: одно на CRM. Сам токен сервер не показывает. */
-export interface FlowmanConnection {
-  url: string;
-  /** Последние четыре знака токена. */
-  token_tail: string;
-}
-
-/** Флоу, которые можно выбрать: встроенного Flowman, если он работает, иначе подключённого. */
-export interface FlowmanFlows {
-  is_own: boolean;
-  flows: FlowmanFlow[];
-}
-
+/** Флоу, который можно выбрать. */
 export interface FlowmanFlow {
   id: number;
   name: string;
@@ -2520,7 +2499,6 @@ export interface FlowRun {
   error?: string | null;
   run_error?: string | null;
   run_id?: number | null;
-  flowman_url?: string;
 }
 
 export interface RecordFlows {
@@ -2951,17 +2929,7 @@ export const api = {
   previewPlanTemplate: (object: string, template: PlanTemplateInput) =>
     request<{ steps: PlanDates }>('POST', `/objects/${enc(object)}/action-plan-templates/preview`, { template }).then((r) => r.steps),
 
-  /** `null` — не подключён. */
-  flowman: (signal?: AbortSignal) => request<FlowmanConnection | null>('GET', '/flowman', undefined, signal),
-
-  /** Без `token` остаётся прежний, если сервер тот же. */
-  connectFlowman: (body: { url: string; token?: string }) => request<FlowmanConnection>('PUT', '/flowman', body),
-
-  disconnectFlowman: () => request<void>('DELETE', '/flowman'),
-
-  flowmanFlows: (signal?: AbortSignal) => request<FlowmanFlows>('GET', '/flowman/flows', undefined, signal),
-  /** Список подключённого Flowman, хотя бы встроенный и работал. */
-  connectedFlows: () => request<FlowmanFlows>('GET', '/flowman/flows?connected=true').then((r) => r.flows),
+  flowmanFlows: (signal?: AbortSignal) => request<{ flows: FlowmanFlow[] }>('GET', '/flowman/flows', undefined, signal).then((r) => r.flows),
 
   listFlows: (object: string, signal?: AbortSignal) =>
     request<{ flows: Flow[] }>('GET', `/objects/${enc(object)}/flows`, undefined, signal).then((r) => r.flows),

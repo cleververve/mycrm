@@ -1159,3 +1159,89 @@ async fn migration_0095_keeps_a_delivery_that_is_being_sent(db: PgPool) {
         sqlx::query_as("SELECT a.name, d.call_id = d.id FROM crm.flow_delivery d JOIN crm.account a ON a.id = d.record_id ORDER BY 1").fetch_all(&db).await.unwrap();
     assert_eq!(numbered, [("leased".to_string(), Some(true)), ("sent".to_string(), Some(true)), ("waits".to_string(), None)]);
 }
+
+/// 0112: подписка на флоу отдельного Flowman остаётся, но выключенной и без флоу — номер совпал бы с чужим своим. Своих она не
+/// касается.
+#[sqlx::test(migrations = false)]
+async fn migration_0112_retires_flows_of_another_flowman(db: PgPool) {
+    migrate(&db, 1..=111).await;
+    let load = "SELECT set_config('crm.user_id', crm.system_user_id(), true);
+                INSERT INTO crm.flowman_connection (url, token) VALUES ('http://127.0.0.1/', 'made-up token for the test');
+                INSERT INTO crm.flow_subscription (object_rel, label, kind, is_active, events, watched_fields, sent_fields, url, secret)
+                VALUES ('crm.account', 'address', 'events', true, '{created}', '{}', '{name}', 'http://127.0.0.1/webhook/x', 'made-up secret for the test');
+                INSERT INTO crm.flow_subscription (object_rel, label, kind, is_active, events, watched_fields, sent_fields, flow_id, flow_name, is_own, on_failure)
+                VALUES ('crm.account', 'before', 'before', true, '{created}', '{}', '{name}', 3, 'Check', false, 'refuse'),
+                       ('crm.contact', 'chosen', 'events', true, '{created}', '{}', '{name}', 3, 'Chosen', false, NULL),
+                       ('crm.contact', 'own', 'events', true, '{created}', '{}', '{name}', 3, 'Own', true, NULL);
+                INSERT INTO crm.app (label, position, audience, tabs) VALUES ('Link', 90, 'admins', jsonb_build_array(jsonb_build_object('type', 'page', 'name', 'flowman')));
+                SELECT crm.set_flow_trigger('crm.account'), crm.set_flow_trigger('crm.contact');
+                INSERT INTO crm.account (name) VALUES ('done'), ('gone'), ('leased'), ('waits');
+                INSERT INTO crm.contact (last_name) VALUES ('Ann');
+                UPDATE crm.flow_delivery d
+                   SET status = a.status, call_id = gen_random_uuid(), leased_until = CASE a.status WHEN 'sending' THEN now() END, finished_date = CASE a.status WHEN 'done' THEN now() END,
+                       record_gone = a.name = 'gone'
+                  FROM (SELECT id, name, CASE name WHEN 'done' THEN 'done' WHEN 'leased' THEN 'sending' ELSE 'pending' END AS status FROM crm.account) a WHERE a.id = d.record_id;
+                UPDATE crm.flow_delivery SET run_id = 4711";
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(load).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let tabs = "SELECT a.label, array_agg(t ->> 'name' ORDER BY n) FROM crm.app a, jsonb_array_elements(a.tabs) WITH ORDINALITY e (t, n)
+                 WHERE a.label IN ('Setup', 'Link') GROUP BY a.label ORDER BY 1";
+    let was: Vec<(String, Vec<String>)> = sqlx::query_as(tabs).fetch_all(&db).await.unwrap();
+    assert!(was[1].1.contains(&"flowman".to_string()), "{was:?}");
+    migrate(&db, 112..=112).await;
+
+    let now: Vec<(String, Vec<String>)> = sqlx::query_as(tabs).fetch_all(&db).await.unwrap();
+    let setup = was[1].1.iter().filter(|name| *name != "flowman").cloned().collect();
+    assert_eq!(now, [("Link".to_string(), vec!["flows".to_string()]), ("Setup".to_string(), setup)]);
+
+    let flows: Vec<(String, bool, Option<i64>, Option<String>)> =
+        sqlx::query_as("SELECT label, is_active, flow_id, flow_name FROM crm.flow_subscription ORDER BY 1").fetch_all(&db).await.unwrap();
+    let flow = |label: &str, is_active, id, name: Option<&str>| (label.to_string(), is_active, id, name.map(str::to_string));
+    assert_eq!(flows, [flow("address", false, None, None), flow("before", false, None, Some("Check")), flow("chosen", false, None, Some("Chosen")), flow("own", true, Some(3), Some("Own"))]);
+    let stands: Vec<String> = sqlx::query_scalar("SELECT tgrelid::regclass::text FROM pg_trigger WHERE tgname = '_a_flow_event'").fetch_all(&db).await.unwrap();
+    assert_eq!(stands, ["crm.contact"]);
+    let deliveries: Vec<(String, String, Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT s.label || ' ' || coalesce(a.name, 'Ann'), d.status, d.error, d.payload
+           FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id LEFT JOIN crm.account a ON a.id = d.record_id ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let delivery = |label: &str, status: &str, name: &str| {
+        let error = (status == "failed").then(|| "no flow is chosen: choose one and retry".to_string());
+        (label.to_string(), status.to_string(), error, if name.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "name": name }) })
+    };
+    assert_eq!(
+        deliveries,
+        [
+            delivery("address done", "done", "done"),
+            delivery("address gone", "failed", ""),
+            delivery("address leased", "failed", "leased"),
+            delivery("address waits", "failed", "waits"),
+            delivery("chosen Ann", "failed", "Ann"),
+            delivery("own Ann", "pending", "Ann"),
+        ]
+    );
+
+    let numbered: Vec<String> = sqlx::query_scalar("SELECT s.label FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id WHERE d.run_id IS NOT NULL")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(numbered, ["own"]);
+
+    // Записи сохраняются, событие получает только свой флоу; включить подписку без флоу нельзя.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql("SELECT set_config('crm.user_id', crm.system_user_id(), true); INSERT INTO crm.account (name) VALUES ('new'); INSERT INTO crm.contact (last_name) VALUES ('Bob')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let pending: Vec<String> = sqlx::query_scalar("SELECT s.label FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id WHERE d.status = 'pending'")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(pending, ["own", "own"]);
+    let on = sqlx::query("UPDATE crm.flow_subscription SET is_active = true WHERE label = 'address'").execute(&db).await.unwrap_err();
+    assert!(on.to_string().contains("flow_subscription_flow_check"), "{on}");
+}

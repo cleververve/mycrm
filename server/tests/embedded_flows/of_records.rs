@@ -46,7 +46,7 @@ impl Within {
     /// Подписка на записи `object`; `more` — что в ней не обычное.
     async fn subscribe(&self, object: &str, flow: i64, more: Value) -> String {
         let mut body = json!({"label": format!("flow {flow}"), "is_active": true, "events": ["created", "changed"], "watched_fields": [],
-                              "sent_fields": ["name", "phone"], "ignored_user_id": null, "flow_id": flow, "flow_name": "any", "is_own": true});
+                              "sent_fields": ["name", "phone"], "ignored_user_id": null, "flow_id": flow, "flow_name": "any"});
         body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         self.made(&format!("/api/objects/{object}/flows"), body).await["id"].as_str().unwrap().to_owned()
     }
@@ -98,21 +98,13 @@ async fn a_saved_record_starts_a_flow_without_a_network(db: PgPool) {
     let fails = crm.flow("fails", json!([{"a": {"raise": {"error": {"type": "https://x.test/lost", "status": 500, "title": "Lost", "detail": "no luck"}}}}])).await;
     let silent = crm.crm.send("POST", "/flowman/api/flows", &[("cookie", &crm.root)], Some(flow("silent"))).await.json();
 
-    // Подключения нет, а список есть: в нём те, что позволили записям себя звать.
+    // В списке — те, что позволили записям себя звать.
     let listed = crm.ask("GET", "/api/flowman/flows", None).await.json();
     let ids: Vec<i64> = listed["flows"].as_array().unwrap().iter().map(|flow| flow["id"].as_i64().unwrap()).collect();
-    assert_eq!((&listed["is_own"], ids), (&json!(true), vec![fails, writes]), "{listed}");
-    assert_eq!(crm.ask("GET", "/api/flowman/flows?connected=true", None).await.json()["error"]["code"], "not_connected");
-    let body = json!({"label": "x", "is_active": true, "events": ["created"], "watched_fields": [], "sent_fields": [], "ignored_user_id": null,
-                      "flow_id": writes, "flow_name": "writes"});
-    assert_eq!(crm.ask("POST", "/api/objects/account/flows", Some(body)).await.json()["error"]["code"], "not_connected");
-
-    let first = crm.subscribe("account", writes, json!({})).await;
+    assert_eq!(ids, [fails, writes], "{listed}");
+    crm.subscribe("account", writes, json!({})).await;
     crm.subscribe("account", fails, json!({})).await;
     crm.subscribe("account", silent["id"].as_i64().unwrap(), json!({"events": ["deleted"]})).await;
-    let shown = crm.ask("GET", "/api/objects/account/flows", None).await.json();
-    let shown = shown["flows"].as_array().unwrap().iter().find(|flow| flow["id"] == first.as_str()).unwrap().clone();
-    assert_eq!((&shown["is_own"], &shown["host"], &shown["flow_id"]), (&json!(true), &Value::Null, &json!(writes)));
 
     let account = crm.account(json!({"name": "Acme"})).await;
     crm.settled().await;
@@ -121,7 +113,7 @@ async fn a_saved_record_starts_a_flow_without_a_network(db: PgPool) {
     let runs = crm.ask("GET", &format!("/api/records/account/{account}/flows"), None).await.json()["runs"].clone();
     let run = |label: String| runs.as_array().unwrap().iter().find(|run| run["flow"]["label"] == label.as_str()).unwrap_or_else(|| panic!("{runs}")).clone();
     let (good, bad) = (run(format!("flow {writes}")), run(format!("flow {fails}")));
-    assert_eq!((&good["run_status"], &good["error"], &good["flowman_url"]), (&json!("completed"), &Value::Null, &json!("/flowman/executions")));
+    assert_eq!((&good["run_status"], &good["error"]), (&json!("completed"), &Value::Null));
     assert_eq!((&bad["run_status"], &bad["run_error"]), (&json!("failed"), &json!("Lost: no luck")));
     let run: i64 = sqlx::query_scalar("SELECT id FROM flowman.executions WHERE flow_id = $1").bind(writes).fetch_one(&db).await.unwrap();
     assert_eq!(good["run_id"], run);

@@ -48,7 +48,7 @@ const REHEARSALS: [&str; 5] =
     ["/api/objects/{object}/triggers/test", "/api/price-rules/try", "/api/price-procedures/try", "/api/mail/check", "/api/auth/login"];
 
 /// Пишут, но записей не запирают: очередь не для них.
-const UNQUEUED: [&str; 4] = ["/api/flow-runs/{call}", "/api/auth/login", "/api/auth/logout", "/api/auth/password"];
+const UNQUEUED: [&str; 3] = ["/api/auth/login", "/api/auth/logout", "/api/auth/password"];
 
 pub(crate) fn path(request: &Request) -> &str {
     request.extensions().get::<MatchedPath>().map_or("", MatchedPath::as_str)

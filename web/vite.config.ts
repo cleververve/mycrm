@@ -39,7 +39,7 @@ export default defineConfig({
     proxy: {
       // xfwd: сервер видит адрес того, кто вошёл, а не этого компьютера (docs/security.md).
       '/api': { target: server, xfwd: true },
-      // Редактор флоу и webhook — у сервера; `/flowman-connection` — страница самой CRM.
+      // Редактор флоу и webhook — у сервера.
       '^/flowman(/|$)': { target: server, xfwd: true },
     },
     // Страницу CRM не показать во фрейме чужого сайта: щелчки по ней можно было бы подставить.

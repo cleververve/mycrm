@@ -5,7 +5,7 @@ import { api, ApiError, type FlowButton, type FlowRun } from '../api';
 import { useAsync, useTabVisible } from '../hooks';
 import { ignoreKeyRepeat } from '../lib/assignments';
 import { formatDateTime } from '../lib/fields';
-import { eventLabel, isAwaited, isStuck, nextLook, runLabel } from '../lib/flows';
+import { RUNS_PATH, eventLabel, isAwaited, isStuck, nextLook, runLabel } from '../lib/flows';
 import { t } from '../lib/i18n';
 import { staysUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
@@ -166,7 +166,7 @@ function Runs({ object, runs, isAdmin }: { object: string; runs: FlowRun[]; isAd
             {isAdmin && <td>{[run.error, run.run_error].filter(Boolean).join('; ')}</td>}
             {isAdmin && (
               <td>
-                <a href={run.flowman_url} target="_blank" rel="noreferrer">
+                <a href={RUNS_PATH} target="_blank" rel="noreferrer">
                   {run.run_id == null ? t('Runs', {}, 'noun') : t('Run {number}', { number: run.run_id })}
                 </a>
               </td>

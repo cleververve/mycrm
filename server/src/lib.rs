@@ -198,8 +198,6 @@ pub fn app(state: AppState) -> Router {
         .route("/api/records/{object}/{id}/approval", get(approvals::of_record).post(approvals::submit))
         .route("/api/records/{object}/{id}/flows", get(record_flows::of_record))
         .route("/api/records/{object}/{id}/flows/{button}", post(record_flows::press))
-        .route("/api/flow-runs/{call}", post(record_flows::ended))
-        .route("/api/flowman", get(flowman::get).put(flowman::put).delete(flowman::delete))
         .route("/api/flowman/flows", get(flowman::flows))
         .route("/api/approvals", get(approvals::list))
         .route("/api/approvals/count", get(approvals::count))
