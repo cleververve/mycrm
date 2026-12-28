@@ -9,7 +9,7 @@ import { ListSettings } from '../components/ListSettings';
 import { onDemand } from '../components/onDemand';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
-import { CLOSED_DAYS, MAX_CARD_FIELDS, cardFields, columnFields, hiddenText, laneFields } from '../lib/board';
+import { CLOSED_DAYS, MAX_CARD_FIELDS, cardFields, columnFields, hiddenText, laneFields, type Person } from '../lib/board';
 import { currencyColumns } from '../lib/currencies';
 import { NO_FILTER, filterKey, filterRecordIds, parseFilterParam } from '../lib/filters';
 import { t } from '../lib/i18n';
@@ -51,6 +51,8 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   );
 
   const [version, setVersion] = useState(0);
+  /** Чьи дорожки добавили на доску: до ухода со страницы, в настройку доски они не попадают. */
+  const [people, setPeople] = useState<readonly Person[]>([]);
   const [error, setError] = useState<Error | null>(null);
   const [counts, setCounts] = useState(NO_COUNTS);
   // Представление удалили, пока доска открыта: перечень перечитывается, как у таблицы.
@@ -235,6 +237,8 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         board={board}
         query={query}
         version={version}
+        people={people}
+        onPerson={(person) => setPeople((now) => [...now, person])}
         sortFields={sortFields}
         onSort={(next) => setSortRef.current(next ?? view.sort)}
         onCounts={setCounts}

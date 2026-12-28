@@ -3783,6 +3783,20 @@ fieldset.events > label {
 
 /* --- Доска списка (docs/board.md) ---------------------------------------- */
 
+.board-person .lookup {
+  width: min(280px, 100%);
+}
+
+.board-person .lookup input {
+  width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
 .board-box {
   flex: 1;
   min-height: 420px;

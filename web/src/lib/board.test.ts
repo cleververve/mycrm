@@ -67,6 +67,9 @@ it('дорожки людей: сначала я, остальные по име
   const places = peoplePlaces(['u2', 'u1', null, 'u3', 'u4'], { id: 'u1', name: 'Ann' }, (id) => names[id] ?? null);
   expect(places.map((p) => p.label)).toEqual(['Ann (me)', 'Bob', 'Unknown user', 'Zoe', '']);
   expect(peoplePlaces([], { id: 'u1', name: 'Ann' }, () => null)).toHaveLength(1);
+  // Добавленные — сразу за своей, по одному разу: и те, у кого записи с тех пор появились, и сам смотрящий.
+  const added = [{ id: 'u5', name: 'Kim' }, { id: 'u3', name: 'Bob' }, { id: 'u1', name: 'Ann' }];
+  expect(peoplePlaces(['u2', 'u3', null], { id: 'u1', name: 'Ann' }, (id) => names[id] ?? null, added).map((p) => p.label)).toEqual(['Ann (me)', 'Kim', 'Bob', 'Zoe', '']);
 });
 
 it('просрочено — срок в прошлом у незавершённой записи', () => {

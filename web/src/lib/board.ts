@@ -109,12 +109,22 @@ export function picklistPlaces(field: FieldMeta, filled: (value: string | null) 
   return [empty, ...places].filter(({ value, inactive }) => (value !== null && !inactive) || filled(value));
 }
 
-/** Дорожки людей: сначала смотрящий — даже если записей у него нет, чтобы было куда взять, — затем по имени. */
-export function peoplePlaces(values: readonly (string | null)[], me: { id: string; name: string } | null, nameOf: (id: string) => string | null): Place[] {
-  const others = [...new Set(values)].flatMap((id) => (id === null || id === me?.id ? [] : [{ value: id, label: nameOf(id) ?? t('Unknown user'), inactive: false }]));
+export interface Person {
+  id: string;
+  name: string;
+}
+
+/**
+ * Дорожки людей: сначала смотрящий — даже если записей у него нет, чтобы было куда взять, — и те, кого он добавил на доску сам
+ * (`added`), затем по имени.
+ */
+export function peoplePlaces(values: readonly (string | null)[], me: Person | null, nameOf: (id: string) => string | null, added: readonly Person[] = []): Place[] {
+  const asked = added.filter(({ id }) => id !== me?.id);
+  const others = [...new Set(values)].flatMap((id) => (id === null || id === me?.id || asked.some((person) => person.id === id) ? [] : [{ value: id, label: nameOf(id) ?? t('Unknown user'), inactive: false }]));
   others.sort((a, b) => a.label.localeCompare(b.label));
   return [
     ...(me ? [{ value: me.id, label: t('{name} (me)', { name: me.name }), inactive: false }] : []),
+    ...asked.map(({ id, name }) => ({ value: id, label: name, inactive: false })),
     ...others,
     ...(values.includes(null) ? [{ value: null, label: '', inactive: false }] : []),
   ];

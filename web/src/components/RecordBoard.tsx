@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import {
   KANBAN_RU_RU_LOCALE_TEXT,
@@ -14,7 +14,7 @@ import '@cleververve/datagrid/kanban/style.css';
 import { ApiError, api, type Board, type BoardCounts, type FieldMeta, type ListQuery, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
 import { acceptQuestion, daysText, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
-import { fitsField, isOverdue, moveChanges, peoplePlaces, picklistPlaces, placeId, placeIdValue, placeValue, type Place } from '../lib/board';
+import { fitsField, isOverdue, moveChanges, peoplePlaces, picklistPlaces, placeId, placeIdValue, placeValue, type Person, type Place } from '../lib/board';
 import { columnCurrency } from '../lib/currencies';
 import { clashingFields, describeFor, formatValue, isReference, lookupIds, withSeen } from '../lib/fields';
 import { t } from '../lib/i18n';
@@ -22,6 +22,7 @@ import { kanbanLocaleText } from '../lib/gridLocale';
 import { localDay } from '../lib/periods';
 import { isUncertain } from '../lib/uncertain';
 import { ActivityIcon } from './ActivityIcon';
+import { LookupInput } from './LookupInput';
 
 const LOCALE_TEXT = kanbanLocaleText(KANBAN_RU_RU_LOCALE_TEXT);
 const PAGE = 50;
@@ -65,6 +66,9 @@ interface Props {
   query: ListQuery;
   /** Растёт, когда доску просят перечитать. */
   version: number;
+  /** Чьи дорожки показаны, даже если записей у них нет; `onPerson` — добавить ещё одну. */
+  people: readonly Person[];
+  onPerson: (person: Person) => void;
   /** Поля, по которым можно упорядочить карточки; `sort` — как в `query`. */
   sortFields: FieldMeta[];
   onSort: (sort: string | null) => void;
@@ -75,7 +79,7 @@ interface Props {
 }
 
 /** Список записей доской (docs/board.md). При смене объекта или полей колонок и дорожек нужен новый `key`. */
-export default function RecordBoard({ describe, board, query, version, sortFields, onSort, onCounts, onError }: Props) {
+export default function RecordBoard({ describe, board, query, version, people, onPerson, sortFields, onSort, onCounts, onError }: Props) {
   const { me } = useObjects();
   const object = describe.name;
   const { column: by, lane, closed_days: closedDays } = board;
@@ -177,10 +181,10 @@ export default function RecordBoard({ describe, board, query, version, sortField
   const lanePlaces = useMemo<Place[]>(() => {
     if (!laneField) return [];
     if (isReference(laneField)) {
-      return peoplePlaces(state.lanes.filter(({ total }) => total > 0).map(({ value }) => value), me, (id) => names[id]?.name ?? null);
+      return peoplePlaces(state.lanes.filter(({ total }) => total > 0).map(({ value }) => value), me, (id) => names[id]?.name ?? null, people);
     }
     return picklistPlaces(laneField, (value) => state.lanes.some((l) => l.value === value && l.total > 0));
-  }, [laneField, state.lanes, me, names]);
+  }, [laneField, state.lanes, me, names, people]);
   const lanes = useMemo<KanbanLaneDef[] | undefined>(
     () => (laneField ? lanePlaces.map((place) => ({ ...place, id: placeId(place.value), total: state.lanes.find((l) => l.value === place.value)?.total ?? (state.lanes.length < MAX_LANES ? 0 : undefined) })) : undefined),
     [laneField, lanePlaces, state.lanes],
@@ -371,6 +375,15 @@ export default function RecordBoard({ describe, board, query, version, sortField
           {notice}
         </p>
       )}
+      {laneField && isReference(laneField) && writable.lane && (
+        <AddPerson
+          onChoose={(person) => {
+            const known = lanePlaces.some((place) => place.value === person.id);
+            if (!known) onPerson(person);
+            setNotice(known ? t('{name} already has a lane.', { name: person.name }) : t('{name} has a lane now. It stays until you leave this page.', { name: person.name }));
+          }}
+        />
+      )}
       <div className="board-box">
         <Kanban<RecordData>
           apiRef={apiRef}
@@ -420,6 +433,44 @@ export default function RecordBoard({ describe, board, query, version, sortField
         </Modal>
       )}
     </>
+  );
+}
+
+/** Дорожка человеку, у которого на доске ничего нет: кнопка, за ней — поиск по пользователям. */
+function AddPerson({ onChoose }: { onChoose: (person: Person) => void }) {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const box = useRef<HTMLSpanElement>(null);
+  const id = useId();
+  useLayoutEffect(() => {
+    if (open) box.current?.querySelector('input')?.focus();
+  }, [open]);
+  const close = () => {
+    setOpen(false);
+    button.current?.focus();
+  };
+  return (
+    <div className="view-bar board-person">
+      <button ref={button} type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {t('Add a person’s lane…')}
+      </button>
+      {open && (
+        <span ref={box} onKeyDown={(e) => e.key === 'Escape' && close()}>
+          <LookupInput
+            id={id}
+            object="app_user"
+            value=""
+            displayName={undefined}
+            invalid={false}
+            label={t('Whose lane to add')}
+            onChange={(chosen, name) => {
+              onChoose({ id: chosen, name });
+              close();
+            }}
+          />
+        </span>
+      )}
+    </div>
   );
 }
 

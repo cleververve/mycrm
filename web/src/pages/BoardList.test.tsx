@@ -174,6 +174,84 @@ it('дорожки людей: сначала моя, перенос меняе�
   await waitFor(() => expect(document.activeElement).toBe(item('Task 1')));
 });
 
+it('дорожку человека без записей добавляют поиском; она живёт до ухода со страницы и настройки доски не меняет', async () => {
+  mocks.listRecords.mockImplementation(async (object: string, { q }: ListQuery) => {
+    expect(object).toBe('app_user');
+    const records = [{ id: 'u4', name: 'Carol' }, { id: 'u2', name: 'Zoe' }].filter((p) => p.name.toLowerCase().includes((q ?? '').toLowerCase()));
+    return { records, total: records.length, limit: 8, offset: 0 };
+  });
+  const router = await opened();
+  // Дорожек людей нет — и добавлять некуда.
+  expect(screen.queryByRole('button', { name: /Add a person/ })).toBeNull();
+  choose('Lanes', 'priority');
+  expect(screen.queryByRole('button', { name: /Add a person/ })).toBeNull();
+  choose('Lanes', 'owner_id');
+  await waitFor(() => expect(laneNames()).toHaveLength(3));
+  const address = router.state.location.search;
+  const add = async (text: string) => {
+    const button = screen.getByRole('button', { name: 'Add a person’s lane…' });
+    fireEvent.click(button);
+    const input = screen.getByRole('combobox', { name: 'Whose lane to add' });
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: text } });
+    await screen.findByRole('option', { name: new RegExp(text, 'i') });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.queryByRole('combobox', { name: 'Whose lane to add' })).toBeNull();
+    expect(document.activeElement).toBe(button);
+  };
+  await add('zoe');
+  expect(screen.getByText('Zoe already has a lane.').getAttribute('role')).toBe('status');
+  expect(laneNames()).toHaveLength(3);
+  await add('car');
+  expect(screen.getByText('Carol has a lane now. It stays until you leave this page.').getAttribute('role')).toBe('status');
+  const names = () => laneNames().map((text) => text?.replace(/^▾|\d.*$/g, ''));
+  expect(names()).toEqual(['Ann (me)', 'Carol', 'Bob', 'Zoe']);
+  expect(router.state.location.search).toBe(address);
+
+  // С клавиатуры: вверх от Zoe — Bob, за ним Carol.
+  await press('Task 1', ' ', 'ArrowUp', 'ArrowUp', 'Enter');
+  expect(mocks.updateRecord).toHaveBeenLastCalledWith('task', '1', { owner_id: 'u4', _seen: { owner_id: 'u2' } });
+  await waitFor(() => expect(item('Task 1').textContent).not.toContain('Assigned To'));
+  // И из меню, другую карточку.
+  click('Move “Task 3” to…');
+  const dialog = screen.getByRole('dialog');
+  fireEvent.change(within(dialog).getByLabelText('Assigned To'), { target: { value: 'value:u4' } });
+  await act(async () => void fireEvent.click(within(dialog).getByRole('button', { name: 'Move' })));
+  expect(mocks.updateRecord).toHaveBeenLastCalledWith('task', '3', { owner_id: 'u4', _seen: { owner_id: 'u3' } });
+  // Обе карточки у неё, у Bob больше нет; после пересчёта и другой колонки дорожка на месте.
+  await waitFor(() => expect(names()).toEqual(['Ann (me)', 'Carol', 'Zoe']));
+  click('Refresh');
+  choose('Columns', 'priority');
+  await waitFor(() => expect(names()).toEqual(['Ann (me)', 'Carol', 'Zoe']));
+
+  // Escape закрывает поиск и возвращает фокус.
+  const button = screen.getByRole('button', { name: 'Add a person’s lane…' });
+  fireEvent.click(button);
+  const input = screen.getByRole('combobox', { name: 'Whose lane to add' });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  expect(screen.queryByRole('combobox', { name: 'Whose lane to add' })).toBeNull();
+  expect(document.activeElement).toBe(button);
+});
+
+it('дорожку не добавить тому, кто не вправе менять владельца; пустая добавленная пропадает вместе со страницей', async () => {
+  mocks.listRecords.mockResolvedValue({ records: [{ id: 'u4', name: 'Carol' }], total: 1, limit: 8, offset: 0 });
+  mocks.listViews.mockResolvedValue([view({ ...BOARD, lane: 'owner_id' })]);
+  await opened();
+  fireEvent.click(screen.getByRole('button', { name: 'Add a person’s lane…' }));
+  fireEvent.mouseDown(await screen.findByRole('option', { name: 'Carol' }));
+  await waitFor(() => expect(laneNames()).toHaveLength(4));
+  cleanup();
+  await opened();
+  expect(laneNames()).toHaveLength(3);
+  cleanup();
+  const fields = TASK.fields.map((f) => (f.name === 'owner_id' ? { ...f, read_only: true } : f));
+  mocks.describe.mockImplementation(async (name: string) => (name === 'task' ? { ...TASK, fields } : { ...TASK, name, fields: [] }));
+  await opened();
+  await waitFor(() => expect(laneNames()).toHaveLength(3));
+  expect(screen.queryByRole('button', { name: /Add a person/ })).toBeNull();
+});
+
 it('запись отдана и больше не видна: карточка уходит с доски с пояснением', async () => {
   await opened();
   mocks.updateRecord.mockResolvedValueOnce(card('1', 'Doing', { _access: { read: false, edit: false, delete: false } }));
