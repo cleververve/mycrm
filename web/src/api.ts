@@ -619,6 +619,8 @@ export interface InvoiceEmail {
   /** `null` — письмо чужое, и в нём есть то, что пользователю закрыто; тогда же и `recipients` может быть пуст. */
   subject: string | null;
   body: string | null;
+  /** Название шаблона документа при отправке; `null` — письмо старше MC-89, нет — напоминание. */
+  template?: string | null;
   /** Слова почтового сервера. */
   error: string | null;
 }
@@ -643,6 +645,8 @@ export interface InvoiceEmailDraft extends InvoiceStanding {
   subject: string;
   body: string;
   file: string;
+  /** Из чего выбирают шаблон письма и документа; обычный — первым. */
+  templates: Pick<QuoteTemplate, 'id' | 'label' | 'is_default'>[];
   /** Счёт отмечен как не отправляемый по почте. */
   skip_email: boolean;
   contacts: { name: string; email: string }[];
@@ -3271,13 +3275,15 @@ export const api = {
   /** Зачесть кредит-ноту в счёт; без суммы — сколько можно. */
   applyCredit: (id: string, body: { credit_note_id: string; amount: number | null }) => request<void>('POST', `/invoices/${enc(id)}/apply-credit`, body),
 
-  invoiceEmail: (id: string, signal?: AbortSignal) => request<InvoiceEmailDraft>('GET', `/invoices/${enc(id)}/email`, undefined, signal),
+  /** Письмо со счётом; `template` не назван — обычным шаблоном. */
+  invoiceEmail: (id: string, template: string | null = null, signal?: AbortSignal) =>
+    request<InvoiceEmailDraft>('GET', `/invoices/${enc(id)}/email${template === null ? '' : `?template=${enc(template)}`}`, undefined, signal),
 
   /**
-   * `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. `unless_skipped` — не слать отмеченный Do Not Email;
+   * `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. `template` — чем печатать документ. `unless_skipped` — не слать отмеченный Do Not Email;
    * `sender` — кто отправляет: в сеансе уже другой — `sender_changed`.
    */
-  sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null; unless_skipped?: boolean; sender?: string }) =>
+  sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null; template?: string; unless_skipped?: boolean; sender?: string }) =>
     request<InvoiceEmail>('POST', `/invoices/${enc(id)}/email`, body),
 
   unsentInvoices: (signal?: AbortSignal) => request<UnsentList>('GET', '/unsent-invoices', undefined, signal),

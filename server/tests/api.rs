@@ -24527,6 +24527,55 @@ fn mail_state(db: &PgPool, port: u16, password: &str) -> AppState {
     AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail, flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Default::default() }
 }
 
+/// Для письма выбирают любой шаблон счёта: из него и документ, и текст, а журнал помнит его название.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_invoice_is_emailed_by_the_chosen_template(db: PgPool) {
+    let mut u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    bill(&db).await;
+    let id = draft_of(&u).await;
+    issue(&u, &id).await;
+    let (port, taken) = fake_mail_server().await;
+    u.app = with_mail(&db, port, "pass");
+    let path = format!("invoices/{id}/email");
+    let template = async |document: &str, label: &str, body: Value| {
+        let template = json!({ "document": document, "label": label, "body": body, "seller": "Other Ltd", "email_subject": format!("{label}: {{number}}"), "email_body": "By {company}." });
+        u.ok("root", "POST", "quote-templates", Some(template)).await["id"].as_str().unwrap().to_string()
+    };
+    let (short, broken, other) = (template("invoice", "Short", Value::Null).await, template("invoice", "Broken", json!("#panic(1)")).await, template("quote", "Offer", Value::Null).await);
+
+    // Не выбрали — письмо обычного.
+    let usual = u.ok("root", "GET", &path, None).await;
+    assert_eq!(usual["subject"], "Invoice INV-000001");
+    let choices: Vec<(&str, bool)> = usual["templates"].as_array().unwrap().iter().map(|t| (t["label"].as_str().unwrap(), t["is_default"] == true)).collect();
+    assert!(choices.len() == 3 && choices[0].1 && choices[1..] == [("Broken", false), ("Short", false)], "{choices:?}");
+    let chosen = u.ok("root", "GET", &format!("{path}?template={short}"), None).await;
+    assert_eq!([&chosen["subject"], &chosen["body"]], ["Short: INV-000001", "By Other Ltd."]);
+
+    // Шаблон другого документа и тот, которого нет, — отказ, и ничего не уходит.
+    let letter = |template: Value, after: Value| json!({ "to": "pay@acme.test", "subject": "Hi", "body": "Text", "after": after, "template": template });
+    for wrong in [other.as_str(), "7", ""] {
+        u.refused("root", "GET", &format!("{path}?template={wrong}"), None, "not_found").await;
+        u.refused("root", "POST", &path, Some(letter(json!(wrong), Value::Null)), "not_found").await;
+    }
+    // Документ — из выбранного: испорченный не соберётся, а обычный цел.
+    u.refused("root", "POST", &path, Some(letter(json!(broken), Value::Null)), "template_failed").await;
+    assert!(taken.lock().unwrap().is_empty());
+    assert_eq!(u.ok("root", "GET", &path, None).await["emails"], json!([]));
+
+    let sent = u.ok("root", "POST", &path, Some(letter(json!(short), Value::Null))).await;
+    assert_eq!([&sent["template"], &sent["status"]], ["Short", "sent"]);
+    let sent = u.ok("root", "POST", &path, Some(letter(Value::Null, sent["id"].clone()))).await;
+    assert_eq!(sent["template"].as_str(), Some(choices[0].0));
+    // Шаблон удалили, а журнал помнит.
+    u.ok("root", "DELETE", &format!("quote-templates/{short}"), None).await;
+    let emails = u.ok("root", "GET", &path, None).await["emails"].clone();
+    assert_eq!([&emails[0]["template"], &emails[1]["template"]], [&sent["template"], &json!("Short")]);
+    assert_eq!(taken.lock().unwrap().len(), 2);
+}
+
 /// Выставленный счёт уходит клиенту письмом на его языке; отказ, обрыв и повторное нажатие видны отправителю.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn an_invoice_is_emailed(db: PgPool) {

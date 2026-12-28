@@ -17,7 +17,7 @@ const invoice = (n: number, extra: Partial<UnsentInvoice> = {}): UnsentInvoice =
   id: `I${n}`, name: `INV-${n}`, kind: 'Invoice', account: { id: 'A1', name: 'Acme' }, to: `pay${n}@acme.test`, total: '100', currency: 'EUR', issue_date: '2026-12-01', due_date: '2026-12-31', last: null, credited_by: null, credits: null, is_paid: false, may_send: true, ...extra,
 });
 const list = (invoices: UnsentInvoice[], extra: Partial<UnsentList> = {}): UnsentList => ({ from: 'Us <billing@us.test>', is_partial: false, may_skip: true, invoices, total: invoices.length, ...extra });
-const draft = (id: string, extra = {}) => ({ subject: `About ${id}`, body: 'Hello', to: ` pay${id.slice(1)}@acme.test `, skip_email: false, credited_by: null, credits: null, is_paid: false, emails: [{ id: 99 }], ...extra });
+const draft = (id: string, extra = {}) => ({ subject: `About ${id}`, body: 'Hello', to: ` pay${id.slice(1)}@acme.test `, skip_email: false, templates: [], credited_by: null, credits: null, is_paid: false, emails: [{ id: 99 }], ...extra });
 const open = () => {
   const router = createMemoryRouter([{ path: '/unsent', element: <UnsentPage /> }, { path: '*', element: <p>elsewhere</p> }], { initialEntries: ['/unsent'] });
   render(<RouterProvider router={router} />);

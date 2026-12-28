@@ -299,6 +299,7 @@ pub async fn put_logo(
 pub struct Template {
     /// Нет у несохранённого: переводить его ещё нечему.
     id: Option<String>,
+    pub label: String,
     seller: String,
     terms: String,
     body: Option<String>,
@@ -317,12 +318,19 @@ impl Template {
 
 /// Шаблон `id`, без него — обычный.
 pub async fn template(conn: &mut PgConnection, document: Document, id: Option<&str>) -> Result<Template, ApiError> {
-    let found = sqlx::query_as("SELECT id::text, seller, terms, body, logo, email_subject, email_body, reminders FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
+    let found = sqlx::query_as("SELECT id::text, label, seller, terms, body, logo, email_subject, email_body, reminders FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
         .bind(id)
         .bind(document.name())
         .fetch_optional(conn)
         .await?;
     found.ok_or_else(|| ApiError::not_found("quote template not found"))
+}
+
+/// Из чего выбирают шаблон документа: `[{"id", "label", "is_default"}]`, обычный — первым.
+pub async fn choices(conn: &mut PgConnection, document: Document) -> Result<Value, ApiError> {
+    let sql = "SELECT coalesce(jsonb_agg(jsonb_build_object('id', id, 'label', label, 'is_default', is_default) ORDER BY is_default DESC, lower(label)), '[]')
+                 FROM crm.quote_template WHERE document = $1";
+    Ok(sqlx::query_scalar(sql).bind(document.name()).fetch_one(conn).await?)
 }
 
 #[derive(Deserialize)]

@@ -127,6 +127,7 @@ function SentLetter({ email, about }: { email: InvoiceEmail; about: string | und
           <p className="email-text">{email.body}</p>
         </>
       )}
+      {email.template && <p className="hint">{t('Template: {name}', { name: email.template })}</p>}
     </details>
   );
 }

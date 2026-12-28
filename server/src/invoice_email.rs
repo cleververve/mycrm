@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use lettre::Address;
@@ -20,7 +20,7 @@ use crate::error::{ApiError, ApiJson, internal};
 use crate::language::{self, Cache};
 use crate::mail::{Failure, Letter, addresses, foreign};
 use crate::meta::load_object;
-use crate::quote_templates::{self, Document, Template};
+use crate::quote_templates::{self, Document, PdfParams, Template};
 use crate::records::require_visible;
 use crate::{AppState, INVOICE_TABLES, begin_as, begin_snapshot, system_update};
 
@@ -34,7 +34,7 @@ pub(crate) const STATUS: &str = "CASE WHEN status = 'sending' AND created_date <
 /// Письма счёта, новые впереди. Отправка, которая началась и за пять минут не кончилась, осталась без сервера: чем она
 /// кончилась, неизвестно.
 const EMAILS: &str = "SELECT coalesce(jsonb_agg(jsonb_build_object(
-        'id', e.id, 'sent_by_id', e.sent_by_id, 'sent_by', u.name, 'created_date', e.created_date, 'recipients', e.recipients, 'subject', e.subject, 'body', e.body,
+        'id', e.id, 'sent_by_id', e.sent_by_id, 'sent_by', u.name, 'created_date', e.created_date, 'recipients', e.recipients, 'subject', e.subject, 'body', e.body, 'template', e.template,
         'status', CASE WHEN e.status = 'sending' AND e.created_date < now() - interval '5 minutes' THEN 'unknown' ELSE e.status END,
         'error', e.error) ORDER BY e.id DESC), '[]')
    FROM crm.invoice_email e LEFT JOIN crm.app_user u ON u.id = e.sent_by_id WHERE e.invoice_id = $1";
@@ -157,14 +157,15 @@ pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<
     })))
 }
 
-/// `GET /api/invoices/{id}/email` → `{"from", "to", "subject", "body", "file", "contacts", "emails"}`: письмо, готовое к
-/// отправке, и прежние. `from` пуст — почта не настроена; `to` пуст — у клиента нет адреса для счетов, `null` — отправителю он не
+/// `GET /api/invoices/{id}/email?template=…` → `{"from", "to", "subject", "body", "file", "templates", "contacts", "emails"}`: письмо, готовое к
+/// отправке, и прежние. `template` — шаблон счёта из `templates`, без него — обычный. `from` пуст — почта не настроена; `to` пуст — у клиента нет адреса для счетов, `null` — отправителю он не
 /// виден; `is_partial` — ему закрыта часть счёта, и отправить он его не сможет.
 pub async fn draft(
     State(state): State<AppState>,
     Extension(texts): Extension<Cache>,
     user: CurrentUser,
     Path(id): Path<String>,
+    Query(params): Query<PdfParams>,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_snapshot(&state.db, &user.id, INVOICE_TABLES).await?;
     let access = Access::load(&mut tx, &user).await?;
@@ -172,7 +173,7 @@ pub async fn draft(
     require_visible(&mut tx, &access, &invoice, &id, Action::Edit).await?;
     access.require(INVOICE_LINE_OBJECT, Action::Read)?;
     require_issued(&mut tx, &id).await?;
-    let mut template = quote_templates::template(&mut tx, Document::Invoice, None).await?;
+    let mut template = quote_templates::template(&mut tx, Document::Invoice, params.template.as_deref()).await?;
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     let (subject, body) = letter(&data, &template);
     let account = &data["invoice"]["account"];
@@ -194,6 +195,7 @@ pub async fn draft(
         "subject": subject,
         "body": body,
         "file": quote_templates::file_name(Document::Invoice, &data),
+        "templates": quote_templates::choices(&mut tx, Document::Invoice).await?,
         "skip_email": skip_email == Some(true),
         "credited_by": standing["credited_by"],
         "credits": standing["credits"],
@@ -241,6 +243,9 @@ pub struct SendBody {
     to: String,
     subject: String,
     body: String,
+    /// Шаблон счёта, которым печатать вложение; нет — обычный.
+    #[serde(default)]
+    template: Option<String>,
     /// Последнее письмо, которое отправитель видел; `null` — писем не было. Есть новее — отказ: его только что отправили.
     after: Option<i64>,
     /// Отказать, если счёт отмечен Do Not Email: пачка отметку уважает, а в форме одного письма её видят и решают сами.
@@ -278,7 +283,7 @@ pub async fn send(
     access.require(INVOICE_LINE_OBJECT, Action::Read)?;
     state.mail.require()?;
     require_issued(&mut tx, &id).await?;
-    let mut template = quote_templates::template(&mut tx, Document::Invoice, None).await?;
+    let mut template = quote_templates::template(&mut tx, Document::Invoice, body.template.as_deref()).await?;
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     if is_partial(&access, &data) {
         return Err(partial());
@@ -306,12 +311,13 @@ pub async fn send(
         return Err(ApiError::conflict("already_emailed", "this invoice has been emailed since you opened this form: see the letters below before you send it again"));
     }
     let named: Vec<String> = to.iter().map(ToString::to_string).collect();
-    let email: i64 = sqlx::query_scalar("INSERT INTO crm.invoice_email (invoice_id, sent_by_id, recipients, subject, body) VALUES ($1, $2, $3, $4, $5) RETURNING id")
+    let email: i64 = sqlx::query_scalar("INSERT INTO crm.invoice_email (invoice_id, sent_by_id, recipients, subject, body, template) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id")
         .bind(&id)
         .bind(&user.id)
         .bind(&named)
         .bind(&subject)
         .bind(&text)
+        .bind(&template.label)
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
