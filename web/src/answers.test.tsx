@@ -140,7 +140,10 @@ it('what a client owes, those in debt, and invoices nobody has received', async 
   const account = overdueList.accounts[0]!;
   routes[`GET /accounts/${account.id}/billing`] = [200, accountBilling];
   open('/', '/', <AccountBilling id={account.id} version={0} />);
-  await screen.findByText(/150/);
+  const billing = (await screen.findByRole('region', { name: 'Billing' })).textContent;
+  for (const text of ['Owes 170.00 EUR, 100.00 EUR of it overdue; 30.00 EUR left on credit notes', '150.00 EUR will be invoiced once fulfilled', 'Next invoice: 2/14/2026, 1,000.00 EUR']) {
+    expect(billing).toContain(text);
+  }
   cleanup();
 
   routes['GET /overdue'] = [200, overdueList];

@@ -5,9 +5,12 @@ const { connect } = require('./cdp.cjs');
 const { CHROME, CRM, USERNAME, PASSWORD, SHOT } = process.env;
 const path = `location.pathname`;
 
+// Оборвался где угодно — это сбой: 0 ставит только последняя проверка.
+process.exitCode = 1;
+
 (async () => {
-  const b = await connect(CHROME);
-  let step = '';
+  let step = 'connect to Chrome';
+  let b;
   const does = async (name, action) => {
     step = name;
     const started = Date.now();
@@ -16,6 +19,7 @@ const path = `location.pathname`;
   };
   const shows = (text) => b.until(`document.body.innerText.includes(${JSON.stringify(text)})`, `the page does not show "${text}"`);
   try {
+    b = await connect(CHROME);
     await does('sign in', async () => {
       await b.goto(CRM);
       await b.type('#login-username', USERNAME);
@@ -65,13 +69,16 @@ const path = `location.pathname`;
     });
     step = 'errors in the browser';
     if (b.consoleMsgs.length > 0) throw new Error(b.consoleMsgs.join('\n'));
+    process.exitCode = 0;
+    console.log('PASSED'); // последняя строка: её ждёт browser_test.py
   } catch (error) {
     console.log(`FAILED at "${step}": ${error.message}`);
-    const seen = await b.eval(`location.href + '\\n' + document.body.innerText.slice(0, 1500)`).catch((e) => e.message);
-    console.log(`On the page: ${seen}`);
-    if (step !== 'errors in the browser' && b.consoleMsgs.length > 0) console.log(`In the browser console:\n${b.consoleMsgs.join('\n')}`);
-    await b.shot(SHOT).catch((e) => console.log(`no screenshot: ${e.message}`));
-    process.exitCode = 1;
+    if (b) {
+      const seen = await b.eval(`location.href + '\\n' + document.body.innerText.slice(0, 1500)`).catch((e) => `unknown: ${e.message}`);
+      console.log(`On the page: ${seen}`);
+      if (step !== 'errors in the browser' && b.consoleMsgs.length > 0) console.log(`In the browser console:\n${b.consoleMsgs.join('\n')}`);
+      await b.shot(SHOT).catch((e) => console.log(`no screenshot: ${e.message}`));
+    }
   }
-  b.close();
+  process.exit(); // кодом выше; открытое соединение не держит
 })();

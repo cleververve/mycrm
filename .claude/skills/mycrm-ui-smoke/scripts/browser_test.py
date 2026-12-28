@@ -4,8 +4,8 @@
   browser_test.py               собрать сервер и страницу этого дерева и пройти
   browser_test.py --no-build    пройти на том, что уже собрано: server/target/debug/mycrm-server и web/dist
 
-Всё своё: база в контейнере этого дерева, сервер на свободном порту, Chrome с новым профилем. Убирается само — и после ошибки, и
-после Ctrl+C, а останавливается только запущенное здесь. Сбой — назван шаг, снимок страницы и журнал сервера — в папке, названной в выводе.
+Всё своё: база в контейнере этого дерева, сервер на свободном порту, Chrome с новым профилем. Убирается само — и после ошибки,
+Ctrl+C и закрытого терминала (не после kill -9), а останавливается только запущенное здесь. Сбой — назван шаг, снимок страницы и журнал сервера — в папке, названной в выводе.
 Нужны docker, Node 20 и новее и google-chrome или chromium (другой — путь в CHROME_PATH).
 Коды возврата: 0 — пройдено, 1 — упал шаг или в консоли браузера ошибки, 2 — проход не состоялся.
 """
@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -28,6 +29,28 @@ from server_tests import CHILDREN, LABEL, Postgres, Refused, child, run, stop  #
 
 TREE = HERE.parents[3]
 SCENARIO_LIMIT = 90  # секунд
+PASSED = 'PASSED'  # последняя строка пройденного сценария
+
+
+def ended(process, seconds=0):
+    """Код завершившегося процесса, иначе None. Из CHILDREN он уходит сразу: его номер мог бы достаться чужой группе."""
+    try:
+        code = process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return None
+    CHILDREN.discard(process)
+    return code
+
+
+def is_running(program):
+    """Исполняет ли кто-нибудь этот файл; пересобранный у запущенного помечен « (deleted)»."""
+    for link in Path('/proc').glob('[0-9]*/exe'):
+        try:
+            if os.readlink(link).removesuffix(' (deleted)') == str(program):
+                return True
+        except OSError:  # уже завершился или чужой
+            pass
+    return False
 
 
 def wait_for(file, pattern, process, what, seconds=30):
@@ -37,8 +60,8 @@ def wait_for(file, pattern, process, what, seconds=30):
         text = file.read_text(errors='replace') if file.exists() else ''
         if found := re.search(pattern, text):
             return found
-        if process.poll() is not None:
-            raise Refused(f'{what}: завершился с кодом {process.returncode}\n{text[-2000:]}')
+        if (code := ended(process)) is not None:
+            raise Refused(f'{what}: завершился с кодом {code}\n{text[-2000:]}')
         time.sleep(0.05)
     raise Refused(f'{what}: не ответил за {seconds} с\n{text[-2000:]}')
 
@@ -72,21 +95,24 @@ class Pass:
 
     def build(self):
         for what, command, folder in (('сервер', ['cargo', 'build', '-q'], 'server'), ('страница', ['npx', 'vite', 'build', '--logLevel', 'warn'], 'web')):
-            process = child(['nice', '-n', '10', *command], cwd=TREE / folder, stdout=sys.stderr)
-            code = process.wait()
-            CHILDREN.discard(process)
-            if code:
+            if ended(child(['nice', '-n', '10', *command], cwd=TREE / folder, stdout=sys.stderr), None):
                 raise Refused(f'{what}: не собирается')
 
     def go(self):
+        for tool in ('docker', 'node', *(() if self.is_built else ('cargo', 'npx'))):
+            if not shutil.which(tool):
+                raise Refused(f'не установлено: {tool}')
+        chrome = browser()
         self.lock()
         if not self.is_built:
+            # В основном дереве это рабочая CRM: после сборки она перезапустилась бы уже другой.
+            if is_running(self.server):
+                raise Refused(f'{self.server} сейчас запущен, а сборка его заменит: пройти из другого дерева или на собранном (--no-build)')
             self.build()
         for built in (self.server, self.page / 'index.html'):
             if not built.is_file():
                 raise Refused(f'не собрано: {built}')
         started = time.monotonic()
-        chrome = browser()
         for old in (self.kept / 'page.png', self.kept / 'server.log'):
             old.unlink(missing_ok=True)
         self.base.up()
@@ -105,15 +131,26 @@ class Pass:
         port = wait_for(profile / 'DevToolsActivePort', r'(\d+)\n(/\S+)', window, 'Chrome')
         print(f'База, сервер и Chrome готовы за {time.monotonic() - started:.0f} с', flush=True)
         node = child(['node', '--no-warnings', '--experimental-websocket', HERE / 'sales-path.cjs'], env={
-            **self.env, 'CHROME': f'ws://127.0.0.1:{port[1]}{port[2]}', 'CRM': address, 'USERNAME': 'smoke', 'PASSWORD': password, 'SHOT': str(self.kept / 'page.png')})
-        try:
-            code = node.wait(timeout=SCENARIO_LIMIT)
-        except subprocess.TimeoutExpired:
+            **self.env, 'CHROME': f'ws://127.0.0.1:{port[1]}{port[2]}', 'CRM': address, 'USERNAME': 'smoke', 'PASSWORD': password, 'SHOT': str(self.kept / 'page.png')}, stdout=subprocess.PIPE, text=True)
+        said = []
+
+        def follow():
+            for line in node.stdout:
+                said.append(line.strip())
+                print(line, end='', flush=True)
+        reader = threading.Thread(target=follow, daemon=True)
+        reader.start()
+        code = ended(node, SCENARIO_LIMIT)
+        if code is None:
             print(f'Сценарий не закончился за {SCENARIO_LIMIT} с')
-            code = 1
-        if code:
+        else:
+            reader.join(5)
+            if code == 0 and said[-1:] != [PASSED]:
+                print('Сценарий оборвался, не дойдя до конца')
+        if code != 0 or said[-1:] != [PASSED]:
             print(f'\nКонец журнала сервера:\n{log.read_text(errors="replace")[-3000:]}')
-            print(f'\nИтог: СБОЙ — шаг назван выше; снимок и журнал: {self.kept}')
+            shot = 'снимок и ' if (self.kept / 'page.png').is_file() else ''
+            print(f'\nИтог: СБОЙ — шаг назван выше; {shot}журнал: {self.kept}')
             return 1
         print(f'\nИтог: пройдено за {time.monotonic() - started:.0f} с')
         return 0
@@ -121,20 +158,26 @@ class Pass:
     def clear(self):
         stop()
         for process in list(CHILDREN):
-            process.wait()
+            ended(process, 10)
         if self.folder:
             shutil.rmtree(self.folder, ignore_errors=True)
         if self.is_locked:
             ours = ['--filter', f'name=^{self.base.name}$', '--filter', f'label={LABEL}={self.base.tree}']
-            for name in run('docker', 'ps', '-a', *ours, '--format', '{{.Names}}', what='docker').split():
-                run('docker', 'rm', '-f', '-v', name, what=f'контейнер {name}')
+            try:
+                for name in run('docker', 'ps', '-a', *ours, '--format', '{{.Names}}', what='docker', timeout=60).split():
+                    run('docker', 'rm', '-f', '-v', name, what=f'контейнер {name}', timeout=60)
+            except (Refused, OSError, subprocess.TimeoutExpired) as e:  # код прохода это не меняет
+                print(f'Контейнер {self.base.name} мог остаться — убрать: docker rm -f -v {self.base.name}\n{e}')
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--no-build', action='store_true', help='взять уже собранные сервер и страницу')
     args = p.parse_args()
-    for number in (signal.SIGTERM, signal.SIGINT):
+    numbers = [signal.SIGTERM, signal.SIGINT]
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # под nohup закрытый терминал не помеха
+        numbers.append(signal.SIGHUP)
+    for number in numbers:
         signal.signal(number, lambda *_: sys.exit(2))
     one = Pass(args.no_build)
     try:
@@ -142,9 +185,12 @@ def main():
     except Refused as e:
         print(f'ПРОХОДА НЕ БЫЛО: {e}')
         return 2
+    except Exception as e:  # сбой самого скрипта — не «упал шаг»
+        print(f'ПРОХОДА НЕ БЫЛО: {e!r}')
+        return 2
     finally:
         # Второе Ctrl+C уборку не обрывает.
-        for number in (signal.SIGTERM, signal.SIGINT):
+        for number in numbers:
             signal.signal(number, signal.SIG_IGN)
         one.clear()
 

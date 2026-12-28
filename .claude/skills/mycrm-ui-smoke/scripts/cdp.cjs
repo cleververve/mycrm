@@ -3,6 +3,11 @@
 // `goto`, `eval`, `send`, `sleep`, `consoleMsgs` — те же, что у драйвера ручного смоука: `smoke-lib.cjs` работает и с этим.
 const fs = require('node:fs');
 
+/** Сколько ждать ответа на одну команду: зависшая страница не отвечает вовсе. Меньше — только в тесте. */
+const ANSWER_MS = Number(process.env.CDP_ANSWER_MS ?? 15000);
+/** Chrome или его вкладки больше нет: ждать и повторять нечего. */
+class Gone extends Error {}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const js = JSON.stringify;
 /** Видимый элемент по селектору и, если дан, по тексту — своему или своей подписи. */
@@ -12,22 +17,32 @@ const FIND = `(selector, text) => [...document.querySelectorAll(selector)].find(
 async function connect(address) {
   const socket = new WebSocket(address);
   await new Promise((resolve, reject) => {
-    socket.onopen = resolve;
-    socket.onerror = () => reject(new Error(`Chrome does not answer at ${address}`));
+    const refuse = () => reject(new Gone(`Chrome does not answer at ${address}`));
+    const timer = setTimeout(refuse, ANSWER_MS);
+    socket.onopen = () => (clearTimeout(timer), resolve());
+    socket.onerror = socket.onclose = () => (clearTimeout(timer), refuse());
   });
   let last = 0;
+  /** Почему спрашивать больше некого. */
+  let gone = null;
   const waiting = new Map();
   const consoleMsgs = [];
-  socket.onclose = () => {
-    for (const { reject } of waiting.values()) reject(new Error('Chrome has closed'));
+  const lost = (why) => {
+    gone ??= new Gone(why);
+    for (const { reject } of waiting.values()) reject(gone);
+    waiting.clear();
   };
+  socket.onerror = null;
+  socket.onclose = () => lost('Chrome has closed');
   socket.onmessage = ({ data }) => {
     const { id, method, params, result, error } = JSON.parse(data);
     if (id) {
-      const { resolve, reject, asked } = waiting.get(id);
+      const { resolve, reject, asked } = waiting.get(id) ?? {};
       waiting.delete(id);
-      if (error) reject(new Error(`${asked}: ${error.message}`));
-      else resolve(result);
+      if (error) reject?.(new Error(`${asked}: ${error.message}`));
+      else resolve?.(result);
+    } else if (method === 'Inspector.targetCrashed' || method === 'Target.detachedFromTarget') {
+      lost('the page has crashed');
     } else if (method === 'Runtime.exceptionThrown') {
       consoleMsgs.push(`exception: ${params.exceptionDetails.exception?.description ?? params.exceptionDetails.text}`);
     } else if (method === 'Runtime.consoleAPICalled' && ['error', 'assert'].includes(params.type)) {
@@ -36,25 +51,39 @@ async function connect(address) {
       consoleMsgs.push(`${params.entry.source}: ${params.entry.text}`);
     }
   };
-  const ask = (method, params, sessionId) =>
-    new Promise((resolve, reject) => {
-      last += 1;
-      waiting.set(last, { resolve, reject, asked: method });
-      socket.send(js({ id: last, method, params, sessionId }));
+  const ask = (method, params, sessionId) => {
+    // В закрытое соединение `send` молча ничего не шлёт: ответа не было бы никогда.
+    if (!gone && socket.readyState !== WebSocket.OPEN) lost('Chrome has closed');
+    if (gone) return Promise.reject(gone);
+    last += 1;
+    const id = last;
+    let timer;
+    return new Promise((resolve, reject) => {
+      waiting.set(id, { resolve, reject, asked: method });
+      timer = setTimeout(() => reject(new Error(`${method}: no answer in ${ANSWER_MS / 1000} s`)), ANSWER_MS);
+      socket.send(js({ id, method, params, sessionId }));
+    }).finally(() => {
+      clearTimeout(timer);
+      waiting.delete(id);
     });
+  };
 
   const { targetId } = await ask('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await ask('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params = {}) => ask(method, params, sessionId);
-  for (const domain of ['Runtime', 'Page', 'Log']) await send(`${domain}.enable`);
+  for (const domain of ['Runtime', 'Page', 'Log', 'Inspector']) await send(`${domain}.enable`);
 
   const b = {
     send,
     sleep,
     consoleMsgs,
     close: () => socket.close(),
+    /** Открывает адрес и ждёт новый документ: прежний, даже с тем же адресом, за него не сойдёт. */
     async goto(url) {
-      await send('Page.navigate', { url });
+      await b.eval('window.isLeft = true');
+      const { errorText } = await send('Page.navigate', { url });
+      if (errorText) throw new Error(`${url}: ${errorText}`);
+      await b.until(`!window.isLeft && document.readyState !== 'loading'`, `${url} does not open`);
     },
     async eval(expression) {
       const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
@@ -67,7 +96,10 @@ async function connect(address) {
       let failure;
       do {
         // Во время перехода страницы спросить некого.
-        const value = await b.eval(expression).catch((error) => void (failure = error));
+        const value = await b.eval(expression).catch((error) => {
+          if (error instanceof Gone) throw error;
+          failure = error;
+        });
         if (value) return value;
         await sleep(50);
       } while (Date.now() < deadline);

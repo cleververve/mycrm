@@ -4,7 +4,7 @@
   server_tests.py                 всё: 6 минут, на перегруженной машине до 12; запускать в фоне
   server_tests.py <имя теста>…    только названные (полное имя или его последняя часть), и помеченные ignore
   server_tests.py --share 1/3     доля: доли вместе — все тесты по одному разу; так их делит CI (docs/ci.md)
-  server_tests.py --answers       переписать образцы ответов tests/answers нынешними ответами сервера; правки посмотреть: git diff tests/answers
+  server_tests.py --answers       переписать образцы ответов tests/answers нынешними ответами сервера; что изменилось — в конце вывода
   server_tests.py --down          убрать контейнеры этого дерева
 
 Быстро он идёт потому, что миграции стоят уже в шаблоне базы: тест получает готовую копию, а не применяет их заново.
@@ -296,6 +296,15 @@ class Tests:
             t.join()
         return self.report([part for lane in lanes for part in lane])
 
+    def rewritten(self):
+        """Какие образцы разошлись с git: их просматривают и коммитят."""
+        git = lambda *a: run('git', '-C', self.tree, *a, '--', 'tests/answers', what='git').rstrip()
+        try:
+            changed, new = git('diff', '--stat'), git('ls-files', '--others', '--exclude-standard')
+        except Refused as e:
+            return f'Что изменилось в образцах, неизвестно: {e}'
+        return '\n'.join(filter(None, ['Изменилось в tests/answers:', changed, new and f'новые:\n{new}'])) if changed or new else 'Образцы прежние.'
+
     def report(self, parts):
         bad = False
         for name in dict.fromkeys(p.binary.name for p in parts):
@@ -316,6 +325,8 @@ class Tests:
                     print(f'\nУПАЛ {p.binary.name} {name} ({p.log})\n' + '\n'.join(line[:400] for line in said.splitlines()[:10]))
         if shown > self.args.show:
             print(f'\n…и ещё {shown - self.args.show}: в журналах {self.out}')
+        if self.args.answers:
+            print(f'\n{self.rewritten()}')
         good = 'названные прошли' if self.args.names else 'образцы переписаны' if self.args.answers else 'всё прошло'
         if self.args.share != (1, 1):
             good = 'доля {}/{} прошла'.format(*self.args.share)
