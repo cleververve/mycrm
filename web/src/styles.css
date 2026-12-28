@@ -1097,6 +1097,16 @@ p.hint {
   width: 100%;
 }
 
+/* Из таблицы копируют числа — в другую таблицу: код валюты виден и читается, но в выделенное не попадает. */
+:is(.dg-cell, table.plain) .money-code {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+table.plain .money {
+  white-space: nowrap;
+}
+
 .tag {
   padding: 1px 8px;
   border-radius: 10px;

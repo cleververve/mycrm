@@ -22,6 +22,7 @@ import {
 import type { FieldMeta, FilterMode, NameMap, ObjectDescribe, RecordData } from '../api';
 import { DateFilterInput } from '../components/DateFilterInput';
 import { EnumFilterInput } from '../components/EnumFilterInput';
+import { Money } from '../components/Money';
 import { recordFilterInput } from '../components/RecordFilterInput';
 import { columnCurrency } from './currencies';
 import { formatValue, isReference } from './fields';
@@ -37,7 +38,14 @@ function columnWidth(field: FieldMeta): number {
   return valueWidth(field);
 }
 
+/** Место под код валюты: прибавка, чтобы число помещалось то же, что и без кода. */
+const CODE_WIDTH = 40;
+
 function valueWidth(field: FieldMeta): number {
+  return baseWidth(field) + (field.money ? CODE_WIDTH : 0);
+}
+
+function baseWidth(field: FieldMeta): number {
   switch (field.type) {
     case 'checkbox':
       return 110;
@@ -170,7 +178,16 @@ export function buildColumns(
       if (field.type === 'integer' || field.type === 'decimal') column.type = 'number';
       if (field.type === 'picklist') column.type = 'singleSelect';
       if (field.picklist_values) column.valueOptions = filterOptions(field, filterModel);
-      column.valueFormatter = (value: unknown, row: RecordData) => formatValue(field, value, undefined, columnCurrency(describe, field, row, company));
+      const currency = (row: RecordData) => columnCurrency(describe, field, row, company);
+      // Без кода валюты: этот текст грид копирует по Ctrl+C, а в электронной таблице нужно число.
+      column.valueFormatter = (value: unknown, row: RecordData) => formatValue(field, value, undefined, currency(row));
+      if (field.money) {
+        column.renderCell = (params) => (
+          <span className={gridClasses.cellContent}>
+            <Money text={shownText(params)} currency={currency(params.row)} />
+          </span>
+        );
+      }
     }
     if (editing?.fields.has(field.name)) {
       column.editable = true;
@@ -184,7 +201,9 @@ export function buildColumns(
   });
 }
 
+const shownText = (params: GridRenderCellParams<RecordData>): string => String(params.formattedValue ?? '');
+
 /** Содержимое ячейки без своего `renderCell`, как его рисует грид: показанный текст. */
 function plainCell(params: GridRenderCellParams<RecordData>): ReactNode {
-  return <span className={gridClasses.cellContent}>{String(params.formattedValue ?? '')}</span>;
+  return <span className={gridClasses.cellContent}>{shownText(params)}</span>;
 }

@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-// Знаки денег — по валюте записи или документа: карточка, список, доска и связанный список (docs/currencies.md).
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+// Деньги — с кодом валюты и столькими знаками, сколько у неё принято: карточка, список, доска и связанный список (docs/currencies.md).
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { ApiError, type FieldMeta, type ListQuery, type ListView, type RecordData } from '../api';
 import { NO_FILTER } from '../lib/filters';
+import { buildColumns } from '../lib/gridColumns';
 import { ALL_VIEW } from '../lib/views';
 import { installDomStubs, restoreDomStubs } from '../test/dom';
 import { RecordList } from './RecordList';
@@ -59,16 +60,32 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+/** Ячейки колонки таблицы, как их видно. */
+const cells = (field: string) => [...document.querySelectorAll(`.dg-cell[data-field="${field}"]`)].map((cell) => cell.textContent);
+/** То же в связанном списке. */
+const column = (field: string) => {
+  const at = [...document.querySelectorAll('.related-list th')].findIndex((head) => head.textContent === field);
+  return [...document.querySelectorAll<HTMLTableRowElement>('.related-list tbody tr')].map((row) => row.cells[at]!.textContent);
+};
 const shown = (label: string) => screen.getAllByText(label).find((e) => e.tagName === 'DT')!.parentElement!.querySelector('dd')!.textContent;
 
 test('the page of a record', async () => {
   mocks.getRecord.mockResolvedValue({ id: 'C1', name: 'Deal', unit_price: 1200, currency: 'JPY' });
   show('/o/contracted_price/C1');
   await screen.findByRole('heading', { name: 'Deal' });
-  expect(shown('unit_price')).toBe('1,200');
+  expect(shown('unit_price')).toBe('1,200 JPY');
+  cleanup();
+  // Валюта закрыта ролью или пуста — одно число; без числа нет и кода.
+  for (const [more, text] of [[{ unit_price: 1200 }, '1,200.00'], [{ unit_price: 1200, currency: null }, '1,200.00'], [{ unit_price: null, currency: 'EUR' }, ''], [{ unit_price: 0, currency: 'EUR' }, '0.00 EUR'], [{ unit_price: -900, currency: 'EUR' }, '-900.00 EUR']] as const) {
+    mocks.getRecord.mockResolvedValue({ id: 'C1', name: 'Deal', ...more });
+    show('/o/contracted_price/C1');
+    await screen.findByRole('heading', { name: 'Deal' });
+    expect(shown('unit_price')).toBe(text);
+    cleanup();
+  }
 });
 
-test('the history of a record', async () => {
+test('the history of a record names no currency: it may have been another one then', async () => {
   mocks.getRecord.mockResolvedValue({ id: 'C1', name: 'Deal', unit_price: 1200, currency: 'JPY' });
   mocks.recordHistory.mockResolvedValue({ total: 1, rows: [{ id: 1, date: '2027-01-01T00:00:00Z', event: 'changed', field: 'unit_price', old: 1100, new: 1200, by: null }] });
   show('/o/contracted_price/C1?tab=related');
@@ -81,7 +98,7 @@ test('the page of a part of a document asks the document', async () => {
   mocks.getRecord.mockImplementation(async (_: string, id: string) => ({ id, name: id, ...records[id] }));
   show('/o/payment/P1');
   await screen.findByRole('heading', { name: 'P1' });
-  expect(shown('amount')).toBe('1,200');
+  expect(shown('amount')).toBe('1,200 JPY');
   expect(mocks.getRecord).toHaveBeenCalledWith('invoice', 'I1', expect.anything());
   cleanup();
   // Документ закрыт — карточка открывается, а сумма — как задано полем.
@@ -98,8 +115,8 @@ test('a related list of the parts of this document', async () => {
   mocks.getRecord.mockResolvedValue({ id: 'B1', name: 'Japan', currency: 'JPY' });
   mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200 }));
   show('/o/pricebook/B1?tab=related');
-  expect((await screen.findByText('Row 0')).closest('tr')!.textContent).toContain('1,200');
-  expect(screen.queryByText('1,200.00')).toBeNull();
+  await screen.findByText('Row 0');
+  expect(column('unit_price')).toEqual(['1,200 JPY']);
   // Валюта уже на карточке: просить её у сервера незачем.
   expect(mocks.listRecords.mock.calls.every(([, query]) => query.include === undefined)).toBe(true);
 });
@@ -112,7 +129,7 @@ test('a related list whose rows have currencies of their own', async () => {
   });
   show('/o/gizmo/X1?tab=related');
   await screen.findByText('Row 0');
-  expect([screen.getByText('1,200'), screen.getByText('1,300.00')]).toHaveLength(2);
+  expect(column('unit_price')).toEqual(['1,200 JPY', '1,300.00 EUR']);
   cleanup();
   // Валюта закрыта ролью: сервер откажет из-за неё одной, а список нужен.
   mocks.listRecords.mockImplementation(async (_: string, { include }: ListQuery) => {
@@ -121,11 +138,13 @@ test('a related list whose rows have currencies of their own', async () => {
   });
   show('/o/gizmo/X1?tab=related');
   await screen.findByText('1,200.00');
+  expect(column('unit_price')).toEqual(['1,200.00']);
   expect(mocks.listRecords.mock.calls.filter(([, { include }]) => include)).toHaveLength(2);
   cleanup();
   // Второй раз закрытое не спрашивают.
   show('/o/gizmo/X1?tab=related');
   await screen.findByText('1,200.00');
+  expect(column('unit_price')).toEqual(['1,200.00']);
   expect(mocks.listRecords.mock.calls.filter(([, { include }]) => include)).toHaveLength(2);
 });
 
@@ -142,7 +161,7 @@ test('a list asks for the currency of the document together with the amounts', a
   mocks.listRecords.mockResolvedValue(listed({ amount: 1200, 'invoice_id.currency': 'JPY' }, { amount: 1300, 'invoice_id.currency': 'KWD' }));
   show('/o/payment');
   await screen.findByText('1,200');
-  expect(screen.getByText('1,300.000')).toBeTruthy();
+  expect(cells('amount')).toEqual(['1,200 JPY', '1,300.000 KWD']);
   expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency']);
   cleanup();
   // Сумму не показывают — и валюта не нужна.
@@ -157,7 +176,7 @@ test('a board of the parts of documents', async () => {
   mocks.countColumns.mockResolvedValue({ columns: [{ value: 'Open', total: 1, older: 0 }] });
   mocks.listColumn.mockResolvedValue(listed({ amount: 1200, 'invoice_id.currency': 'JPY', status: 'Open' }));
   show('/o/payment');
-  await waitFor(() => expect(shown('amount')).toBe('1,200'));
+  await waitFor(() => expect(shown('amount')).toBe('1,200 JPY'));
   expect(mocks.listColumn.mock.calls[0]![3].include).toEqual(['invoice_id.currency']);
 });
 
@@ -166,31 +185,32 @@ test('amounts of records without a currency are in that of the company', async (
   mocks.getRecord.mockResolvedValue({ id: 'A1', name: 'Acme', ...row });
   show('/o/visit/A1');
   await screen.findByRole('heading', { name: 'Acme' });
-  expect([shown('annual_revenue'), shown('score')]).toEqual(['1,200', '7.00']);
+  expect([shown('annual_revenue'), shown('score')]).toEqual(['1,200 JPY', '7.00']);
   cleanup();
   view({ columns: ['name', 'annual_revenue', 'score'] });
   mocks.listRecords.mockResolvedValue(listed(row));
   show('/o/visit');
   await screen.findByText('1,200');
-  expect(screen.getByText('7.00')).toBeTruthy();
+  expect([cells('annual_revenue'), cells('score')]).toEqual([['1,200 JPY'], ['7.00']]);
   cleanup();
   // Колонка записи за ссылкой.
   view({ columns: ['name', 'visit_id.annual_revenue'] });
   mocks.listRecords.mockResolvedValue(listed({ 'visit_id.annual_revenue': 1200 }));
   show('/o/order_line');
   await screen.findByText('1,200');
+  expect(cells('visit_id.annual_revenue')).toEqual(['1,200 JPY']);
   cleanup();
   view({ board: { column: 'kind', lane: null, fields: ['annual_revenue'], closed_days: null }, filter: NO_FILTER });
   mocks.countColumns.mockResolvedValue({ columns: [{ value: 'Bank', total: 1, older: 0 }] });
   mocks.listColumn.mockResolvedValue(listed(row));
   show('/o/visit');
-  await waitFor(() => expect(shown('annual_revenue')).toBe('1,200'));
+  await waitFor(() => expect(shown('annual_revenue')).toBe('1,200 JPY'));
   cleanup();
   mocks.getRecord.mockResolvedValue({ id: 'P1', name: 'Office' });
   mocks.listRecords.mockResolvedValue(listed(row));
   show('/o/place/P1?tab=related');
   await screen.findByText('Row 0');
-  expect([screen.getByText('1,200'), screen.getByText('7.00')]).toHaveLength(2);
+  expect([column('annual_revenue'), column('score')]).toEqual([['1,200 JPY'], ['7.00']]);
 });
 
 test('a list of usage tiers asks for the currency of the price book, two links away', async () => {
@@ -199,7 +219,7 @@ test('a list of usage tiers asks for the currency of the price book, two links a
   mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200, [path]: 'JPY' }, { unit_price: 1300, [path]: 'KWD' }));
   show('/o/usage_tier');
   await screen.findByText('1,200');
-  expect(screen.getByText('1,300.000')).toBeTruthy();
+  expect(cells('unit_price')).toEqual(['1,200 JPY', '1,300.000 KWD']);
   expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual([path]);
   // Ни колонкой, ни условием такое поле не предлагают.
   expect(screen.queryByText(/currency/)).toBeNull();
@@ -214,4 +234,67 @@ test('a list of usage tiers asks for the currency of the price book, two links a
   show('/o/usage_tier');
   await screen.findByText('1,200.00');
   expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual([]);
+});
+
+test('a list names the currency of every amount, and only a known one', async () => {
+  view({ columns: ['name', 'unit_price', 'currency'] });
+  mocks.listRecords.mockResolvedValue(
+    listed({ unit_price: 900, currency: 'USD' }, { unit_price: -900, currency: 'UAH' }, { unit_price: 0, currency: 'JPY' }, { unit_price: null, currency: 'USD' }, { unit_price: 900, currency: null }, { unit_price: 900 }),
+  );
+  show('/o/contracted_price');
+  await screen.findByText('Row 5');
+  expect(cells('unit_price')).toEqual(['900.00 USD', '-900.00 UAH', '0 JPY', '', '900.00', '900.00']);
+  // Диктору — и число, и код; справа налево они местами не меняются.
+  const amount = screen.getAllByText('900.00')[0]!;
+  expect([amount.tagName, amount.getAttribute('dir'), amount.textContent, amount.closest('[aria-hidden], [aria-label]')]).toEqual(['BDI', 'ltr', '900.00 USD', null]);
+});
+
+test('an amount behind a link is in the currency of that record', async () => {
+  view({ columns: ['name', 'amount', 'invoice_id.total'] });
+  FIELDS.invoice!.push(money('total'));
+  try {
+    mocks.listRecords.mockResolvedValue(listed({ amount: 1, 'invoice_id.total': 1200, 'invoice_id.currency': 'JPY' }));
+    show('/o/payment');
+    await screen.findByText('1,200');
+    expect(cells('invoice_id.total')).toEqual(['1,200 JPY']);
+    expect(mocks.listRecords.mock.calls.at(-1)![1].include).toEqual(['invoice_id.currency', 'invoice_id.total']);
+  } finally {
+    FIELDS.invoice!.pop();
+  }
+});
+
+test('a copied cell is a number, without the currency', async () => {
+  const writeText = vi.fn(async (_: string) => {});
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  try {
+    view({ columns: ['name', 'unit_price'] });
+    mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200, currency: 'USD' }));
+    show('/o/contracted_price');
+    const cell = (await screen.findByText('1,200.00')).closest<HTMLElement>('.dg-cell')!;
+    expect(cell.textContent).toBe('1,200.00 USD');
+    fireEvent.mouseUp(cell);
+    fireEvent.click(cell);
+    fireEvent.keyDown(cell, { key: 'c', keyCode: 67, ctrlKey: true });
+    expect(writeText.mock.calls).toEqual([['1,200.00']]);
+  } finally {
+    delete (navigator as { clipboard?: unknown }).clipboard;
+  }
+});
+
+test('a cell opens for editing with the number alone', async () => {
+  const all = mocks.describe.getMockImplementation()!;
+  mocks.describe.mockImplementation(async (name: string) => ({ ...(await all(name)), permissions: { ...PERMISSIONS, edit: true, modify_all: true } }));
+  view({ columns: ['name', 'unit_price'] });
+  mocks.listRecords.mockResolvedValue(listed({ unit_price: 1200, currency: 'USD', _access: { edit: true, delete: true, share: true } }));
+  show('/o/contracted_price');
+  const cell = (await screen.findByText('1,200.00')).closest<HTMLElement>('.dg-cell')!;
+  expect(cell.textContent).toContain('1,200.00 USD');
+  fireEvent.doubleClick(cell);
+  await waitFor(() => expect(document.querySelector<HTMLInputElement>('.dg-cell--editing input')!.value).toBe('1200'));
+});
+
+test('a column of amounts is wider by the code, so the number has the room it had', () => {
+  const describe = { name: 'visit', fields: [] } as never;
+  const [amounts, numbers] = buildColumns(describe, [money('a'), field('b', 'decimal', { scale: 2 })], {}, { items: [] }, () => true);
+  expect([numbers!.width, amounts!.width]).toEqual([140, 180]);
 });

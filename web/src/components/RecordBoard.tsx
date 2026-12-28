@@ -23,6 +23,7 @@ import { localDay } from '../lib/periods';
 import { isUncertain } from '../lib/uncertain';
 import { ActivityIcon } from './ActivityIcon';
 import { LookupInput } from './LookupInput';
+import { Money } from './Money';
 
 const LOCALE_TEXT = kanbanLocaleText(KANBAN_RU_RU_LOCALE_TEXT);
 const PAGE = 50;
@@ -619,11 +620,12 @@ function CardContent({ describe, card, fields, names, today, company, onMove }: 
       number = String(value);
     } else {
       const overdue = isOverdue(describe, field, card, today);
+      const currency = columnCurrency(describe, field, card, company);
       lines.push(
         <div key={field.name} className={overdue ? 'board-overdue' : undefined}>
           <dt>{field.label}</dt>
           <dd>
-            {isReference(field) ? (names[String(value)]?.name ?? t('Not available')) : formatValue(field, value, undefined, columnCurrency(describe, field, card, company))}
+            {isReference(field) ? (names[String(value)]?.name ?? t('Not available')) : <Money text={formatValue(field, value, undefined, currency)} currency={currency} />}
             {overdue && ` ${t('(overdue)')}`}
           </dd>
         </div>,

@@ -3,7 +3,7 @@
 import { ApiError } from '../api';
 import type { CalculateRequest, ListFilter, NameMap, OfferedComponent, OfferedEntry, OfferedProduct, QuoteCalculation, RecordData, RuleMessage } from '../api';
 import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type AttributeDraft } from './attributes';
-import { currencyDigits } from './currencies';
+import { currencyDigits, withCurrency } from './currencies';
 import { known, locale, msg, t } from './i18n';
 import { numberText } from './numbers';
 
@@ -666,7 +666,7 @@ export function amount(value: unknown, currency?: unknown): string {
   return shownNumber(value, currencyDigits(text(currency)), 6);
 }
 
-/** То же с кодом валюты. */
+/** То же с кодом валюты — внутрь фразы. */
 export function money(value: unknown, currency?: unknown): string {
-  return [amount(value, currency), value === null || value === undefined || value === '' ? '' : text(currency)].filter(Boolean).join(' ');
+  return withCurrency(amount(value, currency), currency);
 }

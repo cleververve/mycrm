@@ -27,6 +27,12 @@ export function otherSide(text: string): string {
 /** Сколько знаков после запятой принято у валюты. Перечень — общий с сервером: браузеры и сами расходятся (Chrome пишет форинты без филлеров). */
 export const currencyDigits = (currency: string): number => (digits as Record<string, number>)[currency] ?? 2;
 
+/** Что стоит после числа: код валюты с пробелом; пусто — числа нет или валюта неизвестна. Больше его к числу нигде не приписывают: значение поля показывает `Money`, строку собирает `withCurrency`. */
+export const currencySuffix = (number: string, currency: unknown): string => (number !== '' && typeof currency === 'string' && currency !== '' ? ` ${currency}` : '');
+
+/** Оформленное число с кодом валюты — строкой, внутрь фразы. */
+export const withCurrency = (number: string, currency: unknown): string => number + currencySuffix(number, currency);
+
 /** Поле с валютой у самой записи. Вместе с `PARENTS` — то же, что `currencies::moneys` на сервере; сверяет его тест. */
 const OWN: Record<string, string> = {
   opportunity: 'currency',

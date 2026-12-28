@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => ({
 }));
 // Только то, что лента зовёт; вызов другого метода упадёт — сети в тесте нет.
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
-vi.mock('../App', () => ({ useObjects: () => ({ objects: [], me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false }, reload: () => {} }) }));
+vi.mock('../App', () => ({ useObjects: () => ({ objects: [], me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false, company_currency: 'JPY' }, reload: () => {} }) }));
 
 const field = (name: string, type: FieldMeta['type'], extra: Partial<FieldMeta> = {}) =>
   ({ name, label: name, type, required: false, read_only: false, references: null, picklist_values: null, controlling_field: null, dependencies: null, ...extra }) as FieldMeta;
@@ -35,6 +35,7 @@ const TASK = {
     field('due_date', 'date', { label: 'Due Date' }),
     field('description', 'textarea', { label: 'Description' }),
     field('priority', 'text', { label: 'Priority' }),
+    field('budget', 'decimal', { label: 'Budget', scale: 2, money: true }),
     field('status', 'text', { label: 'Status' }),
     field('is_closed', 'checkbox', { read_only: true }),
     field('account_id', 'lookup', { label: 'Account', references: 'account' }),
@@ -293,6 +294,13 @@ describe('Timeline', () => {
     click('Cancel');
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Actions for Tidy' }));
     expect(mocks.deleteRecord).not.toHaveBeenCalled();
+  });
+
+  it('names the currency of an amount: a task has none of its own, so that of the company', async () => {
+    server.upcoming = [row('T9', 'Pay', { budget: 1200 })];
+    await open();
+    click('Details of Pay');
+    expect(screen.getByText('Budget').nextElementSibling!.textContent).toBe('1,200 JPY');
   });
 
   it('opens rows one by one and all at once', async () => {

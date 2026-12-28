@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { api, type HistoryBlock, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useAsync } from '../hooks';
-import { formatDateTime } from '../lib/fields';
+import { formatDateTime, formatValue } from '../lib/fields';
 import {
   firstHistory,
   hasMoreHistory,
@@ -22,7 +22,7 @@ interface Props {
   block: HistoryBlock;
   describe: ObjectDescribe;
   record: RecordData;
-  /** Валюта записи. */
+  /** Валюта записи: по ней — знаки сумм. */
   currency: unknown;
 }
 
@@ -82,8 +82,11 @@ export function HistoryList({ block, describe, record, currency }: Props) {
     }
   };
 
-  const value = (meta: ReturnType<typeof historyField>['meta'], raw: unknown) =>
-    meta ? <FieldValue field={meta} value={raw} names={names} currency={currency} /> : plainValue(raw);
+  const value = (meta: ReturnType<typeof historyField>['meta'], raw: unknown) => {
+    if (!meta) return plainValue(raw);
+    // Сумма — без кода: валюта известна сегодняшняя, а в день правки она могла быть другой.
+    return meta.money ? formatValue(meta, raw, undefined, currency) : <FieldValue field={meta} value={raw} names={names} />;
+  };
 
   return (
     <section className="card related-list" data-history>

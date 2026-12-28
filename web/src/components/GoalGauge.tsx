@@ -1,6 +1,7 @@
 import { Gauge } from '@cleververve/charts';
 
 import { chartPlace } from '../lib/chartLocale';
+import { withCurrency } from '../lib/currencies';
 import { t } from '../lib/i18n';
 import { formatTotal, shareOf, type Digits } from '../lib/reports';
 
@@ -19,7 +20,7 @@ interface Props {
 
 /** Число на шкале до цели. */
 export function GoalGauge({ value, target, against, digits, targetDigits, currency }: Props) {
-  const goal = `${formatTotal(target, targetDigits ?? null)}${currency ? ` ${currency}` : ''}`;
+  const goal = withCurrency(formatTotal(target, targetDigits ?? null), currency);
   const text = formatTotal(value, digits);
   const share = shareOf(value, target);
   const percent = share === null ? null : `${share}%`;

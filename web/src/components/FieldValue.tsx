@@ -5,6 +5,7 @@ import type { FieldMeta, NameMap, RecordTotal } from '../api';
 import { formatValue, isReference, totalProblem } from '../lib/fields';
 import { dialAddress } from '../lib/phone';
 import { CallLinkContext, useDial } from '../phone/context';
+import { Money } from './Money';
 
 interface Props {
   field: FieldMeta;
@@ -12,7 +13,7 @@ interface Props {
   names: NameMap;
   /** Валюта сводной суммы и причина, по которой её нет. */
   total?: RecordTotal | undefined;
-  /** Валюта записи: по ней — знаки денежного поля. */
+  /** Валюта записи: по ней — знаки денежного поля, и код её стоит после числа. */
   currency?: unknown;
 }
 
@@ -28,11 +29,12 @@ export function FieldValue({ field, value, names, total, currency }: Props) {
   if (total) {
     const problem = totalProblem(total);
     if (problem !== null) return <span className="hint">{problem}</span>;
-    return <>{text === '' ? '' : `${text} ${total.currency}`}</>;
+    return <Money text={text} currency={total.currency} />;
   }
   // Текст, в котором номера нет, остаётся текстом.
   const dial = field.text_format === 'phone' ? dialAddress(text) : null;
   if (dial !== null) return <PhoneNumber address={dial} text={text} />;
+  if (field.money) return <Money text={text} currency={currency} />;
   return field.type === 'textarea' ? <span className="multiline">{text}</span> : <>{text}</>;
 }
 

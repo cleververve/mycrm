@@ -7,7 +7,7 @@
 // Сервер подменён на уровне модуля `../api`.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { ApiError } from '../api';
 import type { FieldMeta, FieldType, ObjectDescribe, ObjectInfo, RecordData, Sharing } from '../api';
@@ -1017,7 +1017,9 @@ describe('RecordPage: flows', () => {
 
 describe('RecordPage: totals in different currencies', () => {
   it('shows the currency of a total next to it, and why there is no total', async () => {
-    const totals = ['total', 'largest', 'hours'].map((name) => field(name, 'decimal', { label: name, scale: 2 }));
+    SESSION.me = { ...ME, company_currency: 'JPY' } as typeof ME;
+    onTestFinished(() => void (SESSION.me = ME));
+    const totals = ['total', 'largest', 'hours', 'budget'].map((name) => field(name, 'decimal', { label: name, scale: 2, money: name !== 'hours' }));
     mocks.describe.mockResolvedValue({ ...item(false), fields: [...item(false).fields, ...totals] });
     mocks.getLayout.mockResolvedValue(null);
     mocks.getRecord.mockResolvedValue({
@@ -1025,6 +1027,7 @@ describe('RecordPage: totals in different currencies', () => {
       total: 2250,
       largest: null,
       hours: 3,
+      budget: 1200,
       _totals: {
         total: { currency: 'USD', reason: null, missing: [] },
         largest: { currency: 'USD', reason: 'rates', missing: [{ currency: 'EUR', date: '2025-12-30', records: 1 }] },
@@ -1033,7 +1036,9 @@ describe('RecordPage: totals in different currencies', () => {
     const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: ['/o/item/R1'] });
     render(<RouterProvider router={router} />);
     const shown = async (label: string) => (await screen.findByText(label)).nextElementSibling?.textContent;
-    expect(await shown('total')).toMatch(/USD$/);
+    // Код один, и это валюта итога: у прочих сумм этой записи — валюта компании.
+    expect(await shown('total')).toBe('2,250.00 USD');
+    expect(await shown('budget')).toBe('1,200 JPY');
     expect(await shown('largest')).toBe('Not calculated: no exchange rate for EUR on 12/30/2025.');
     expect(await shown('hours')).toMatch(/^3/);
     expect(await shown('hours')).not.toMatch(/USD/);

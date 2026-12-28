@@ -18,6 +18,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { FieldMeta, ReportDefinition, ReportGroup, ReportResult, ReportSeries } from '../api';
 import { chartLocale } from '../lib/chartLocale';
+import { withCurrency } from '../lib/currencies';
 import { CATEGORY_COLORS } from '../lib/forecast';
 import { t } from '../lib/i18n';
 import { describeReport, formatTotal, measureLabel, noPlanText, planCurrency, planDigits, shareOf, totalDigits, type ReportRow, type ReportView } from '../lib/reports';
@@ -96,7 +97,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
           <span className="hint">
             {plan === null
               ? noPlanText((result.plans_without_rate ?? []).length > 0)
-              : ofPlan(share, `${formatTotal(plan, planDigits(result))}${planIn ? ` ${planIn}` : ''}`)}
+              : ofPlan(share, withCurrency(formatTotal(plan, planDigits(result)), planIn))}
           </span>
         )}
       </p>

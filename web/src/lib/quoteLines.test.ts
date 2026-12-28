@@ -115,7 +115,7 @@ describe('quote lines', () => {
   });
 
   it('shows money with at least two decimals and nothing for no value', () => {
-    expect([money(1234.5, 'EUR'), money('49.45'), money(0.333333), money(null)]).toEqual(['1,234.50 EUR', '49.45', '0.333333', '']);
+    expect([money(1234.5, 'EUR'), money('49.45'), money(0.333333), money(null), money(null, 'EUR'), money('', 'EUR'), money(0, 'EUR'), money(1, null)]).toEqual(['1,234.50 EUR', '49.45', '0.333333', '', '', '', '0.00 EUR', '1.00']);
   });
 
   it('groups the digits of a quantity in the language of the user and loses none of them', () => {

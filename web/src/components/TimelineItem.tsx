@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import type { ActivityKind, NameMap, ObjectDescribe, TimelineRow } from '../api';
 import { useObjects } from '../App';
 import { ignoreKeyRepeat } from '../lib/assignments';
+import { ownCurrency } from '../lib/currencies';
 import { t } from '../lib/i18n';
 import { isOverdue, otherRecords, rowDate, rowFields, rowPhrase, type TimelineSection } from '../lib/timeline';
 import { ActivityIcon } from './ActivityIcon';
@@ -111,7 +112,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
               <div className={`field${field.type === 'textarea' ? ' wide' : ''}`} key={field.name}>
                 <dt>{field.label}</dt>
                 <dd>
-                  <FieldValue field={field} value={record[field.name]} names={names} />
+                  <FieldValue field={field} value={record[field.name]} names={names} currency={ownCurrency(describe.name, record, me?.company_currency)} />
                 </dd>
               </div>
             ))}
