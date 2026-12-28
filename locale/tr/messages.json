@@ -1201,5 +1201,7 @@
  "a phone number has {MAX_NUMBER_CHARS} characters at most": "telefon numarası en fazla {MAX_NUMBER_CHARS} karakter olabilir",
  "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "\"{1}\" alanı telefon numarası tutamaz: yalnızca formül olmayan bir metin alanı tutabilir",
  "leave it optional": "isteğe bağlı bırakın",
- "the answer cannot be before the start": "yanıt, başlangıçtan önce olamaz"
+ "the answer cannot be before the start": "yanıt, başlangıçtan önce olamaz",
+ "the Phone panel sets these values, so they cannot be removed from the list or turned off: {1}": "bu değerleri \"Telefon\" paneli atar, bu yüzden listeden kaldırılamaz ve kapatılamaz: {1}",
+ "channel \"{key}\" not found": "kanal \"{key}\" bulunamadı"
 }

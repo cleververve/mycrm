@@ -24,6 +24,9 @@ use crate::{AppState, begin_as};
 
 /// Объект звонка.
 pub const CALL_OBJECT: &str = "voice_call";
+/// Статусы и направления, которые ставит панель Phone (MC-101, `docs/softphone.md`): в списках они есть всегда.
+const KEPT_STATUSES: [&str; 6] = ["Ringing", "In Progress", "Completed", "Missed", "No Answer", "Failed"];
+const KEPT_DIRECTIONS: [&str; 3] = ["Inbound", "Outbound", "Internal"];
 /// Короче — только точное совпадение: с хвостом из трёх цифр совпал бы каждый сотый номер.
 const MIN_TAIL: usize = 7;
 /// Привязка строже поиска: местным номером из семи цифр кончаются и чужие номера, а поправить её некому.
@@ -37,6 +40,15 @@ const WEIGHED: i64 = 200;
 const MAX_NUMBER_CHARS: usize = 80;
 /// Связи, по которым видно, что звонок уже привязан.
 const LINKS: [&str; 3] = ["contact_id", "lead_id", "account_id"];
+
+/// Значения списка `object.field`, которые нельзя удалить; у прочих полей таких нет.
+pub(crate) fn kept_values(object: &str, field: &str) -> &'static [&'static str] {
+    match (object, field) {
+        (CALL_OBJECT, "status") => &KEPT_STATUSES,
+        (CALL_OBJECT, "direction") => &KEPT_DIRECTIONS,
+        _ => &[],
+    }
+}
 
 /// Номер, каким его ищут: цифры с конца и границы для индекса.
 struct Sought {

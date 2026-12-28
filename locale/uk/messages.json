@@ -1201,5 +1201,7 @@
  "a phone number has {MAX_NUMBER_CHARS} characters at most": "у номері телефону щонайбільше {MAX_NUMBER_CHARS} символів",
  "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "поле «{1}» не може містити номер телефону: це може лише текстове поле, яке не є формулою",
  "leave it optional": "залиште його необов’язковим",
- "the answer cannot be before the start": "відповідь не може бути раніше за початок"
+ "the answer cannot be before the start": "відповідь не може бути раніше за початок",
+ "the Phone panel sets these values, so they cannot be removed from the list or turned off: {1}": "ці значення ставить панель «Телефон», тому вилучити їх зі списку чи вимкнути не можна: {1}",
+ "channel \"{key}\" not found": "канал «{key}» не знайдено"
 }

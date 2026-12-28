@@ -25,6 +25,7 @@ pub mod billing;
 pub mod board;
 pub mod bundles;
 pub mod by_key;
+pub mod channels;
 pub mod compress;
 pub mod condition_logic;
 pub mod config_rules;
@@ -289,6 +290,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
         .route("/api/phone-matches", get(phone::matches))
+        .route("/api/channels", get(channels::list))
+        .route("/api/channels/{key}", put(channels::change))
         .route("/api/me", get(auth::me))
         .route("/api/me/currency", put(currencies::set_own))
         .route("/api/me/language", put(translations::set_own))

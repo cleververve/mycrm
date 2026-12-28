@@ -15,6 +15,10 @@ import { requestLanguage, restartInOwnLanguage } from './lib/languages';
 import { watchNumberPaste } from './lib/pastedNumber';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
+import { isLive } from './phone/calls';
+import { usePhone } from './phone/context';
+import { PhonePanel } from './phone/PhonePanel';
+import { PhoneProvider } from './phone/PhoneProvider';
 
 interface ObjectsContextValue {
   /** Объекты, записи которых пользователю можно читать. */
@@ -105,6 +109,38 @@ export function App() {
         </>
       );
   }
+}
+
+/**
+ * Выход оборвал бы разговор и оставил бы запись звонка незакрытой, а после конца — потерял бы недописанное: то же, о чём спрашивает
+ * закрытие вкладки. Отдельно от оболочки: звонок меняется с каждой буквой заметок.
+ */
+function SignOutButton({ onSignOut, onRefused }: { onSignOut: () => void; onRefused: (why: string | null) => void }) {
+  const calls = usePhone()?.calls ?? [];
+  const why = calls.some(({ call }) => isLive(call))
+    ? t('Finish the call before signing out.')
+    : calls.some(({ unsaved }) => unsaved)
+      ? t('The call is not saved yet. Press Done in the Phone panel, then sign out.')
+      : null;
+  // Причина ушла или стала другой — прежнего отказа на экране нет.
+  const refused = useRef<string | null>(null);
+  const clear = useRef(onRefused);
+  clear.current = onRefused;
+  useEffect(() => {
+    if (refused.current === null || refused.current === why) return;
+    refused.current = null;
+    clear.current(null);
+  }, [why]);
+  const press = () => {
+    if (why === null) return onSignOut();
+    refused.current = why;
+    onRefused(why);
+  };
+  return (
+    <button type="button" onClick={press}>
+      {t('Sign out')}
+    </button>
+  );
 }
 
 function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boolean; onMe: (me: CurrentUser) => void; onSignedOut: () => void }) {
@@ -202,6 +238,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
 
   return (
     <ObjectsContext.Provider value={{ objects, me, app: current?.app ?? null, menu, updateMe: onMe, reload }}>
+      <PhoneProvider me={me} asleep={asleep}>
       <div className="shell" inert={asleep}>
         <nav className="sidebar" aria-label={t('Objects')} data-open={menuOpen || undefined}
           // И когда страница с несохранённым не отпустила: её вопрос под открытым меню не виден.
@@ -240,9 +277,13 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
               {me.is_admin ? t('Signed in as {name} (administrator)', { name: me.name }) : t('Signed in as {name}', { name: me.name })}
             </div>
             <NavLink to="/my-settings">{t('My settings')}</NavLink>
-            <button type="button" onClick={signOut}>
-              {t('Sign out')}
-            </button>
+            <SignOutButton
+              onSignOut={signOut}
+              onRefused={(why) => {
+                setMenuAt(null);
+                setSignOutError(why);
+              }}
+            />
           </div>
         </nav>
         <main className="content">
@@ -263,8 +304,10 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
               {data?.original === original ? <Outlet /> : !error && <p className="empty">{t('Loading…')}</p>}
             </ApprovalsChanged.Provider>
           </div>
+          <PhonePanel />
         </main>
       </div>
+      </PhoneProvider>
     </ObjectsContext.Provider>
   );
 }

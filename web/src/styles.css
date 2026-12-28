@@ -331,6 +331,145 @@ code {
   outline: none;
 }
 
+/* --- Телефон (docs/softphone.md) -------------------------------------------- */
+
+/* Под страницей, вне её прокрутки. `relative` — опора и открытой панели, и невидимому тексту для читалки. */
+.phone {
+  position: relative;
+  flex: none;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.phone-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 22px;
+}
+
+.phone-bar button {
+  display: inline-flex;
+  gap: 8px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.phone-bar button:hover {
+  border-color: var(--accent);
+}
+
+.phone-bar button.ringing {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* Над страницей, но под подсказками общего поиска (шапка — 20). */
+.phone-panel {
+  position: absolute;
+  bottom: 100%;
+  inset-inline-end: 12px;
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(380px, calc(100% - 24px));
+  max-height: min(680px, calc(100vh - 110px));
+  padding: 14px 16px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--surface);
+  box-shadow: 0 -6px 18px rgb(0 0 0 / 0.18);
+}
+
+/* В колонке с прокруткой блоки не сжимаются, а прокручиваются. */
+.phone-panel > * {
+  flex: none;
+}
+
+:is(.phone, .call-strip) :is(button, input, select, textarea, a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.phone-call {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.phone-call :is(h3, p, .form-actions),
+.phone-panel .field-error {
+  margin: 0;
+}
+
+.phone-call h3 {
+  font-size: 16px;
+}
+
+.phone-call .field {
+  display: block;
+}
+
+.phone-callers {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.call-number {
+  overflow-wrap: anywhere;
+}
+
+/* Цифры одной ширины: рядом с идущим временем ничего не дрожит. */
+.call-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.phone-panel .inline-form {
+  margin-top: 0;
+  gap: 8px;
+}
+
+/* Поле и кнопка — в одну строку, какой бы длинной ни была подпись. */
+.phone-panel .inline-form > label {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.phone-panel .phone-practice {
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+
+/* Идущий звонок на своей карточке. */
+.call-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  border-color: var(--accent);
+}
+
+.call-strip[hidden] {
+  display: none;
+}
+
+.call-strip .form-actions {
+  margin-top: 0;
+}
+
 /* --- Глобальный поиск (docs/global-search.md) ------------------------------ */
 
 .global-search {

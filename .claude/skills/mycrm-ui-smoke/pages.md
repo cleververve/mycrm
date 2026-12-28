@@ -86,6 +86,14 @@
 - Приложения (MC-52): переключатель — `.app-switch > button`, пункты — `.app-switch [role=menuitemradio]` (последний — «All items»), вкладки — `.sidebar ul a`; сценарию, которому
   нужна страница, проще открыть её по адресу, чем искать в меню. Настройка — `/apps`, `/apps/new`: `#app-label`, `#app-audience`,
   `#app-role`, `#app-add` (значения `object:<имя>`, `page:<имя>`), кнопки «Move <вкладка> up», «Remove <вкладка>».
+- Панель Phone (MC-101): сначала включить канал — `PUT /api/channels/practice` `{"is_active": true}` — и открыть страницу заново. Кнопка — `.phone-bar button`
+  (входящий — класс `ringing`), панель — `.phone-panel`; набор — `#phone-number` и «Call», входящий — `#phone-caller` и «Ring». Звонок — `.phone-call`:
+  кнопки «Answer», «Decline», «Hold», «Mute», «Hang up», «Done»; за другую сторону — `.phone-partner button` («Answers», «Does not answer», «Hangs up»);
+  заметки — `.phone-call textarea` (сохраняются через 1,5 с), итог — `.phone-call select`, чей номер — `.phone-callers a`. На карточке звонка —
+  `.call-strip`. Идущий или несохранённый звонок спрашивает подтверждение при перезагрузке, и `b.goto` на этом виснет: по CRM ходить
+  щелчком по ссылке меню (`nav.sidebar a`), а перезагрузку делать так — `b.send('Page.navigate', {url})` без `await`, пауза,
+  `Page.handleJavaScriptDialog {accept: true}`. Кнопки нажимать `b.clickAt` по координатам, если проверяется фокус: `el.click()` его не
+  переносит. Роли для проверки открыть поля звонка явно (хотя бы `call_key`): `h.role` полей не открывает.
 - Вопрос об уходе с несохранённым — `.leave-question` (редакторы страниц, отчёт, дашборд, строки квоты, правило цены).
 
 ## Поле-формула (MC-26)

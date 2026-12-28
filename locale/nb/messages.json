@@ -1201,5 +1201,7 @@
  "a phone number has {MAX_NUMBER_CHARS} characters at most": "et telefonnummer har høyst {MAX_NUMBER_CHARS} tegn",
  "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "feltet «{1}» kan ikke inneholde et telefonnummer: bare et tekstfelt som ikke er en formel, kan det",
  "leave it optional": "la det være valgfritt",
- "the answer cannot be before the start": "svaret kan ikke være før starten"
+ "the answer cannot be before the start": "svaret kan ikke være før starten",
+ "the Phone panel sets these values, so they cannot be removed from the list or turned off: {1}": "panelet «Telefon» setter disse verdiene, så de kan verken fjernes fra listen eller slås av: {1}",
+ "channel \"{key}\" not found": "kanalen «{key}» ble ikke funnet"
 }

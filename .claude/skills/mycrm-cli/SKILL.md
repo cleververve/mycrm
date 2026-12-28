@@ -213,6 +213,11 @@ mycrm api POST /api/approvals/<запрос>/reassign --body '{"level": 1, "user
   Modify All; Contact, Lead, Account — Read, View All. Без Modify All второй `PUT` по ключу — `403`, без View All звонок никого не найдёт.
 - Звонок не привязался, хотя контакт с таким номером есть, — причины по порядку: номеров с этими цифрами несколько
   (`/api/phone-matches` покажет), общих цифр меньше восьми, направление не `Inbound`/`Outbound`.
+- Софтфон в CRM (`docs/softphone.md`) включают каналом: `mycrm api PUT /api/channels/practice --body '{"is_active": true}'` (там же `label` —
+  название); все каналы, и выключенные, — `mycrm api GET '/api/channels?all=true'`. Панель Phone — у тех, кто вправе создавать Phone Call;
+  страница узнаёт о канале, когда открывается.
+- В панели «Not saved: "call_key" is not an external ID…» — роли не открыто на запись поле Call Key звонка (новая роль не видит полей,
+  пока их не откроют на её карточке). Звонок записался без номера и никого не нашёл — от роли скрыты From Number и To Number.
 
 ## Остальное — `mycrm api`
 

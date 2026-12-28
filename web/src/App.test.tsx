@@ -27,6 +27,10 @@ const mocks = vi.hoisted(() => ({
   listRecords: vi.fn(),
   login: vi.fn(),
   logout: vi.fn(),
+  channels: vi.fn(),
+  describe: vi.fn(),
+  phoneMatches: vi.fn(),
+  saveRecordByKey: vi.fn(),
 }));
 vi.mock('./api', async (importOriginal) => ({ ...(await importOriginal<typeof import('./api')>()), api: mocks }));
 
@@ -70,6 +74,7 @@ beforeEach(() => {
   mocks.backups.mockResolvedValue({ problem: null, last: null });
   mocks.apps.mockResolvedValue([SALES, CATALOG, SETUP]);
   mocks.listRecords.mockResolvedValue({ records: [], total: 0 });
+  mocks.channels.mockResolvedValue([]);
 });
 afterEach(() => {
   cleanup();
@@ -220,6 +225,62 @@ describe('the menu', () => {
     expect(screen.queryByRole('button', { name: /^App: / })).toBeNull();
     expect(menu()).toEqual(['Home', 'Account', 'Lead', 'Product', 'Role', 'Dashboards', 'Reports', 'Price Rules', 'Price Procedures',
       'Configuration Rules', 'Document Templates', 'Billing Settings', 'Currencies', 'Languages', 'Custom labels', 'Flowman connection', 'Sales Plans', 'Object Manager', 'Apps']);
+  });
+});
+
+describe('the phone', () => {
+  it('stands under the pages, and going to another page does not close it', async () => {
+    mocks.channels.mockResolvedValue([{ key: 'practice', kind: 'phone', label: 'Practice phone', adapter: 'practice', settings: {} }]);
+    const router = open();
+    await screen.findByText('A page');
+    fireEvent.click(await screen.findByRole('button', { name: 'Phone' }));
+    const panel = screen.getByRole('region', { name: 'Phone' });
+    // Не в прокрутке страницы.
+    expect([panel.closest('.content-body'), panel.closest('main') === null]).toEqual([null, false]);
+    fireEvent.change(within(panel).getByLabelText('Phone number'), { target: { value: '102' } });
+    await act(() => router.navigate('/o/lead'));
+    expect(screen.getByRole('region', { name: 'Phone' })).toBe(panel);
+    expect(within(panel).getByLabelText<HTMLInputElement>('Phone number').value).toBe('102');
+  });
+
+  it('does not let sign out in the middle of a call', async () => {
+    mocks.channels.mockResolvedValue([{ key: 'practice', kind: 'phone', label: 'Practice phone', adapter: 'practice', settings: {} }]);
+    mocks.describe.mockRejectedValue(new Error('not asked here'));
+    mocks.phoneMatches.mockResolvedValue({ number: '102', matches: [], more: false });
+    mocks.saveRecordByKey.mockResolvedValue({ id: 'R1', last_modified_date: '2026-12-28T10:00:00Z' });
+    mocks.logout.mockResolvedValue(undefined);
+    open();
+    await screen.findByText('A page');
+    fireEvent.click(await screen.findByRole('button', { name: 'Phone' }));
+    fireEvent.change(screen.getByLabelText('Call me from'), { target: { value: '102' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Ring' }));
+    await screen.findByRole('button', { name: 'Answer' });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByText('Finish the call before signing out.')).toBeTruthy();
+    expect(mocks.logout).not.toHaveBeenCalled();
+
+    // Кончился, но ещё не сохранён: выход потерял бы последнее, как и закрытие вкладки.
+    let saved = (_: unknown) => {};
+    mocks.saveRecordByKey.mockImplementationOnce(() => new Promise((resolve) => (saved = resolve)));
+    fireEvent.click(screen.getByRole('button', { name: 'Decline' }));
+    // Причина прежнего отказа ушла — ушёл и он.
+    await waitFor(() => expect(screen.queryByText('Finish the call before signing out.')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    const unsaved = 'The call is not saved yet. Press Done in the Phone panel, then sign out.';
+    expect(await screen.findByText(unsaved)).toBeTruthy();
+    expect(mocks.logout).not.toHaveBeenCalled();
+
+    await act(async () => saved({ id: 'R1', last_modified_date: '2026-12-28T10:00:05Z' }));
+    await waitFor(() => expect(screen.queryByText(unsaved)).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await waitFor(() => expect(mocks.logout).toHaveBeenCalled());
+  });
+
+  it('is not there without a channel', async () => {
+    open();
+    await screen.findByText('A page');
+    await waitFor(() => expect(mocks.channels).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'Phone' })).toBeNull();
   });
 });
 

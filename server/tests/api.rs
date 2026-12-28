@@ -23,6 +23,8 @@ mod common;
 use common::wait_for_lock;
 #[path = "api/answers.rs"]
 mod answers;
+#[path = "api/channels.rs"]
+mod channels;
 #[path = "api/phone.rs"]
 mod phone;
 

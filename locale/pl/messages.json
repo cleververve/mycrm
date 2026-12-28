@@ -1201,5 +1201,7 @@
  "a phone number has {MAX_NUMBER_CHARS} characters at most": "numer telefonu ma najwyżej {MAX_NUMBER_CHARS} znaków",
  "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "pole „{1}” nie może zawierać numeru telefonu: może nim być tylko pole tekstowe, które nie jest formułą",
  "leave it optional": "zostaw je opcjonalne",
- "the answer cannot be before the start": "odebranie nie może być przed początkiem"
+ "the answer cannot be before the start": "odebranie nie może być przed początkiem",
+ "the Phone panel sets these values, so they cannot be removed from the list or turned off: {1}": "te wartości ustawia panel „Telefon”, więc nie można ich usunąć z listy ani wyłączyć: {1}",
+ "channel \"{key}\" not found": "nie znaleziono kanału „{key}”"
 }

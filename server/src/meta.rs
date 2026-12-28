@@ -1090,6 +1090,14 @@ async fn save_picklist_values(
         return Err(ApiError::bad_request("validation_failed", message).with_field(field));
     }
 
+    // Выключенное значение из списков тоже уходит.
+    let kept = |value: &&str| values.iter().any(|v| v.value == *value && v.active != Some(false));
+    let missing: Vec<&str> = crate::phone::kept_values(&obj.name, field).iter().copied().filter(|value| !kept(value)).collect();
+    if !missing.is_empty() {
+        let message = format!("the Phone panel sets these values, so they cannot be removed from the list or turned off: {}", missing.join(", "));
+        return Err(ApiError::bad_request("validation_failed", message).with_field(field));
+    }
+
     if (obj.name.as_str(), field) != ("quote", "status") && values.iter().any(|v| v.accepted == Some(true)) {
         return Err(ApiError::bad_request("validation_failed", "only a quote status can mean that the quote is accepted"));
     }

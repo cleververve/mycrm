@@ -1983,6 +1983,35 @@ export interface CurrentUser {
   company_currency?: string;
 }
 
+// --- Каналы и звонки (docs/softphone.md, docs/phone-calls.md) -----------------
+
+/** Включённый канал, которым пользователь может пользоваться. */
+export interface Channel {
+  /** Имя канала; с него начинается ключ каждого его звонка. */
+  key: string;
+  kind: string;
+  label: string;
+  /** Кто говорит с телефонией: `practice` — учебный софтфон. */
+  adapter: string;
+  settings: Record<string, unknown>;
+}
+
+/** Запись, у которой нашёлся номер телефона. */
+export interface PhoneMatch {
+  object: string;
+  id: string;
+  name: string;
+  /** Поле, в котором стоит номер. */
+  field: string;
+}
+
+export interface PhoneMatches {
+  number: string;
+  matches: PhoneMatch[];
+  /** У какого-то объекта таких записей больше, чем показано. */
+  more: boolean;
+}
+
 // --- Валюты и курсы (docs/currencies.md) -------------------------------------
 
 export interface CurrencyInfo {
@@ -2691,8 +2720,9 @@ export const api = {
   listObjects: (signal?: AbortSignal, named = false) =>
     request<{ objects: ObjectInfo[] }>('GET', '/objects', undefined, signal, named).then((r) => r.objects),
 
-  describe: (object: string, signal?: AbortSignal) =>
-    request<ObjectDescribe>('GET', `/objects/${enc(object)}`, undefined, signal),
+  /** `named` — названия на языке пользователя и тогда, когда открыта страница настройки: спрашивает не она. */
+  describe: (object: string, signal?: AbortSignal, named = false) =>
+    request<ObjectDescribe>('GET', `/objects/${enc(object)}`, undefined, signal, named),
 
   createObject: (body: NewObject) => request<ObjectDescribe>('POST', '/objects', body),
 
@@ -3114,6 +3144,17 @@ export const api = {
 
   updateRecord: (object: string, id: string, body: Record<string, unknown>) =>
     request<RecordData>('PATCH', `/records/${enc(object)}/${enc(id)}`, body),
+
+  /** Правит запись с этим значением поля-ключа, а если её нет — создаёт (docs/import-by-key.md). */
+  saveRecordByKey: (object: string, field: string, key: string, body: Record<string, unknown>) =>
+    request<RecordData>('PUT', `/records/${enc(object)}/by/${enc(field)}/${enc(key)}`, body),
+
+  /** Каналы, которыми пользователь может пользоваться сейчас. */
+  channels: (signal?: AbortSignal) => request<{ channels: Channel[] }>('GET', '/channels', undefined, signal).then((r) => r.channels),
+
+  /** Записи с таким номером телефона, которые видит пользователь. */
+  phoneMatches: (number: string, signal?: AbortSignal) =>
+    request<PhoneMatches>('GET', `/phone-matches?number=${enc(number)}`, undefined, signal),
 
   /** История записи, новые события сверху; `limit` — 1..200. */
   recordHistory: (object: string, id: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>

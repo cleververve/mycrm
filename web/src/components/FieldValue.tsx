@@ -1,8 +1,10 @@
+import { useContext, type MouseEvent } from 'react';
 import { Link } from 'react-router-dom';
 
 import type { FieldMeta, NameMap, RecordTotal } from '../api';
 import { formatValue, isReference, totalProblem } from '../lib/fields';
 import { dialAddress } from '../lib/phone';
+import { CallLinkContext, useDial } from '../phone/context';
 
 interface Props {
   field: FieldMeta;
@@ -28,8 +30,20 @@ export function FieldValue({ field, value, names, total, currency }: Props) {
     if (problem !== null) return <span className="hint">{problem}</span>;
     return <>{text === '' ? '' : `${text} ${total.currency}`}</>;
   }
-  // Номер набирает телефон или софтфон компьютера; текст, в котором номера нет, остаётся текстом.
+  // Текст, в котором номера нет, остаётся текстом.
   const dial = field.text_format === 'phone' ? dialAddress(text) : null;
-  if (dial !== null) return <a href={dial}>{text}</a>;
+  if (dial !== null) return <PhoneNumber address={dial} text={text} />;
   return field.type === 'textarea' ? <span className="multiline">{text}</span> : <>{text}</>;
+}
+
+/** Номер набирает панель Phone, а без неё и по щелчку с Ctrl, Shift или средней кнопкой — телефон или софтфон компьютера. */
+function PhoneNumber({ address, text }: { address: string; text: string }) {
+  const dial = useDial();
+  const link = useContext(CallLinkContext);
+  const onClick = (event: MouseEvent) => {
+    if (!dial || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    dial(address.slice('tel:'.length), link);
+  };
+  return <a href={address} onClick={onClick}>{text}</a>;
 }

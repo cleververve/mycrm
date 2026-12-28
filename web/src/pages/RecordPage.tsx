@@ -80,6 +80,9 @@ import { listKey } from '../lib/relatedLists';
 import { mainRoleOf } from '../lib/roles';
 import { formErrors, withoutFieldError } from '../lib/rules';
 import { canShareRecord, effectiveSharing, ownerOf } from '../lib/sharing';
+import { CallStrip } from '../phone/CallStrip';
+import { CALL_OBJECT, linkOf } from '../phone/calls';
+import { CallLinkContext } from '../phone/context';
 
 /** Параметр адреса с открытыми вкладками: `?tab=details,billing`. */
 const TAB_PARAM = 'tab';
@@ -542,6 +545,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
         </div>
       ) : (
         record && (
+          <CallLinkContext.Provider value={linkOf(object, record, (id) => id in names)}>
           <dl className="fields columns" style={columnsStyle(section.columns)}>
             {section.fields.map((field) => (
               <div className={`field${field.type === 'textarea' ? ' wide' : ''}`} key={field.name}>
@@ -552,6 +556,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
               </div>
             ))}
           </dl>
+          </CallLinkContext.Provider>
         )
       )}
     </section>
@@ -704,6 +709,7 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
       </header>
 
       <ErrorBanner error={shownErrors.banner} />
+      {object === CALL_OBJECT && record && <CallStrip record={record} editing={editing} onStale={() => void reread().catch(() => {})} />}
 
       {editing ? (
         <form ref={form} className="record-form" onSubmit={(event) => {

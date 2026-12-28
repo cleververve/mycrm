@@ -1201,5 +1201,7 @@
  "a phone number has {MAX_NUMBER_CHARS} characters at most": "в номере телефона не более {MAX_NUMBER_CHARS} символов",
  "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "поле «{1}» не может хранить номер телефона: им может быть только текстовое поле, которое не формула",
  "leave it optional": "оставьте поле необязательным",
- "the answer cannot be before the start": "ответ не может быть раньше начала"
+ "the answer cannot be before the start": "ответ не может быть раньше начала",
+ "the Phone panel sets these values, so they cannot be removed from the list or turned off: {1}": "эти значения ставит панель «Телефон», поэтому убрать их из списка или выключить нельзя: {1}",
+ "channel \"{key}\" not found": "канал «{key}» не найден"
 }
