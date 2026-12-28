@@ -36,7 +36,7 @@ import { acceptQuestion, daysText, leftUnaccepted, looksAccepted, meansAccepted,
 import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { gridLocaleText } from '../lib/gridLocale';
-import { defaultBoard, parseBoardParam, usableBoard } from '../lib/board';
+import { defaultBoard, parseBoardParam, usableBoard, type Person } from '../lib/board';
 import { currencyColumns } from '../lib/currencies';
 import { clashingFields, describeFor, lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
@@ -82,7 +82,7 @@ import {
   usableSort,
 } from '../lib/relatedFields';
 import { chooseView, listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
-import { BoardList } from './BoardList';
+import { BoardList, type BoardPeople } from './BoardList';
 import { PAGE_SIZES, useCsvExport, useFilterModel, useListParams, useListSearch, type ListPageProps } from './listState';
 
 const LOCALE_TEXT = gridLocaleText({ filterValueTrue: t('Yes'), filterValueFalse: t('No') });
@@ -101,6 +101,10 @@ export function RecordList() {
     },
     [object, objects],
   );
+
+  /** Чьи дорожки добавили на доску этого списка: до ухода со страницы, представление и вид их не меняют (docs/board.md). */
+  const [people, setPeople] = useState<{ object: string; added: readonly Person[] }>({ object, added: [] });
+  if (people.object !== object) setPeople({ object, added: [] });
 
   const objectRef = useRef(object);
   objectRef.current = object;
@@ -128,6 +132,8 @@ export function RecordList() {
       fields={fields}
       views={views}
       view={view}
+      people={people.added}
+      onPerson={(person) => setPeople(({ added }) => ({ object, added: [...added, person] }))}
       missing={missing}
       onOpenView={openView}
       onViewsGone={async () => void (await reloadViews({ describe, fields }))}
@@ -145,7 +151,7 @@ export function RecordList() {
 }
 
 /** Представление таблицей или доской: что из двух — в нём самом и в адресе страницы (docs/board.md). */
-function ListPage(props: Omit<ListPageProps, 'search' | 'onSearch' | 'q'>) {
+function ListPage({ people, onPerson, ...props }: Omit<ListPageProps, 'search' | 'onSearch' | 'q'> & BoardPeople) {
   const { describe, view: saved } = props;
   const [params] = useSearchParams();
   const searching = useListSearch();
@@ -153,7 +159,7 @@ function ListPage(props: Omit<ListPageProps, 'search' | 'onSearch' | 'q'>) {
   const text = params.get('board');
   const board = useMemo(() => usableBoard(parseBoardParam(text, view.board), describe), [text, view.board, describe]);
   const page = { ...props, ...searching, view };
-  return board ? <BoardList {...page} board={board} /> : <RecordTable {...page} />;
+  return board ? <BoardList {...page} board={board} people={people} onPerson={onPerson} /> : <RecordTable {...page} />;
 }
 
 const ROW_HIDDEN_KEY = 'mycrm.filterRow.hidden';

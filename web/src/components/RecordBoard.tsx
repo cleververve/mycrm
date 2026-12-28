@@ -11,7 +11,7 @@ import {
 } from '@cleververve/datagrid/kanban';
 import '@cleververve/datagrid/kanban/style.css';
 
-import { ApiError, api, type Board, type BoardCounts, type FieldMeta, type ListQuery, type NameMap, type ObjectDescribe, type RecordData } from '../api';
+import { ApiError, api, type Board, type BoardCounts, type FieldMeta, type ListFilter, type ListQuery, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
 import { acceptQuestion, daysText, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
 import { fitsField, isOverdue, moveChanges, peoplePlaces, picklistPlaces, placeId, placeIdValue, placeValue, type Person, type Place } from '../lib/board';
@@ -69,6 +69,8 @@ interface Props {
   /** Чьи дорожки показаны, даже если записей у них нет; `onPerson` — добавить ещё одну. */
   people: readonly Person[];
   onPerson: (person: Person) => void;
+  /** Есть ли в отборе условие на поле дорожек: перенесённая карточка может под него не подойти. */
+  laneFiltered: boolean;
   /** Поля, по которым можно упорядочить карточки; `sort` — как в `query`. */
   sortFields: FieldMeta[];
   onSort: (sort: string | null) => void;
@@ -79,7 +81,7 @@ interface Props {
 }
 
 /** Список записей доской (docs/board.md). При смене объекта или полей колонок и дорожек нужен новый `key`. */
-export default function RecordBoard({ describe, board, query, version, people, onPerson, sortFields, onSort, onCounts, onError }: Props) {
+export default function RecordBoard({ describe, board, query, version, people, onPerson, laneFiltered, sortFields, onSort, onCounts, onError }: Props) {
   const { me } = useObjects();
   const object = describe.name;
   const { column: by, lane, closed_days: closedDays } = board;
@@ -380,7 +382,8 @@ export default function RecordBoard({ describe, board, query, version, people, o
           onChoose={(person) => {
             const known = lanePlaces.some((place) => place.value === person.id);
             if (!known) onPerson(person);
-            setNotice(known ? t('{name} already has a lane.', { name: person.name }) : t('{name} has a lane now. It stays until you leave this page.', { name: person.name }));
+            const said = known ? t('{name} already has a lane.', { name: person.name }) : t('{name} has a lane now. It stays until you leave this page.', { name: person.name });
+            setNotice(laneFiltered ? `${said} ${t('This list is filtered by {field}: a card you move there may no longer match the filter and leave the board.', { field: laneField.label })}` : said);
           }}
         />
       )}
@@ -436,6 +439,8 @@ export default function RecordBoard({ describe, board, query, version, people, o
   );
 }
 
+const ACTIVE: ListFilter = { conditions: [{ field: 'is_active', op: 'eq', value: true }] };
+
 /** Дорожка человеку, у которого на доске ничего нет: кнопка, за ней — поиск по пользователям. */
 function AddPerson({ onChoose }: { onChoose: (person: Person) => void }) {
   const [open, setOpen] = useState(false);
@@ -463,6 +468,7 @@ function AddPerson({ onChoose }: { onChoose: (person: Person) => void }) {
             displayName={undefined}
             invalid={false}
             label={t('Whose lane to add')}
+            filter={ACTIVE}
             onChange={(chosen, name) => {
               onChoose({ id: chosen, name });
               close();

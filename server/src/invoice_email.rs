@@ -157,8 +157,8 @@ pub async fn unsent(State(state): State<AppState>, user: CurrentUser) -> Result<
     })))
 }
 
-/// `GET /api/invoices/{id}/email?template=…` → `{"from", "to", "subject", "body", "file", "templates", "contacts", "emails"}`: письмо, готовое к
-/// отправке, и прежние. `template` — шаблон счёта из `templates`, без него — обычный. `from` пуст — почта не настроена; `to` пуст — у клиента нет адреса для счетов, `null` — отправителю он не
+/// `GET /api/invoices/{id}/email?template=…` → `{"from", "to", "subject", "body", "file", "template", "template_version", "templates", "contacts", "emails"}`:
+/// письмо, готовое к отправке, и прежние. `template` — шаблон счёта из `templates`, без него — обычный; в ответе — тот, по которому письмо. `from` пуст — почта не настроена; `to` пуст — у клиента нет адреса для счетов, `null` — отправителю он не
 /// виден; `is_partial` — ему закрыта часть счёта, и отправить он его не сможет.
 pub async fn draft(
     State(state): State<AppState>,
@@ -195,6 +195,8 @@ pub async fn draft(
         "subject": subject,
         "body": body,
         "file": quote_templates::file_name(Document::Invoice, &data),
+        "template": template.id,
+        "template_version": template.version(),
         "templates": quote_templates::choices(&mut tx, Document::Invoice).await?,
         "skip_email": skip_email == Some(true),
         "credited_by": standing["credited_by"],
@@ -246,6 +248,9 @@ pub struct SendBody {
     /// Шаблон счёта, которым печатать вложение; нет — обычный.
     #[serde(default)]
     template: Option<String>,
+    /// Каким шаблон был, когда письмо показали (`template_version`): изменился — отказ, иначе документ разошёлся бы с письмом.
+    #[serde(default)]
+    template_version: Option<String>,
     /// Последнее письмо, которое отправитель видел; `null` — писем не было. Есть новее — отказ: его только что отправили.
     after: Option<i64>,
     /// Отказать, если счёт отмечен Do Not Email: пачка отметку уважает, а в форме одного письма её видят и решают сами.
@@ -287,6 +292,9 @@ pub async fn send(
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     if is_partial(&access, &data) {
         return Err(partial());
+    }
+    if body.template_version.is_some_and(|seen| seen != template.version()) {
+        return Err(ApiError::conflict("template_changed", "the document template has changed since you opened this letter: read the letter again before you send it"));
     }
     tx.commit().await?;
     let file = quote_templates::file(&state, Document::Invoice, &template, data).await?;

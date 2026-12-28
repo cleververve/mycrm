@@ -21,7 +21,7 @@ use tracing::Instrument;
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
-use crate::currencies::{moneys, shown};
+use crate::currencies::{digits, moneys, shown};
 use crate::error::{ApiError, ApiJson, Work, working};
 use crate::language;
 use crate::filter::{Filter, period_bounds};
@@ -321,6 +321,7 @@ async fn measured(
     measure: &Measure,
     place: &str,
     column: &str,
+    currency: &str,
 ) -> Result<Measured, ApiError> {
     let Some(path) = &measure.field else { return Ok(Measured::records()) };
     let (number, field) = known_field(conn, source, path).await?;
@@ -328,8 +329,10 @@ async fn measured(
         return Err(invalid(format!("\"{}\" is not a number", field.label), place));
     }
     let (money, scale) = (field.money, if field.field_type == "integer" { 0 } else { field.scale.unwrap_or(2) });
-    // Пересчитанная сумма — с хвостом знаков: округляется только итог.
-    let exact = |total: String| if money { format!("round({total}, {scale})") } else { total };
+    // Пересчитанная сумма — с хвостом знаков: округляется только итог, до знаков поля, а у пересчитанного отчёта — и валюты, если их у неё больше.
+    let most = scale.max(digits(currency) as i32);
+    let places = if most > scale { format!("(SELECT CASE WHEN count(rate) > 0 THEN {most} ELSE {scale} END FROM rates)::int") } else { scale.to_string() };
+    let exact = |total: String| if money { format!("round({total}, {places})") } else { total };
     let total = match measure.function {
         Function::Sum => exact(format!("sum(r.{column})")),
         Function::Avg => format!("trim_scale(round(avg(r.{column}), 6))"),
@@ -421,9 +424,9 @@ async fn plan(
     filter.check_values(&source)?;
 
     let scope = definition.plan_scope(&filter)?;
-    let first = measured(conn, &mut source, &definition.measure, "measure", "v").await?;
+    let first = measured(conn, &mut source, &definition.measure, "measure", "v", currency).await?;
     let second = match &definition.compare {
-        Some(measure) => measured(conn, &mut source, measure, "compare", "w").await?,
+        Some(measure) => measured(conn, &mut source, measure, "compare", "w", currency).await?,
         None => Measured::records(),
     };
     let mut dimensions = [None, None];

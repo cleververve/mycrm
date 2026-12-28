@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action};
@@ -113,7 +114,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
 async fn read(conn: &mut PgConnection, id: &str) -> Result<Value, ApiError> {
     let sql = format!("SELECT {TEMPLATE_JSON} FROM crm.quote_template t WHERE t.id::text = $1");
     let found: Option<Value> = sqlx::query_scalar(AssertSqlSafe(sql)).bind(id).fetch_optional(conn).await?;
-    found.ok_or_else(|| ApiError::not_found("quote template not found"))
+    found.ok_or_else(|| ApiError::not_found("document template not found"))
 }
 
 /// Правят по очереди: «обычный» шаблон всегда один.
@@ -298,7 +299,7 @@ pub async fn put_logo(
 #[derive(sqlx::FromRow, Default, Clone)]
 pub struct Template {
     /// Нет у несохранённого: переводить его ещё нечему.
-    id: Option<String>,
+    pub id: Option<String>,
     pub label: String,
     seller: String,
     terms: String,
@@ -314,6 +315,17 @@ impl Template {
     pub fn company(&self) -> &str {
         self.seller.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default()
     }
+
+    /// Отпечаток всего, что из шаблона попадёт в документ и письмо, вместе с переводом: изменилось — изменился и он.
+    pub fn version(&self) -> String {
+        let (body, logo) = (self.body.as_deref().unwrap_or_default(), self.logo.as_deref().unwrap_or_default());
+        let mut hash = Sha256::new();
+        for part in [self.seller.as_bytes(), self.terms.as_bytes(), body.as_bytes(), logo, self.email_subject.as_bytes(), self.email_body.as_bytes()] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        hash.finalize().iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+    }
 }
 
 /// Шаблон `id`, без него — обычный.
@@ -323,7 +335,7 @@ pub async fn template(conn: &mut PgConnection, document: Document, id: Option<&s
         .bind(document.name())
         .fetch_optional(conn)
         .await?;
-    found.ok_or_else(|| ApiError::not_found("quote template not found"))
+    found.ok_or_else(|| ApiError::not_found("document template not found"))
 }
 
 /// Из чего выбирают шаблон документа: `[{"id", "label", "is_default"}]`, обычный — первым.

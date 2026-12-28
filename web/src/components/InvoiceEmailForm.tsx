@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 
 import { api, ApiError, type RecordData } from '../api';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
 import { t } from '../lib/i18n';
+import { isCreditNote } from '../lib/invoices';
 import { ErrorBanner } from './ErrorBanner';
 import { BeingSent, LetterFields, letterError, SentLetters, type LetterText } from './Letter';
 import { LoadError } from './LoadError';
@@ -18,13 +19,24 @@ interface Props {
 
 /** Письмо со счётом: кому, тема, текст. Ниже — письма, которые уже отправляли (docs/invoice-email.md). */
 export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props) {
-  /** Выбранный шаблон; `null` — обычный. */
+  /** Выбранный шаблон; `null` — не выбирали. */
   const [template, setTemplate] = useState<string | null>(null);
-  const loaded = useAsync(async (signal) => ({ template, draft: await api.invoiceEmail(invoice.id, template, signal) }), [invoice.id, template], { keep: true });
+  /** Шаблон письма, которое на экране: перечитывают письмо по нему же, даже если обычным тем временем стал другой. */
+  const shown = useRef<string | null>(null);
+  const loaded = useAsync(
+    async (signal) => {
+      const draft = await api.invoiceEmail(invoice.id, template ?? shown.current, signal);
+      if (!signal.aborted) shown.current = draft.template;
+      return { template, draft };
+    },
+    [invoice.id, template],
+    { keep: true },
+  );
   /** Что в форме; пока ничего не правили — то, что подготовила CRM. */
   const [own, setOwn] = useState<Partial<LetterText>>({});
-  /** Шаблон сменили, когда тему или текст уже исправили: исправленное осталось. */
-  const [kept, setKept] = useState(false);
+  /** Что подготовила CRM, когда тему или текст начали править: с тех пор другое — шаблон сменили, а исправленное осталось. */
+  const [basis, setBasis] = useState<string | null>(null);
+  const form = useRef<HTMLFormElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
@@ -45,18 +57,22 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
   const isOld = loaded.data.template !== template;
   const { to, subject, body } = { to: draft.to ?? '', subject: draft.subject, body: draft.body, ...own };
   const field = error instanceof ApiError ? error.field : null;
+  const prepared = JSON.stringify([draft.subject, draft.body]);
   const change = (part: Partial<LetterText>) => {
+    if (part.to === undefined && basis === null) setBasis(prepared);
     setOwn((current) => ({ ...current, ...part }));
     onTouched(true);
   };
   const choose = (id: string) => {
     setTemplate(id);
-    setKept(own.subject !== undefined || own.body !== undefined);
+    setError(null);
   };
   const takeText = () => {
     setOwn(({ subject: _subject, body: _body, ...rest }) => rest);
-    setKept(false);
+    setBasis(null);
     onTouched(own.to !== undefined);
+    // Кнопка сейчас исчезнет вместе с пояснением.
+    form.current?.querySelector('textarea')?.focus();
   };
   const last = draft.emails[0];
   const isSending = last?.status === 'sending';
@@ -64,15 +80,20 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
 
   const send = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || isOld) return;
+    if (busy || loaded.loading || isOld) return;
     setBusy(true);
     setError(null);
     try {
-      await api.sendInvoice(invoice.id, { to, subject, body, after: last?.id ?? null, ...(template !== null && { template }) });
+      await api.sendInvoice(invoice.id, { to, subject, body, after: last?.id ?? null, template: draft.template, template_version: draft.template_version });
       onTouched(false);
       onSent();
     } catch (e) {
       setError(letterError(e));
+      // Шаблон удалили: дальше — письмо обычного.
+      if (e instanceof ApiError && e.code === 'not_found') {
+        shown.current = null;
+        setTemplate(null);
+      }
       loaded.reload();
     } finally {
       setBusy(false);
@@ -80,7 +101,7 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
   };
 
   return (
-    <form className="invoice-email" aria-label={t('Letter to the customer')} onSubmit={send}>
+    <form ref={form} className="invoice-email" aria-label={t('Letter to the customer')} onSubmit={send}>
       <ErrorBanner error={error} />
       {loaded.error && <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale />}
       {draft.from === null && <p className="notice">{t('Email is not set up yet. An administrator sees how to do it in Billing Settings.')}</p>}
@@ -99,7 +120,7 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
       {draft.templates.length > 1 && (
         <div className="field">
           <label htmlFor="email-template">{t('Template')}</label>
-          <select id="email-template" value={template ?? draft.templates[0]?.id} disabled={busy} aria-describedby="email-template-hint" onChange={(e) => choose(e.target.value)}>
+          <select id="email-template" value={template ?? draft.template} disabled={busy} aria-describedby="email-template-hint" onChange={(e) => choose(e.target.value)}>
             {draft.templates.map(({ id, label }) => (
               <option key={id} value={id}>
                 {label}
@@ -107,14 +128,16 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
             ))}
           </select>
           <div className="hint" id="email-template-hint">
-            {t('The attached document and the text of the letter come from it.')}
+            {isCreditNote(invoice)
+              ? t('The attached document comes from it. The text of a letter with a credit note is always the standard one.')
+              : t('The attached document and the text of the letter come from it.')}
           </div>
         </div>
       )}
       <div role="status">
-        {kept && !isOld && (subject !== draft.subject || body !== draft.body) && (
+        {basis !== null && basis !== prepared && !isOld && (subject !== draft.subject || body !== draft.body) && (
           <p className="notice">
-            {t('The document comes from the template you chose. The subject and the text you corrected stay as they are.')}{' '}
+            {t('The text of the template is different now. The subject and the text you corrected stay as they are.')}{' '}
             <button type="button" disabled={busy} onClick={takeText}>
               {t('Use the text of the template')}
             </button>

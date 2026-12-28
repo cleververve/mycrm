@@ -233,7 +233,7 @@ it('sends an issued invoice by email, and a draft not', async () => {
   await screen.findByRole('button', { name: 'Issue…' });
   expect(screen.queryByRole('button', { name: 'Email…' })).toBeNull();
   cleanup();
-  mocks.invoiceEmail.mockResolvedValue({ from: 'us@us.test', to: 'pay@acme.test', subject: 'S', body: 'B', file: 'INV-1.pdf', contacts: [], templates: [], emails: [] });
+  mocks.invoiceEmail.mockResolvedValue({ from: 'us@us.test', to: 'pay@acme.test', subject: 'S', body: 'B', file: 'INV-1.pdf', contacts: [], template: 'T1', template_version: 'v1', templates: [], emails: [] });
   mocks.sendInvoice.mockResolvedValue({ status: 'sent' });
   actions();
   fireEvent.click(await screen.findByRole('button', { name: 'Email…' }));
@@ -245,7 +245,7 @@ it('sends an issued invoice by email, and a draft not', async () => {
 });
 
 it('opens the letter by a link, unless the invoice is a draft', async () => {
-  mocks.invoiceEmail.mockResolvedValue({ from: 'us@us.test', to: 'pay@acme.test', subject: 'S', body: 'B', file: 'INV-1.pdf', contacts: [], templates: [], emails: [] });
+  mocks.invoiceEmail.mockResolvedValue({ from: 'us@us.test', to: 'pay@acme.test', subject: 'S', body: 'B', file: 'INV-1.pdf', contacts: [], template: 'T1', template_version: 'v1', templates: [], emails: [] });
   actions({ status: 'Draft', balance: 0 }, '/#email');
   await screen.findByRole('button', { name: 'Issue…' });
   cleanup();

@@ -23,8 +23,14 @@ const RecordBoard = onDemand(() => import('../components/RecordBoard'), 'default
 
 const NO_COUNTS: BoardCounts = { columns: [] };
 
+/** Чьи дорожки показаны, даже если записей у них нет; `onPerson` — добавить ещё одну. */
+export interface BoardPeople {
+  people: readonly Person[];
+  onPerson: (person: Person) => void;
+}
+
 /** Список записей доской (docs/board.md): отбор, представления и выгрузка — те же, что у таблицы. */
-export function BoardList({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged, search, onSearch, q, board }: ListPageProps & { board: Board }) {
+export function BoardList({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged, search, onSearch, q, board, people, onPerson }: ListPageProps & BoardPeople & { board: Board }) {
   const object = describe.name;
   const { objects } = useObjects();
   const { available } = fields;
@@ -51,8 +57,6 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   );
 
   const [version, setVersion] = useState(0);
-  /** Чьи дорожки добавили на доску: до ухода со страницы, в настройку доски они не попадают. */
-  const [people, setPeople] = useState<readonly Person[]>([]);
   const [error, setError] = useState<Error | null>(null);
   const [counts, setCounts] = useState(NO_COUNTS);
   // Представление удалили, пока доска открыта: перечень перечитывается, как у таблицы.
@@ -238,7 +242,8 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         query={query}
         version={version}
         people={people}
-        onPerson={(person) => setPeople((now) => [...now, person])}
+        onPerson={onPerson}
+        laneFiltered={filter.conditions.some(({ field }) => field.split('.')[0] === board.lane)}
         sortFields={sortFields}
         onSort={(next) => setSortRef.current(next ?? view.sort)}
         onCounts={setCounts}

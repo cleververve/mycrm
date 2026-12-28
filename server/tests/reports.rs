@@ -1276,6 +1276,30 @@ async fn a_report_is_in_one_currency(db: PgPool) {
     let zero = with(sum.clone(), json!({ "filter": { "conditions": [{ "field": "name", "op": "eq", "value": "Free" }] } }));
     let zero = asked("root", "?currency=GBP", zero).await;
     assert_eq!((shown(&zero), &zero["left_out"]), ("0.00 GBP".into(), &json!([])));
+    // Знаков у валюты больше, чем у поля, — у пересчитанного итога они посчитаны, а не дописаны нулями; без пересчёта всё как у поля.
+    let whole = json!({ "name": "budget", "type": "decimal", "label": "Budget", "precision": 10, "scale": 0, "money": true });
+    u.ok("root", "POST", "objects/account/fields", Some(whole)).await;
+    let yen_and_dinar = "INSERT INTO crm.picklist_value (object_rel, column_name, value, label) VALUES ('crm.pricebook', 'currency', 'JPY', 'JPY'), ('crm.pricebook', 'currency', 'KWD', 'KWD')";
+    sqlx::query(yen_and_dinar).execute(&db).await.unwrap();
+    let rates = [rate("KWD", "2001-01-01", "3"), rate("JPY", "2001-01-01", "0.007")];
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": rates }))).await;
+    let rich = u.create("root", "account", json!({ "name": "Rich", "annual_revenue": "1000", "budget": "1000" })).await;
+    let of_rich = |function: &str, field: &str, compare: &str| {
+        let conditions = json!({ "conditions": [{ "field": "name", "op": "eq", "value": "Rich" }] });
+        let measure = json!({ "function": function, "field": field });
+        json!({ "object": "account", "chart": "bar", "group": { "field": "name" }, "measure": measure, "compare": { "function": "max", "field": compare }, "filter": conditions })
+    };
+    for (query, expected) in [("KWD", ["333.333", "333.333"]), ("EUR", ["250.00", "250.00"]), ("JPY", ["142857.14", "142857"]), ("USD", ["1000.00", "1000"])] {
+        for function in ["sum", "min", "max"] {
+            let result = asked("root", &format!("?currency={query}"), of_rich(function, "annual_revenue", "budget")).await;
+            let (total, group) = (&result["total"], &result["groups"][0]);
+            assert_eq!([&total["value"], &total["compare"]], expected, "{query} {function}");
+            assert_eq!([&group["value"], &group["compare"], &group["cells"]["1"]["value"]], [expected[0], expected[1], expected[0]], "{query} {function}");
+        }
+    }
+    u.ok("root", "PATCH", &format!("records/account/{rich}"), Some(json!({ "budget": "2765" }))).await;
+    assert_eq!(asked("root", "?currency=EUR", of_rich("sum", "budget", "budget")).await["total"]["value"], "691.25");
+
     // И вычисляемое поле — тоже.
     let share = json!({ "name": "share", "type": "formula", "label": "Share", "scale": 2, "money": true, "formula": { "expression": "amount / 2", "result": "decimal" } });
     u.ok("root", "POST", "objects/opportunity/fields", Some(share)).await;

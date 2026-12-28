@@ -13,7 +13,7 @@ import { chartLocale } from '../lib/chartLocale';
 import { CATEGORY_COLORS, CATEGORY_LABELS, SALES_PLANS_PATH, SPANS, dealsFilter, forecastRange, openPeriod, yearParam } from '../lib/forecast';
 import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
-import { formatTotal, moneyDigits, noPlanText, periodLabel, recordsPath, reportView, shareOf } from '../lib/reports';
+import { formatTotal, noPlanText, periodLabel, recordsPath, reportView, shareOf } from '../lib/reports';
 
 type Amount = 'closed' | 'commit' | 'best_case' | 'pipeline';
 
@@ -25,8 +25,8 @@ const CATEGORIES: { key: Amount; label: string; color: string }[] = [
   { key: 'pipeline', label: CATEGORY_LABELS.Pipeline!, color: CATEGORY_COLORS.Pipeline! },
 ];
 
-/** Сумма прогноза в его валюте. */
-const money = (value: string | null, currency: string) => formatTotal(value, moneyDigits(currency));
+/** Копейки в прогнозе не читают. */
+const money = (value: string | null) => formatTotal(value, 0);
 const isZero = (value: string) => Number(value) === 0;
 
 /** Прогноз продаж: план и сделки команды по отрезкам времени (docs/sales-forecast.md). */
@@ -147,14 +147,13 @@ interface ViewProps {
 }
 
 function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewProps) {
-  const { periods, total, people, currency } = forecast;
-  const digits = moneyDigits(currency);
+  const { periods, total, people } = forecast;
   const cell = total[period]!;
   const names = useMemo(() => periods.map((p) => periodLabel(p.start, by)), [periods, by]);
   const dataset = useMemo(() => total.map((c, i) => ({ name: names[i]!, plan: c.plan, ...amounts(c) })), [total, names]);
   const exact = (key: Amount | 'plan') => (_: number | null, { dataIndex }: { dataIndex: number }) => {
     const value = total[dataIndex]?.[key] ?? null;
-    return value === null ? null : money(value, currency);
+    return value === null ? null : money(value);
   };
   if (people.length === 0) {
     const hidden = forecast.left_out.length > 0 || forecast.plans_without_rate.length > 0;
@@ -204,10 +203,10 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
         <section className="card" aria-label={t('Plan')}>
           <h2>{t('{period}: closed against the plan', { period: names[period]! })}</h2>
           {cell.plan !== null && Number(cell.plan) > 0 ? (
-            <GoalGauge value={cell.closed} target={cell.plan} against="plan" digits={digits} targetDigits={digits} />
+            <GoalGauge value={cell.closed} target={cell.plan} against="plan" digits={0} targetDigits={0} />
           ) : (
             <p className="report-number">
-              <strong>{money(cell.closed, currency)}</strong>
+              <strong>{money(cell.closed)}</strong>
               <span className="hint">
                 {noPlanText(cell.plan_without_rate)}
               </span>
@@ -216,7 +215,7 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
           <dl className="forecast-facts">
             <div>
               <dt>{t('Expected')}</dt>
-              <dd>{money(cell.expected, currency)}</dd>
+              <dd>{money(cell.expected)}</dd>
             </div>
             <div>
               <dt>{t('Expected, % of plan')}</dt>
@@ -224,7 +223,7 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
             </div>
             <div>
               <dt>{t('Open deals')}</dt>
-              <dd>{money(openAmount(cell), currency)}</dd>
+              <dd>{money(openAmount(cell))}</dd>
             </div>
           </dl>
           <p className="hint">{t('Expected is what is closed plus the amount of every open deal multiplied by its probability.')}</p>
@@ -256,13 +255,13 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
             </thead>
             <tbody>
               {people.map((person) => (
-                <PersonRow key={person.id} person={person} period={period} currency={currency} onOpen={person.id === user ? null : () => onPerson(person.id)} />
+                <PersonRow key={person.id} person={person} period={period} onOpen={person.id === user ? null : () => onPerson(person.id)} />
               ))}
             </tbody>
             <tfoot>
               <tr>
                 <th scope="row">{t('Total')}</th>
-                <Cells cell={cell} currency={currency} />
+                <Cells cell={cell} />
               </tr>
             </tfoot>
           </table>
@@ -274,7 +273,7 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
 }
 
 const amounts = (c: ForecastCell) => ({ closed: c.closed, commit: c.commit, best_case: c.best_case, pipeline: c.pipeline });
-/** Только для показа: сложение чисел JavaScript оставляет хвост. */
+/** Только для показа без копеек. */
 const openAmount = (c: ForecastCell) => String(Number(c.commit) + Number(c.best_case) + Number(c.pipeline));
 
 function percent(value: string, plan: string | null): string {
@@ -282,9 +281,9 @@ function percent(value: string, plan: string | null): string {
   return share === null ? '–' : `${share}%`;
 }
 
-function PersonRow({ person, period, currency, onOpen }: { person: ForecastPerson; period: number; currency: string; onOpen: (() => void) | null }) {
+function PersonRow({ person, period, onOpen }: { person: ForecastPerson; period: number; onOpen: (() => void) | null }) {
   const own = person.own?.[period];
-  const hint = own && t('Own deals: closed {closed}, open {open}', { closed: money(own.closed, currency), open: money(openAmount(own), currency) });
+  const hint = own && t('Own deals: closed {closed}, open {open}', { closed: money(own.closed), open: money(openAmount(own)) });
   return (
     <tr>
       <th scope="row" style={{ paddingInlineStart: `${10 + person.depth * 20}px` }} title={hint}>
@@ -296,22 +295,22 @@ function PersonRow({ person, period, currency, onOpen }: { person: ForecastPerso
           person.name
         )}
       </th>
-      <Cells cell={person.cells[period]!} currency={currency} />
+      <Cells cell={person.cells[period]!} />
     </tr>
   );
 }
 
-function Cells({ cell, currency }: { cell: ForecastCell; currency: string }) {
+function Cells({ cell }: { cell: ForecastCell }) {
   return (
     <>
-      <td className="number">{cell.plan_without_rate ? <span className="hint">{t('no rate')}</span> : money(cell.plan, currency)}</td>
+      <td className="number">{cell.plan_without_rate ? <span className="hint">{t('no rate')}</span> : money(cell.plan)}</td>
       {CATEGORIES.map(({ key }) => (
         <td key={key} className="number">
-          {money(cell[key], currency)}
+          {money(cell[key])}
         </td>
       ))}
       <td className="number">{percent(cell.closed, cell.plan)}</td>
-      <td className="number">{money(cell.expected, currency)}</td>
+      <td className="number">{money(cell.expected)}</td>
       <td className="number">{percent(cell.expected, cell.plan)}</td>
       <td className="number">{cell.count}</td>
     </>
@@ -330,8 +329,8 @@ const FUNNEL: ReportDefinition = {
   order: 'natural',
 };
 const FUNNEL_FIELDS = [
-  { name: 'amount', label: t('Amount'), type: 'decimal', scale: 2, money: true },
-  { name: 'expected_revenue', label: t('Expected Revenue'), type: 'decimal', scale: 2, money: true },
+  { name: 'amount', label: t('Amount'), type: 'decimal', scale: 0 },
+  { name: 'expected_revenue', label: t('Expected Revenue'), type: 'decimal', scale: 0 },
   { name: 'stage', label: t('Stage'), type: 'picklist', picklist_values: null },
 ] as unknown as Parameters<typeof reportView>[2];
 
@@ -347,7 +346,6 @@ function StageFunnel({ forecast, period, user }: { forecast: Forecast; period: n
     group_count: stages.length,
     groups: stages.map((s) => ({ key: s.stage, label: s.label, value: s.amount, compare: s.expected, count: s.count, cells: {} })),
     series: [],
-    currency: forecast.currency,
   };
   if (stages.every((s) => isZero(s.amount))) return <p className="empty">{t('No amounts in this period.')}</p>;
   // Отбор списка умеет одного владельца: команду целиком он не покажет.

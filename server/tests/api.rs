@@ -24569,11 +24569,30 @@ async fn an_invoice_is_emailed_by_the_chosen_template(db: PgPool) {
     assert_eq!([&sent["template"], &sent["status"]], ["Short", "sent"]);
     let sent = u.ok("root", "POST", &path, Some(letter(Value::Null, sent["id"].clone()))).await;
     assert_eq!(sent["template"].as_str(), Some(choices[0].0));
+    // Письмо — по названному шаблону; его с тех пор изменили — отказ, и ничего не ушло.
+    let shown = u.ok("root", "GET", &format!("{path}?template={short}"), None).await;
+    assert_eq!((&shown["template"], &usual["template"]), (&json!(short), &usual["templates"][0]["id"]));
+    let seen = |id: &Value, version: &Value, after: &Value| {
+        let mut letter = letter(id.clone(), after.clone());
+        letter["template_version"] = version.clone();
+        letter
+    };
+    let changes = json!({ "document": "invoice", "label": "Short", "seller": "Newer Ltd", "email_subject": "Short: {number}", "email_body": "By {company}." });
+    u.ok("root", "PUT", &format!("quote-templates/{short}"), Some(changes)).await;
+    u.refused("root", "POST", &path, Some(seen(&shown["template"], &shown["template_version"], &sent["id"])), "template_changed").await;
+    let shown = u.ok("root", "GET", &format!("{path}?template={short}"), None).await;
+    assert_eq!((&shown["body"], &shown["emails"][0]["id"]), (&json!("By Newer Ltd."), &sent["id"]));
+    let again = u.ok("root", "POST", &path, Some(seen(&shown["template"], &shown["template_version"], &sent["id"]))).await;
+    // Обычным стал другой: письмо, которому шаблон назван, уходит прежним.
+    let other_default = json!({ "document": "invoice", "label": "Broken", "body": "#panic(1)", "seller": "", "is_default": true });
+    u.ok("root", "PUT", &format!("quote-templates/{broken}"), Some(other_default)).await;
+    assert_eq!(u.ok("root", "POST", &path, Some(seen(&usual["template"], &usual["template_version"], &again["id"]))).await["template"], sent["template"]);
     // Шаблон удалили, а журнал помнит.
     u.ok("root", "DELETE", &format!("quote-templates/{short}"), None).await;
     let emails = u.ok("root", "GET", &path, None).await["emails"].clone();
-    assert_eq!([&emails[0]["template"], &emails[1]["template"]], [&sent["template"], &json!("Short")]);
-    assert_eq!(taken.lock().unwrap().len(), 2);
+    let names: Vec<&Value> = emails.as_array().unwrap().iter().map(|email| &email["template"]).collect();
+    assert_eq!(names, [&sent["template"], &json!("Short"), &sent["template"], &json!("Short")]);
+    assert_eq!(taken.lock().unwrap().len(), 4);
 }
 
 /// Выставленный счёт уходит клиенту письмом на его языке; отказ, обрыв и повторное нажатие видны отправителю.
@@ -25505,7 +25524,15 @@ async fn usage_tiers_come_with_the_currency_of_their_price_book(db: PgPool) {
 
     let role = u.give_role("dana", "Prices", json!({ "usage_tier": full(), "pricebook_entry": full(), "pricebook": full(), "product": full() })).await;
     assert_eq!(currencies(&u.ok("dana", "GET", list, None).await), ["EUR", "USD"]);
-    // Сами эти поля роль закрыть не может: у цены и прайс-листа они открыты всегда.
+    // Сами эти поля роль закрыть не может: у цены и прайс-листа они открыты всегда. А чужой прайс-лист, закрытый как запись, закрывает
+    // и свои ступени — вместе с валютой.
+    let owner = json!({ "name": "owner_id", "type": "lookup", "label": "Owner", "references": "app_user" });
+    u.ok("root", "POST", "objects/pricebook/fields", Some(owner)).await;
+    u.ok("root", "PUT", "objects/pricebook/sharing", Some(json!({ "sharing": "private" }))).await;
+    assert_eq!(u.ok("dana", "GET", list, None).await["records"], json!([]));
+    assert_eq!(currencies(&u.ok("root", "GET", list, None).await), ["EUR", "USD"]);
+    u.ok("root", "PUT", "objects/pricebook/sharing", Some(json!({ "sharing": "read" }))).await;
+    assert_eq!(currencies(&u.ok("dana", "GET", list, None).await), ["EUR", "USD"]);
     set_rights(&u, &role, json!({ "usage_tier": full(), "pricebook_entry": full(), "product": full() })).await;
     u.refused("dana", "GET", list, None, "forbidden").await;
 

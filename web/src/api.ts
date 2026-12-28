@@ -645,6 +645,9 @@ export interface InvoiceEmailDraft extends InvoiceStanding {
   subject: string;
   body: string;
   file: string;
+  /** Id шаблона, по которому это письмо, и отпечаток его содержимого: с ними письмо и отправляют. */
+  template: string;
+  template_version: string;
   /** Из чего выбирают шаблон письма и документа; обычный — первым. */
   templates: Pick<QuoteTemplate, 'id' | 'label' | 'is_default'>[];
   /** Счёт отмечен как не отправляемый по почте. */
@@ -3280,10 +3283,11 @@ export const api = {
     request<InvoiceEmailDraft>('GET', `/invoices/${enc(id)}/email${template === null ? '' : `?template=${enc(template)}`}`, undefined, signal),
 
   /**
-   * `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. `template` — чем печатать документ. `unless_skipped` — не слать отмеченный Do Not Email;
+   * `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. `template` — чем печатать документ, `template_version` — каким
+   * его видели: изменился — `template_changed`. `unless_skipped` — не слать отмеченный Do Not Email;
    * `sender` — кто отправляет: в сеансе уже другой — `sender_changed`.
    */
-  sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null; template?: string; unless_skipped?: boolean; sender?: string }) =>
+  sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null; template?: string; template_version?: string; unless_skipped?: boolean; sender?: string }) =>
     request<InvoiceEmail>('POST', `/invoices/${enc(id)}/email`, body),
 
   unsentInvoices: (signal?: AbortSignal) => request<UnsentList>('GET', '/unsent-invoices', undefined, signal),

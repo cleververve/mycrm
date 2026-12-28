@@ -175,8 +175,8 @@ it('дорожки людей: сначала моя, перенос меняе�
 });
 
 it('дорожку человека без записей добавляют поиском; она живёт до ухода со страницы и настройки доски не меняет', async () => {
-  mocks.listRecords.mockImplementation(async (object: string, { q }: ListQuery) => {
-    expect(object).toBe('app_user');
+  mocks.listRecords.mockImplementation(async (object: string, { q, filter }: ListQuery) => {
+    expect([object, filter]).toEqual(['app_user', { conditions: [{ field: 'is_active', op: 'eq', value: true }] }]);
     const records = [{ id: 'u4', name: 'Carol' }, { id: 'u2', name: 'Zoe' }].filter((p) => p.name.toLowerCase().includes((q ?? '').toLowerCase()));
     return { records, total: records.length, limit: 8, offset: 0 };
   });
@@ -232,6 +232,35 @@ it('дорожку человека без записей добавляют п�
   fireEvent.keyDown(input, { key: 'Escape' });
   expect(screen.queryByRole('combobox', { name: 'Whose lane to add' })).toBeNull();
   expect(document.activeElement).toBe(button);
+});
+
+it('добавленная дорожка переживает другое представление и вид таблицей, а другой список — нет; об отборе по людям сказано', async () => {
+  mocks.listRecords.mockResolvedValue({ records: [{ id: 'u4', name: 'Carol' }], total: 1, limit: 8, offset: 0 });
+  const people = view({ ...BOARD, lane: 'owner_id' });
+  const others = { ...people, id: 'v2', label: 'Others', default: false, filter: { conditions: [{ field: 'owner_id', op: 'neq' as const, value: 'u3' }] } };
+  mocks.listViews.mockResolvedValue([people, others]);
+  const router = await opened();
+  const add = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Add a person’s lane…' }));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Carol' }));
+  };
+  await add();
+  expect(screen.getByText('Carol has a lane now. It stays until you leave this page.')).toBeTruthy();
+  const go = async (to: string) => {
+    await act(async () => void (await router.navigate(to)));
+    await screen.findByText('Task 1');
+    return laneNames().some((text) => text?.includes('Carol'));
+  };
+  expect(await go('/o/task?view=v2')).toBe(true);
+  // Условие на поле дорожек — из представления.
+  await add();
+  expect(screen.getByText(/^Carol already has a lane\. This list is filtered by Assigned To: /)).toBeTruthy();
+  click('List settings');
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Table' }));
+  await waitFor(() => expect(laneNames()).toHaveLength(0));
+  expect(await go('/o/task?view=v1')).toBe(true);
+  await act(async () => void (await router.navigate('/o/account')));
+  expect(await go('/o/task')).toBe(false);
 });
 
 it('дорожку не добавить тому, кто не вправе менять владельца; пустая добавленная пропадает вместе со страницей', async () => {
