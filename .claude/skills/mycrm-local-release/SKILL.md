@@ -63,7 +63,9 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
 `CRM_REHEARSAL` сервер разошлёт очередь копии наружу второй раз. Номер
 меньше уже стоящего в базе не мешает (0062 после 0070, 0061 после обеих).
 
-`main` ушёл вперёд — перенести ветку (`git rebase main`) и повторить все проверки. В `todo.md` не склеивать обе стороны
+`main` ушёл вперёд — перенести ветку (`git rebase main`) и повторить все проверки. Правки ещё не закоммичены: проба без изменения дерева —
+`git merge-tree --write-tree --name-only --merge-base=<прежний main> main $(git stash create)` (новых файлов она не видит; одна строка в ответе — конфликтов нет),
+затем `git stash -u`, `git merge --ff-only main`, `git stash apply`; stash удалить после коммита. Отказ `release.lock` — выпускает сосед: дождаться и перенести. В `todo.md` не склеивать обе стороны
 конфликта: итог задачи попадал в чужой раздел (MC-42); смотреть `git diff main -- todo.md`. Изменился `web/package.json` —
 `npm install` в своём worktree.
 

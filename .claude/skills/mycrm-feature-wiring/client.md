@@ -42,6 +42,8 @@
   `known` при показе; дата — `formatDate`, сумма — `money` или `amount` с валютой,
   количество — `quantityText` (`lib/quoteLines.ts`), значение поля — `formatValue` с валютой записи (`lib/currencies.ts`), число внутри фразы — `numberText` (`lib/numbers.ts`), а не `String`; отступы — `margin-inline-start`, а не `margin-left`. После правки: из `web/` `node scripts/texts.mjs`,
   перевод во все `locale/*/interface.json`, `node scripts/check-texts.mjs`; иначе красный `lib/texts.test.ts`.
+  Словарь, который пишешь скриптом, — `json.dumps(…, ensure_ascii=False, indent=1) + '\n'` (сам каталог `locale/messages.json` — `indent=0`): с другим отступом в diff попадёт весь файл.
+- Поле с токеном или секретом чужой программы — `type="password"` вместе с `autoComplete="new-password"`: иначе Chrome подставит туда пароль от CRM, и Save его сохранит (MC-74).
 - Числовое поле — с `inputMode="decimal"` (`"numeric"`): по нему вставку «1.200,5» узнаёт `lib/pastedNumber.ts`, свой `onPaste` не нужен.
 - Переведённое — только на показ. Сохранять, сравнивать, выгружать и искать по имени — по исходному: `value`, а не `label`; `standardTitle` на форме;
   `api.names(ids, signal, 'source')` для файла. Страница, где правят сами названия, — в `SOURCE_PAGES` (`lib/languages.ts`):
