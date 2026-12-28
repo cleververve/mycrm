@@ -28551,7 +28551,14 @@ async fn a_save_whose_answer_is_lost_may_be_there(db: PgPool) {
         call_with(&app, "PATCH", &format!("/api/records/account/{id}"), Some(json!({ "phone": "2" })), &[("cookie", &token)]).await
     });
     wait_for_lock(&db, &save).await;
-    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").execute(&db).await.unwrap();
+    // Ожидание замка видно в `pg_stat_activity` не каждый миг: один промах — и тест ждал бы вечно.
+    let mut polls = 0;
+    while !save.is_finished() {
+        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").execute(&db).await.unwrap();
+        polls += 1;
+        assert!(polls < 1_000, "the save outlives its connection");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let (status, _, answer) = save.await.unwrap();
     assert_eq!((status, error_code(&answer)), (StatusCode::SERVICE_UNAVAILABLE, "connection_lost"), "{answer}");
     other.rollback().await.unwrap();
