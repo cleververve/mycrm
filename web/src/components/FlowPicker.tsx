@@ -15,13 +15,16 @@ interface Props {
   onChoose: (flow: NonNullable<FlowDraft['chosen']>) => void;
 }
 
-/** Флоу из списка подключённого Flowman. Список не пришёл — прежний выбор остаётся, и сохранить подписку можно. */
+/** Флоу из списка Flowman, встроенного или подключённого. Список не пришёл — прежний выбор остаётся, и сохранить подписку можно. */
 export function FlowPicker({ chosen, describedBy, onChoose }: Props) {
-  const { data: flows, error, loading, reload } = useAsync((signal) => api.flowmanFlows(signal), [], { keep: true });
+  const { data, error, loading, reload } = useAsync((signal) => api.flowmanFlows(signal), [], { keep: true });
+  const flows = data?.flows;
   const [query, setQuery] = useState('');
   const text = query.trim().toLocaleLowerCase();
   const found = (flows ?? []).filter((flow) => flow.name.toLocaleLowerCase().includes(text));
-  const listed = flows?.find((flow) => flow.id === chosen?.id);
+  /** Выбран флоу одного Flowman, а список — другого: номера в них свои. */
+  const isElsewhere = chosen !== null && data !== null && data.is_own !== chosen.is_own;
+  const listed = isElsewhere ? undefined : flows?.find((flow) => flow.id === chosen?.id);
   /** Под тем же номером — другое название: переименовали или подключили другой Flowman. */
   const isRenamed = chosen !== null && listed !== undefined && listed.name.trim() !== chosen.name;
 
@@ -29,7 +32,14 @@ export function FlowPicker({ chosen, describedBy, onChoose }: Props) {
     <>
       {chosen && <p className="hint">{t('Chosen flow: {name}', { name: chosen.name })}</p>}
       <div role="status">
-        {chosen && flows && !listed && (
+        {isElsewhere && (
+          <p className="hint warning">
+            {chosen.is_own
+              ? t('This flow is one of this CRM, and its own flows do not work now. The list below is of the connected Flowman.')
+              : t('This flow is in the connected Flowman. The list below is of the flows of this CRM.')}
+          </p>
+        )}
+        {chosen && flows && !listed && !isElsewhere && (
           <p className="hint warning">
             {t('This flow is no longer in the list of Flowman: it is switched off, deleted, or records no longer start it. It stays chosen until you choose another one.')}
           </p>
@@ -66,9 +76,9 @@ export function FlowPicker({ chosen, describedBy, onChoose }: Props) {
             <RadioOptions
               label={t('Flows of Flowman')}
               options={found.map((flow) => ({ value: flow.id, label: flow.name, hint: flow.description }))}
-              value={isRenamed ? null : (chosen?.id ?? null)}
+              value={isRenamed || isElsewhere ? null : (chosen?.id ?? null)}
               describedBy={describedBy}
-              onChange={(id) => onChoose({ id, name: flows.find((flow) => flow.id === id)!.name.trim() })}
+              onChange={(id) => onChoose({ id, name: flows.find((flow) => flow.id === id)!.name.trim(), is_own: data!.is_own })}
             />
           </div>
         </>

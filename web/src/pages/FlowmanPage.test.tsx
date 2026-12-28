@@ -26,8 +26,8 @@ beforeEach(() => {
   app.objects = [{ name: 'deal', label: 'Deal' }, { name: 'account', label: 'Account' }, { name: 'app_user', label: 'User' }] as ObjectInfo[];
   routes = {
     'GET /api/flowman': () => [200, SAVED],
-    'GET /api/flowman/flows': () => [200, { flows: [{ id: 7, name: 'Check', description: null }, { id: 8, name: 'Send', description: null }] }],
-    'GET /api/objects/deal/flows': () => [200, { flows: [{ id: 'F1', label: 'Discounts', flow_id: 7, flow_name: 'Check' }, { id: 'F2', label: 'By address', flow_id: null }] }],
+    'GET /api/flowman/flows?connected=true': () => [200, { flows: [{ id: 7, name: 'Check', description: null }, { id: 8, name: 'Send', description: null }] }],
+    'GET /api/objects/deal/flows': () => [200, { flows: [{ id: 'F1', label: 'Discounts', flow_id: 7, flow_name: 'Check' }, { id: 'F2', label: 'By address', flow_id: null }, { id: 'F9', label: 'Of this CRM', is_own: true, flow_id: 7, flow_name: 'Other' }] }],
     'GET /api/objects/account/flows': () => [200, { flows: [] }],
   };
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
@@ -118,7 +118,7 @@ describe('the connection of Flowman', () => {
     type('Address of Flowman', SAVED.url);
     expect(screen.queryByText('the server is another one: enter its access token')).toBeNull();
     // Проверка была одна — при открытии.
-    expect(requests('GET', '/api/flowman/flows')).toHaveLength(1);
+    expect(requests('GET', '/api/flowman/flows?connected=true')).toHaveLength(1);
   });
 
   it('warns that chosen flows keep their numbers when the address changes', async () => {
@@ -136,13 +136,13 @@ describe('the connection of Flowman', () => {
     // Подписка с ручным адресом ни при чём.
     expect(screen.queryByRole('link', { name: 'By address' })).toBeNull();
     // Новый список не пришёл — предупреждение остаётся.
-    routes['GET /api/flowman/flows'] = () => refused(502, 'flowman_unavailable', 'Flowman did not answer');
+    routes['GET /api/flowman/flows?connected=true'] = () => refused(502, 'flowman_unavailable', 'Flowman did not answer');
     type('Access token', TOKEN);
     click('Save');
     await screen.findByRole('alert');
     screen.getByText(/in another Flowman the same numbers belong to other flows/);
     // Пришёл — вместо него те, что разошлись с ним.
-    routes['GET /api/flowman/flows'] = () => [200, { flows: [{ id: 7, name: 'Delete old deals', description: null }] }];
+    routes['GET /api/flowman/flows?connected=true'] = () => [200, { flows: [{ id: 7, name: 'Delete old deals', description: null }] }];
     click('Check the connection');
     await screen.findByText(/“Check” is now “Delete old deals”/);
     screen.getByRole('link', { name: 'Discounts' });
@@ -151,7 +151,7 @@ describe('the connection of Flowman', () => {
 
   it('names the flows that are not the chosen ones whenever it is opened', async () => {
     routes['GET /api/objects/account/flows'] = () => [200, { flows: [{ id: 'F3', label: 'Billing', flow_id: 9, flow_name: 'Send to billing' }, { id: 'F4', label: 'Letters', flow_id: 8, flow_name: 'Send' }] }];
-    routes['GET /api/flowman/flows'] = () => [200, { flows: [{ id: 7, name: 'Delete old deals', description: null }, { id: 8, name: ' Send ', description: null }] }];
+    routes['GET /api/flowman/flows?connected=true'] = () => [200, { flows: [{ id: 7, name: 'Delete old deals', description: null }, { id: 8, name: ' Send ', description: null }] }];
     await open();
     await screen.findByText(/^These flows are not the ones that were chosen/);
     expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Deal: Discounts “Check” is now “Delete old deals”', 'Account: Billing “Send to billing” is not in the list']);
@@ -159,7 +159,7 @@ describe('the connection of Flowman', () => {
   });
 
   it('says it in a place that was there before', async () => {
-    routes['GET /api/flowman/flows'] = () => [200, { flows: [] }];
+    routes['GET /api/flowman/flows?connected=true'] = () => [200, { flows: [] }];
     routes['DELETE /api/flowman'] = () => refused(409, 'in_use', 'some objects use it');
     await open();
     const places = screen.getAllByRole('status');
@@ -195,14 +195,14 @@ describe('the connection of Flowman', () => {
     ['flowman_refused', 'Flowman does not accept the access token'],
     ['flowman_unavailable', 'Flowman did not answer'],
   ])('is checked by hand, and the reason is shown: %s', async (code, message) => {
-    routes['GET /api/flowman/flows'] = () => refused(502, code, message);
+    routes['GET /api/flowman/flows?connected=true'] = () => refused(502, code, message);
     await open();
     // При открытии — тоже.
     expect((await screen.findByRole('alert')).textContent).toBe(message);
     click('Check the connection');
     screen.getByText('Checking…');
     expect((await screen.findByRole('alert')).textContent).toBe(message);
-    routes['GET /api/flowman/flows'] = () => [200, { flows: [] }];
+    routes['GET /api/flowman/flows?connected=true'] = () => [200, { flows: [] }];
     click('Check the connection');
     await screen.findByText('Connected, no flows for records yet');
     expect(screen.queryByRole('alert')).toBeNull();
@@ -211,10 +211,10 @@ describe('the connection of Flowman', () => {
   it('shows the answer to the last check, not to the one before', async () => {
     routes['PUT /api/flowman'] = () => [200, { url: 'https://other.example.com/', token_tail: 'abcd' }];
     let answer = (_: Answer) => {};
-    routes['GET /api/flowman/flows'] = () => new Promise<Answer>((resolve) => (answer = resolve));
+    routes['GET /api/flowman/flows?connected=true'] = () => new Promise<Answer>((resolve) => (answer = resolve));
     await open();
-    await waitFor(() => expect(requests('GET', '/api/flowman/flows')).toHaveLength(1));
-    routes['GET /api/flowman/flows'] = () => refused(502, 'flowman_refused', 'Flowman refused the access token');
+    await waitFor(() => expect(requests('GET', '/api/flowman/flows?connected=true')).toHaveLength(1));
+    routes['GET /api/flowman/flows?connected=true'] = () => refused(502, 'flowman_refused', 'Flowman refused the access token');
     type('Address of Flowman', 'https://other.example.com');
     type('Access token', TOKEN);
     click('Save');

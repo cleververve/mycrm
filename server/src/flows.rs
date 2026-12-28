@@ -1,4 +1,4 @@
-//! Флоу Flowman, которые запускают события записей (MC-64, контракт — `docs/flows.md`) и кнопки на карточке (MC-71): подписки
+//! Флоу Flowman, встроенного или отдельного, которые запускают события записей (MC-64, контракт — `docs/flows.md`) и кнопки на карточке (MC-71): подписки
 //! объекта и их доставки. Событие пишет триггер базы `_a_flow_event` (миграция `0088`), нажатие — [`crate::record_flows`],
 //! отправляет и то, и другое [`crate::flow_worker`].
 
@@ -17,7 +17,7 @@ use url::Url;
 use crate::access::{Access, is_admin_object};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::flow_worker::{NOT_ACCEPTED, NOT_CHECKED, OUT_OF_TIME};
+use crate::flow_worker::{NOT_ACCEPTED, NOT_CHECKED, OUT_OF_TIME, TOO_LONG_CHAIN};
 use crate::flowman::{link, not_connected};
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::page_bounds_within;
@@ -95,9 +95,12 @@ pub struct FlowBody {
     /// Условия на поля записи, как у правил проверки; `null` — без условий.
     #[serde(default)]
     condition: Option<Value>,
-    /// Флоу из списка подключённого Flowman; тогда адреса и секрета нет.
+    /// Флоу из списка; тогда адреса и секрета нет.
     #[serde(default)]
     flow_id: Option<i64>,
+    /// Он из списка встроенного Flowman, а не подключённого: номера у них свои.
+    #[serde(default)]
+    is_own: bool,
     #[serde(default)]
     flow_name: Option<String>,
     #[serde(default)]
@@ -228,15 +231,15 @@ impl FlowBody {
                 return Err(invalid("a flow chosen from the list has no webhook address and no secret of its own", field));
             }
         }
-        match link(conn).await? {
-            Some(_) => Ok(()),
-            None => Err(not_connected()),
-        }
+        if self.is_own || link(conn).await?.is_some() { Ok(()) } else { Err(not_connected()) }
     }
 
     fn check_address(&mut self, is_required: bool) -> Result<(), ApiError> {
         if self.flow_name.is_some() {
             return Err(invalid("the name goes only with a flow chosen from the list", "flow_name"));
+        }
+        if self.is_own {
+            return Err(invalid("choose a flow from the list", "flow_id"));
         }
         for (given, name, required) in [(&mut self.url, "url", "the url is required"), (&mut self.secret, "secret", "the secret is required")] {
             given.take_if(|value| value.0.trim().is_empty());
@@ -264,8 +267,8 @@ impl FlowBody {
 /// Подписка в ответе. От адреса — один узел, секрета нет совсем.
 const FLOW_JSON: &str = "jsonb_build_object(
     'id', s.id, 'kind', s.kind, 'label', s.label, 'is_active', s.is_active, 'events', s.events, 'watched_fields', s.watched_fields,
-    'sent_fields', s.sent_fields, 'flow_id', s.flow_id, 'flow_name', s.flow_name, 'on_failure', s.on_failure, 'condition', s.condition,
-    'host', substring(coalesce(s.url, (SELECT url FROM crm.flowman_connection)) FROM '://([^/]+)/'),
+    'sent_fields', s.sent_fields, 'flow_id', s.flow_id, 'is_own', s.is_own, 'flow_name', s.flow_name, 'on_failure', s.on_failure, 'condition', s.condition,
+    'host', CASE WHEN NOT s.is_own THEN substring(coalesce(s.url, (SELECT url FROM crm.flowman_connection)) FROM '://([^/]+)/') END,
     'ignored_user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = s.ignored_user_id),
     'roles', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'name', r.name) ORDER BY lower(r.name), r.id), '[]')
                 FROM crm.flow_subscription_role x JOIN crm.role r ON r.id = x.role_id AND NOT r.is_deleted WHERE x.subscription_id = s.id),
@@ -312,7 +315,7 @@ async fn save(
             "UPDATE crm.flow_subscription
                 SET label = $3, is_active = $4, events = $5, watched_fields = $6, sent_fields = $7, ignored_user_id = $8, paused_until = NULL,
                     url = CASE WHEN $13::bigint IS NULL THEN coalesce($9, url) END, secret = CASE WHEN $13::bigint IS NULL THEN coalesce($10, secret) END,
-                    last_modified_by_id = $11, last_modified_date = now(), kind = $12, flow_id = $13, flow_name = $14, on_failure = $15, condition = $16
+                    last_modified_by_id = $11, last_modified_date = now(), kind = $12, flow_id = $13, flow_name = $14, on_failure = $15, condition = $16, is_own = $17
               WHERE object_rel = $1::regclass AND id::text = $2 RETURNING id::text"
         }
         None => {
@@ -325,8 +328,8 @@ async fn save(
             }
             "INSERT INTO crm.flow_subscription
                     (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id, kind,
-                     flow_id, flow_name, on_failure, condition)
-             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16 WHERE $2::text IS NULL RETURNING id::text"
+                     flow_id, flow_name, on_failure, condition, is_own)
+             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17 WHERE $2::text IS NULL RETURNING id::text"
         }
     };
     body.check(conn, user, obj, !had_address).await?;
@@ -347,6 +350,7 @@ async fn save(
         .bind(&body.flow_name)
         .bind(body.on_failure.map(|choice| if choice == OnFailure::Skip { "skip" } else { "refuse" }))
         .bind(&body.condition)
+        .bind(body.is_own)
         .fetch_one(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM crm.flow_subscription_role WHERE subscription_id = $1::uuid").bind(&id).execute(&mut *conn).await?;
@@ -449,7 +453,7 @@ pub(crate) const RUN_STATUS: &str = "coalesce(d.run_status, CASE WHEN d.status =
 
 /// Причина у доставки на языке запроса. Остальные, кроме этих, — слова Flowman: они остаются как есть.
 pub(crate) fn said(error: &str) -> String {
-    if [NOT_ACCEPTED, NOT_CHECKED, OUT_OF_TIME].contains(&error) { crate::language::message(error) } else { error.to_string() }
+    if [NOT_ACCEPTED, NOT_CHECKED, OUT_OF_TIME, TOO_LONG_CHAIN].contains(&error) { crate::language::message(error) } else { error.to_string() }
 }
 
 #[derive(Deserialize)]

@@ -10,7 +10,7 @@ import { testField, testInvoice } from '../test/describe';
 import { closingWarns } from '../test/dom';
 import { FlowPage } from './FlowPage';
 
-const app = vi.hoisted(() => ({ objects: [] as unknown[] }));
+const app = vi.hoisted(() => ({ objects: [] as unknown[], me: null as unknown }));
 vi.mock('../App', () => ({ useObjects: () => app }));
 
 const SECRET = 'not-a-real-secret-0123';
@@ -26,6 +26,7 @@ const flow = (extra: Partial<Flow> = {}): Flow => ({
   ignored_user: { id: 'U7', name: 'Robot' },
   condition: null,
   on_failure: null,
+  is_own: false,
   flow_id: null,
   flow_name: null,
   host: 'flows.example.com',
@@ -69,7 +70,7 @@ const LISTED = [
 ];
 function connect(flows: unknown[] = LISTED) {
   routes['GET /api/flowman'] = () => [200, CONNECTED];
-  routes['GET /api/flowman/flows'] = () => [200, { flows }];
+  routes['GET /api/flowman/flows'] = () => [200, { flows, is_own: false }];
 }
 /** Флоу до сохранения со всем, что у него бывает. */
 const before = (extra: Partial<Flow> = {}) =>
@@ -96,6 +97,7 @@ async function openSaved(one: Flow) {
 beforeEach(() => {
   sent = [];
   app.objects = [];
+  app.me = null;
   routes = {
     'GET /api/objects/invoice': () => [
       200,
@@ -789,7 +791,7 @@ describe('the moment, the flow and the records', () => {
     expect(screen.getByRole('link', { name: 'Flowman connection' }).getAttribute('href')).toBe('/flowman-connection');
     await renamed();
     expect(saved()[0]).toMatchObject({ flow_id: 7, flow_name: 'Check the discount' });
-    routes['GET /api/flowman/flows'] = () => [200, { flows: LISTED }];
+    routes['GET /api/flowman/flows'] = () => [200, { flows: LISTED, is_own: false }];
     click('Try again');
     expect((await screen.findByRole<HTMLInputElement>('radio', { name: 'Check the discount' })).checked).toBe(true);
     expect(screen.queryByRole('alert')).toBeNull();
@@ -1009,5 +1011,61 @@ describe('deliveries of a flow', () => {
     await screen.findByText('Nothing has been sent yet.');
     type('Status', 'failed');
     await screen.findByText('No deliveries with this status.');
+  });
+});
+
+describe('flows of the CRM itself', () => {
+  const own = (flows: unknown[] = LISTED) => {
+    app.me = { flows: true };
+    routes['GET /api/flowman/flows'] = () => [200, { flows, is_own: true }];
+  };
+
+  it('offers them without a connection and says whose flow is chosen', async () => {
+    own();
+    routes[`POST ${FLOWS}`] = () => [201, flow({ id: 'F2' })];
+    open('new');
+    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Billing' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Created' }));
+    fireEvent.click(await screen.findByRole('radio', { name: /Send to billing/ }));
+    expect(screen.queryByText(/Flowman is not connected/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(requests('POST', FLOWS)).toHaveLength(1));
+    expect(requests('POST', FLOWS)[0]?.body).toMatchObject({ is_own: true, flow_id: 8, flow_name: 'Send to billing' });
+  });
+
+  it('does not ask for a credential or for a user to ignore', async () => {
+    own();
+    await openSaved(flow({ is_own: true, flow_id: 8, flow_name: 'Send to billing', host: null, ignored_user: null }));
+    expect(await screen.findByText(/mycrm: \{\}/)).toBeTruthy();
+    expect(screen.queryByText(/is a credential of the type/)).toBeNull();
+    expect(screen.queryByText(/starts itself again and again/)).toBeNull();
+    expect(screen.getByText(/The changes a flow makes do not start it again/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open the flows' }).getAttribute('href')).toBe('/flowman/');
+  });
+
+  it('leads from a flow before the save to its runs', async () => {
+    own();
+    await openSaved(before({ is_own: true, host: null }));
+    expect(screen.getByRole('link', { name: 'Open Executions in Flowman' }).getAttribute('href')).toBe('/flowman/executions');
+    expect(screen.getByText(/are a part of this save/)).toBeTruthy();
+  });
+
+  it('does not take a flow of another Flowman for its own with the same number', async () => {
+    own();
+    await openSaved(before({ is_own: false }));
+    expect(await screen.findByText(/This flow is in the connected Flowman/)).toBeTruthy();
+    const same = screen.getByRole<HTMLInputElement>('radio', { name: /Check the discount/ });
+    expect(same.checked).toBe(false);
+    fireEvent.click(same);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saved()).toHaveLength(1));
+    expect(saved()[0]).toMatchObject({ is_own: true, flow_id: 7 });
+  });
+
+  it('says so when its own flows do not work and the list is of another Flowman', async () => {
+    connect();
+    await openSaved(before({ is_own: true, host: null }));
+    expect(await screen.findByText(/its own flows do not work now/)).toBeTruthy();
+    expect(screen.queryByText(/no longer in the list/)).toBeNull();
   });
 });

@@ -131,11 +131,11 @@ const MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Deserialize)]
 pub struct Address {
-    object: String,
-    field: String,
+    pub(crate) object: String,
+    pub(crate) field: String,
     /// Нет — адрес кончился на поле: так выглядит пустое значение, подставленное программой.
     #[serde(default)]
-    value: String,
+    pub(crate) value: String,
 }
 
 /// Значение ключа из адреса текстом, который понимает [`key_matches`]. Это не ячейка файла: пробелов внутри числа и апострофов
@@ -198,12 +198,25 @@ pub async fn put(
     Path(address): Path<Address>,
     ApiJson(body): ApiJson<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let (status, record) = put_in(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &user, &address, body).await?;
+    tx.commit().await?;
+    Ok((status, Json(record)))
+}
+
+/// [`put`] в начатой транзакции.
+pub(crate) async fn put_in(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    user: &CurrentUser,
+    address: &Address,
+    body: Value,
+) -> Result<(StatusCode, Value), ApiError> {
     let Value::Object(mut body) = body else {
         return Err(ApiError::bad_request("invalid_body", "request body must be a JSON object"));
     };
-    let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &address.object).await?;
-    let access = Access::load(&mut tx, &user).await?;
+    let obj = load_object(&mut *conn, &address.object).await?;
+    let access = Access::load(&mut *conn, user).await?;
     let field = key_field(&access, &obj, &address.field)?;
     if let Some(error) = denied_rows(&access, &obj.name, Mode::Upsert) {
         return Err(error);
@@ -212,7 +225,7 @@ pub async fn put(
     // Ключ существующей записи не переписывается: регистр и пробелы остаются её собственными.
     let sent = body.remove(&field.name);
     if let Some(sent) = &sent
-        && !is_same_key(&mut tx, &obj, field, sent, &value).await?
+        && !is_same_key(&mut *conn, &obj, field, sent, &value).await?
     {
         let message = format!("the {} in the body is not the one in the address", field.label);
         return Err(ApiError::bad_request("key_mismatch", message).with_field(&field.name));
@@ -224,18 +237,18 @@ pub async fn put(
     let mut entry = Entry { id: None, body: Value::Object(body) };
 
     let mut attempt = 0;
-    let (status, record) = loop {
+    loop {
         attempt += 1;
-        let mut run = Run::new(&user).in_time_zone(&zone);
-        entry.id = find(&mut tx, &access, &obj, field, &value).await?;
-        let collision = if entry.id.is_some() {
-            match change(&mut tx, &mut run, (&access, &user), (&obj, field, &value), &entry).await? {
-                Some(record) => break (StatusCode::OK, record),
+        entry.id = find(&mut *conn, &access, &obj, field, &value).await?;
+        let collision = if let Some(id) = &entry.id {
+            run.check_free(id, crate::flow_steps::BEING_SAVED)?;
+            match change(&mut *conn, run, (&access, user), (&obj, field, &value), &entry).await? {
+                Some(record) => return Ok((StatusCode::OK, record)),
                 None => ApiError::conflict("conflict", "the save collided with another one; try again"),
             }
         } else {
-            match insert_record(&mut tx, &mut run, &access, &obj, &created).await {
-                Ok(record) => break (StatusCode::CREATED, record),
+            match insert_record(&mut *conn, run, &access, &obj, &created).await {
+                Ok(record) => return Ok((StatusCode::CREATED, record)),
                 // Запись с этим ключом тем временем создал другой запрос: теперь она находится.
                 Err(error) if error.code == "duplicate_value" && error.field.as_ref() == Some(&field.name) => error,
                 Err(error) => return Err(error),
@@ -244,7 +257,5 @@ pub async fn put(
         if attempt == MAX_ATTEMPTS {
             return Err(collision);
         }
-    };
-    tx.commit().await?;
-    Ok((status, Json(record)))
+    }
 }

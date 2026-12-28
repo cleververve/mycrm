@@ -38,6 +38,7 @@ pub mod groups;
 pub mod filter;
 mod flow_condition;
 pub mod flow_worker;
+mod flow_steps;
 pub mod flowman;
 pub mod flows;
 pub mod forecast;
@@ -349,8 +350,10 @@ fn price_table() -> DefaultBodyLimit {
 
 /// Флоу получает до 4 МБ записей одним вызовом и пишет их обратно одной пачкой; мегабайт — на обёртку и прочие поля.
 fn record_batch() -> DefaultBodyLimit {
-    DefaultBodyLimit::max(5 << 20)
+    DefaultBodyLimit::max(RECORD_BATCH)
 }
+
+const RECORD_BATCH: usize = 5 << 20;
 
 /// До конца транзакции пишет сама CRM: «кто и когда изменил» у записей остаётся прежним, и отметку получает даже запись в корзине.
 pub async fn system_update(conn: &mut sqlx::PgConnection) -> Result<(), ApiError> {
@@ -393,7 +396,7 @@ async fn prepared(mut tx: Tx, user_id: &str) -> Result<Tx, ApiError> {
     let zone = rules::request_zone();
     let zone = rules::known_zone(&mut tx, &zone).await?;
     let (statement, lock) = limits::of_request();
-    sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true),
+    sqlx::query("SELECT set_config('crm.flow_chain', $7, true), set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true),
                  set_config('crm.entry_words', $4, true),
                  CASE WHEN $5 <> '' THEN set_config('statement_timeout', $5, true) END, CASE WHEN $6 <> '' THEN set_config('lock_timeout', $6, true) END")
         .bind(user_id)
@@ -402,6 +405,7 @@ async fn prepared(mut tx: Tx, user_id: &str) -> Result<Tx, ApiError> {
         .bind(language::entry_words())
         .bind(statement)
         .bind(lock)
+        .bind(flowman::Flowman::current().chain().text())
         .execute(&mut *tx)
         .await?;
     Ok(tx)

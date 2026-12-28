@@ -1874,41 +1874,64 @@ pub async fn save_records(
     user: CurrentUser,
     ClientTimeZone(zone): ClientTimeZone,
     Path(object): Path<String>,
-    ApiJson(body): ApiJson<BatchRequest>,
+    ApiJson(mut body): ApiJson<BatchRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if body.records.is_empty() || body.records.len() > MAX_RECORDS {
-        return Err(ApiError::bad_request("invalid_body", format!("send from 1 to {MAX_RECORDS} records")));
-    }
-    let mut entries = Vec::with_capacity(body.records.len());
-    for (index, record) in body.records.into_iter().enumerate() {
-        let Value::Object(mut values) = record else {
-            return Err(ApiError::bad_request("invalid_body", format!("record {index} must be a JSON object")));
-        };
-        let id = match values.remove("id") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(id)) => Some(id),
-            Some(_) => {
-                return Err(ApiError::bad_request("invalid_body", format!("the id of record {index} must be text"))
-                    .with_field("id"));
-            }
-        };
-        entries.push(Entry { id, body: Value::Object(values) });
-    }
-    if let Some((first, second)) = repeated_id(&entries) {
-        return Err(duplicate_id(first, second));
+    let entries = body.entries()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let answer = save_in(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &user, &object, body.all_or_none, &entries).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+impl BatchRequest {
+    pub(crate) fn all_or_none(&self) -> bool {
+        self.all_or_none
     }
 
-    let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
+    /// Записи пачки.
+    pub(crate) fn entries(&mut self) -> Result<Vec<Entry>, ApiError> {
+        if self.records.is_empty() || self.records.len() > MAX_RECORDS {
+            return Err(ApiError::bad_request("invalid_body", format!("send from 1 to {MAX_RECORDS} records")));
+        }
+        let mut entries = Vec::with_capacity(self.records.len());
+        for (index, record) in std::mem::take(&mut self.records).into_iter().enumerate() {
+            let Value::Object(mut values) = record else {
+                return Err(ApiError::bad_request("invalid_body", format!("record {index} must be a JSON object")));
+            };
+            let id = match values.remove("id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(id)) => Some(id),
+                Some(_) => {
+                    return Err(ApiError::bad_request("invalid_body", format!("the id of record {index} must be text"))
+                        .with_field("id"));
+                }
+            };
+            entries.push(Entry { id, body: Value::Object(values) });
+        }
+        if let Some((first, second)) = repeated_id(&entries) {
+            return Err(duplicate_id(first, second));
+        }
+        Ok(entries)
+    }
+}
+
+/// [`save_records`] в начатой транзакции.
+pub(crate) async fn save_in(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    user: &CurrentUser,
+    object: &str,
+    all_or_none: bool,
+    entries: &[Entry],
+) -> Result<Value, ApiError> {
+    let obj = load_object(&mut *conn, object).await?;
+    let access = Access::load(&mut *conn, user).await?;
     // Смены руководителей идут под одной блокировкой; пачка берёт её заранее, до блокировок строк.
     if obj.name == USER_OBJECT && entries.iter().any(|e| e.body.get("manager_id").is_some()) {
-        sqlx::query("SELECT crm.lock_manager_hierarchy()").execute(&mut *tx).await?;
+        sqlx::query("SELECT crm.lock_manager_hierarchy()").execute(&mut *conn).await?;
     }
-    let mut run = Run::new(&user).in_time_zone(&zone);
-    let options = Options { all_or_none: body.all_or_none, user: Some(&user), ..Options::all_or_none(&access) };
-    let results = save(&mut tx, &mut run, &obj, &options, &entries).await?;
-    tx.commit().await?;
+    let options = Options { all_or_none, user: Some(user), ..Options::all_or_none(&access) };
+    let results = save(conn, run, &obj, &options, entries).await?;
     let results: Vec<Value> = results
         .into_iter()
         .map(|result| match result {
@@ -1916,7 +1939,7 @@ pub async fn save_records(
             Err(error) => json!({ "error": error.body() }),
         })
         .collect();
-    Ok(Json(json!({ "results": results })))
+    Ok(json!({ "results": results }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1941,16 +1964,38 @@ pub async fn delete_records(
     Path(object): Path<String>,
     ApiJson(body): ApiJson<DeleteRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if body.ids.is_empty() || body.ids.len() > MAX_RECORDS {
-        return Err(ApiError::bad_request("invalid_body", format!("send from 1 to {MAX_RECORDS} ids")));
-    }
+    body.check()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
-    let mut run = Run::new(&user).in_time_zone(&zone);
-    let options = Options { all_or_none: body.all_or_none, user: Some(&user), ..Options::all_or_none(&access) };
-    let results = delete(&mut tx, &mut run, &obj, &options, body.ids).await?;
+    let answer = delete_in(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &user, &object, body).await?;
     tx.commit().await?;
+    Ok(Json(answer))
+}
+
+impl DeleteRequest {
+    pub(crate) fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ApiError> {
+        if self.ids.is_empty() || self.ids.len() > MAX_RECORDS {
+            return Err(ApiError::bad_request("invalid_body", format!("send from 1 to {MAX_RECORDS} ids")));
+        }
+        Ok(())
+    }
+}
+
+/// [`delete_records`] в начатой транзакции.
+pub(crate) async fn delete_in(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    user: &CurrentUser,
+    object: &str,
+    body: DeleteRequest,
+) -> Result<Value, ApiError> {
+    let obj = load_object(&mut *conn, object).await?;
+    let access = Access::load(&mut *conn, user).await?;
+    let options = Options { all_or_none: body.all_or_none, user: Some(user), ..Options::all_or_none(&access) };
+    let results = delete(conn, run, &obj, &options, body.ids).await?;
     let results: Vec<Value> = results
         .into_iter()
         .map(|result| match result {
@@ -1958,5 +2003,5 @@ pub async fn delete_records(
             Err(error) => json!({ "error": error.body() }),
         })
         .collect();
-    Ok(Json(json!({ "results": results })))
+    Ok(json!({ "results": results }))
 }

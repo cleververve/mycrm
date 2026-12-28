@@ -26,7 +26,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use crate::access::Access;
 use crate::auth::CurrentUser;
@@ -146,6 +146,8 @@ pub struct Run {
     /// Флоу объектов до сохранения, см. [`crate::before_flows`].
     pub(crate) before_flows: HashMap<String, Option<Arc<crate::before_flows::Flows>>>,
     pub(crate) flowman: Flowman,
+    /// Место среди ждущих флоу до сохранения: одно на всё сохранение, и вложенные записи второго не ждут.
+    pub(crate) flow_place: Option<OwnedSemaphorePermit>,
     /// Проверяемый черновик: его объект и сам триггер.
     draft: Option<(String, Trigger)>,
     /// Что скрипты написали в консоль: (триггер, текст).
@@ -209,6 +211,7 @@ impl Run {
             saving: Vec::new(),
             before_flows: HashMap::new(),
             flowman: Flowman::current(),
+            flow_place: None,
             draft: None,
             log: Vec::new(),
             draft_error: None,
@@ -234,6 +237,10 @@ impl Run {
 
     /// Новая попытка сохранить пачку: новый срок и счётчик обращений с нуля.
     pub(crate) fn reset_budget(&mut self) {
+        // Вложенная пачка — часть чужого хода: срок у него один.
+        if self.depth > 0 {
+            return;
+        }
         self.deadline = None;
         self.calls = 0;
         self.limit = None;
@@ -242,6 +249,11 @@ impl Run {
     /// Сколько изменяющих обращений скриптов уже было (вложенные пачки тоже считаются).
     pub(crate) fn writes(&self) -> usize {
         self.writes
+    }
+
+    /// Сделанное с тех пор, как изменений было `was`, откачено.
+    pub(crate) fn forget_writes(&mut self, was: usize) {
+        self.writes = was;
     }
 
     /// Ставит предел времени одного запроса к базе заново: откат точки сохранения снимает
@@ -253,6 +265,14 @@ impl Run {
                 .bind(self.time_limit.as_millis().to_string())
                 .execute(conn)
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Не сохраняется ли эта запись прямо сейчас: менять её через `db.update` или шагом флоу нельзя, а как можно — скажет `refusal`.
+    pub(crate) fn check_free(&self, id: &str, refusal: &str) -> Result<(), ApiError> {
+        if self.saving.iter().any(|saved| saved == id) {
+            return Err(ApiError::bad_request("trigger_failed", refusal));
         }
         Ok(())
     }
@@ -506,6 +526,17 @@ impl Run {
             }
         }
         Ok(())
+    }
+
+    /// На ступень глубже: ниже — сохранения из шага флоу. `false` — глубже некуда.
+    pub(crate) fn descend(&mut self) -> bool {
+        let is_possible = self.depth < MAX_DEPTH;
+        self.depth += usize::from(is_possible);
+        is_possible
+    }
+
+    pub(crate) fn ascend(&mut self) {
+        self.depth -= 1;
     }
 
     /// Отказ «слишком глубоко»; он же — превышенный лимит.
@@ -779,6 +810,30 @@ impl Run {
         })
     }
 
+    /// Ещё одно обращение к базе из скрипта или флоу.
+    pub(crate) fn count_call(&mut self) -> Result<(), ApiError> {
+        self.calls += 1;
+        if self.calls <= MAX_CALLS {
+            return Ok(());
+        }
+        let error = ApiError::bad_request("trigger_limit", CALLS_MESSAGE);
+        self.limit.get_or_insert_with(|| error.clone());
+        Err(error)
+    }
+
+    /// Обращение кончилось: `was` — сколько изменений было до него. Откатанные вложенные изменения не в счёт.
+    pub(crate) fn settle_call(&mut self, was: usize, done: Result<bool, &ApiError>) {
+        match done {
+            Ok(has_written) => self.writes += usize::from(has_written),
+            Err(error) => {
+                self.writes = was;
+                if matches!(error.code.as_ref(), "conflict" | before_flows::UNAVAILABLE) {
+                    self.passing = Some(error.clone());
+                }
+            }
+        }
+    }
+
     /// Одно обращение скрипта. Точка сохранения оставляет транзакцию годной, если
     /// скрипт перехватит ошибку, и отменяет то, что успела сделать неудавшаяся операция.
     ///
@@ -796,12 +851,7 @@ impl Run {
                 self.write_log(&trigger.label, text);
                 return Ok(Value::Null);
             }
-            self.calls += 1;
-            if self.calls > MAX_CALLS {
-                let error = ApiError::bad_request("trigger_limit", CALLS_MESSAGE);
-                self.limit.get_or_insert_with(|| error.clone());
-                return Err(error);
-            }
+            self.count_call()?;
             let mutating = matches!(call, Call::Insert { .. } | Call::Update { .. } | Call::Delete { .. });
             let writes = self.writes;
             let object = call.object().map(str::to_string);
@@ -811,18 +861,12 @@ impl Run {
                 Ok(value) => {
                     savepoint.commit().await?;
                     // Пустой массив ничего не меняет.
-                    if mutating && value.as_array().is_none_or(|list| !list.is_empty()) {
-                        self.writes += 1;
-                    }
+                    self.settle_call(writes, Ok(mutating && value.as_array().is_none_or(|list| !list.is_empty())));
                     Ok(value)
                 }
                 Err(e) => {
                     savepoint.rollback().await?;
-                    // Откатанные вложенные изменения не в счёт.
-                    self.writes = writes;
-                    if matches!(e.code.as_ref(), "conflict" | before_flows::UNAVAILABLE) {
-                        self.passing = Some(e.clone());
-                    }
+                    self.settle_call(writes, Err(&e));
                     // Скрипт видит код и поле отказа, но текст про поле, скрытое от пользователя
                     // запуска, получает общий: иначе он дошёл бы до пользователя в `trigger_failed`.
                     match object {
@@ -837,15 +881,8 @@ impl Run {
     async fn perform(&mut self, conn: &mut PgConnection, trigger: &Trigger, call: Call) -> Result<Value, ApiError> {
         let access = self.system_access(conn).await?;
         let own = if trigger.batch { "records" } else { "record" };
-        let check_free = |run: &Run, id: &str| {
-            if run.saving.iter().any(|s| s == id) {
-                return Err(ApiError::bad_request(
-                    "trigger_failed",
-                    format!("this record is being saved right now: change the fields of `{own}` instead"),
-                ));
-            }
-            Ok(())
-        };
+        let refusal = format!("this record is being saved right now: change the fields of `{own}` instead");
+        let check_free = |run: &Run, id: &str| run.check_free(id, &refusal);
         match call {
             Call::Log { .. } => unreachable!("handled before"),
             Call::Label { name } => Ok(Value::String(crate::translations::label(conn, &name).await?)),

@@ -277,7 +277,17 @@ pub fn names_in(text: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 tokio::task_local! {
-    static REQUEST: Spoken;
+    /// `None` — исходный язык внутри работы на другом ([`source`]).
+    static REQUEST: Option<Spoken>;
+}
+
+/// Выполняет `work` на исходном языке, на каком бы ни был запрос.
+pub(crate) async fn source<T>(work: impl Future<Output = T>) -> T {
+    REQUEST.scope(None, work).await
+}
+
+fn spoken<T>(work: impl FnOnce(&Spoken) -> T) -> Option<T> {
+    REQUEST.try_with(|spoken| spoken.as_ref().map(work)).ok().flatten()
 }
 
 /// Чем отвечать на запрос.
@@ -290,7 +300,7 @@ struct Spoken {
 
 /// Работает с текстами языка, если ответ на нём; `None` — названия нужны исходные.
 fn named<T>(work: impl FnOnce(&Texts) -> T) -> Option<T> {
-    REQUEST.try_with(|spoken| spoken.names.then(|| work(&spoken.texts))).ok().flatten()
+    spoken(|spoken| spoken.names.then(|| work(&spoken.texts))).flatten()
 }
 
 /// Тексты уже спрошенных языков; `i64` — номер `crm.text_version`, с которым они прочитаны.
@@ -342,7 +352,7 @@ pub async fn document(conn: &mut PgConnection, cache: &Cache, wanted: Option<&st
 impl Document {
     /// Собирает данные документа на его языке.
     pub async fn read<T>(&self, work: impl Future<Output = T>) -> T {
-        REQUEST.scope(Spoken { texts: self.texts.clone(), names: true }, work).await
+        REQUEST.scope(Some(Spoken { texts: self.texts.clone(), names: true }), work).await
     }
 
     /// `data.language`, `data.texts` — слова, `data.labels` — свои надписи администратора.
@@ -390,7 +400,7 @@ pub async fn with_language(State((db, cache)): State<(PgPool, Cache)>, request: 
         cache.texts(&mut conn, &code).await
     };
     match texts.await {
-        Ok(Some(texts)) => REQUEST.scope(Spoken { texts, names }, next.run(request)).await,
+        Ok(Some(texts)) => REQUEST.scope(Some(Spoken { texts, names }), next.run(request)).await,
         Ok(None) => next.run(request).await,
         Err(error) => {
             tracing::warn!(%error, "the translations could not be read");
@@ -406,7 +416,7 @@ pub fn code() -> Option<String> {
 
 /// Переводятся ли сообщения этого запроса.
 pub fn translates() -> bool {
-    REQUEST.try_with(|_| ()).is_ok()
+    spoken(|_| ()).is_some()
 }
 
 /// Название из настроек на языке запроса.
@@ -443,7 +453,7 @@ pub fn entry_words() -> String {
 
 /// Сообщение сервера на языке запроса.
 pub fn message(text: &str) -> String {
-    REQUEST.try_with(|spoken| spoken.texts.message(text)).unwrap_or_else(|_| text.to_string())
+    spoken(|spoken| spoken.texts.message(text)).unwrap_or_else(|| text.to_string())
 }
 
 /// Список причин в ответе (`blockers`) — на языке запроса.
@@ -769,7 +779,7 @@ mod tests {
     async fn the_words_of_the_administrator_stay_as_they_are() {
         let texts = Texts { code: "uk".into(), own: HashMap::new(), shipped: Box::leak(Box::default()), messages: messages(&[("{what} is required", "потрібно вказати: {what}")]) };
         let authored = ["A contract; signed is required".to_string(), "A contract".to_string()];
-        let said = REQUEST.scope(Spoken { texts: Arc::new(texts), names: true }, async { problems("a date is required; A contract; signed is required; a price is required", &authored) }).await;
+        let said = REQUEST.scope(Some(Spoken { texts: Arc::new(texts), names: true }), async { problems("a date is required; A contract; signed is required; a price is required", &authored) }).await;
         assert_eq!(said, "потрібно вказати: a date; A contract; signed is required; потрібно вказати: a price");
         let words = messages(&[("{what} is required", "потрібно вказати: {what}"), ("cannot be added: {reason}", "не додати: {reason}")]);
         let texts = Texts { code: "uk".into(), own: HashMap::new(), shipped: Box::leak(Box::default()), messages: words };
@@ -777,7 +787,7 @@ mod tests {
         let refused = crate::error::ApiError::several("validation_failed", vec![rule]);
         let refused = crate::error::ApiError { message: format!("cannot be added: {}", refused.message), ..refused };
         let (own, wrapped) = REQUEST
-            .scope(Spoken { texts: Arc::new(texts), names: true }, async { (composed("cannot be added: A contract is required", &["A contract is required".to_string()]), refused.said()) })
+            .scope(Some(Spoken { texts: Arc::new(texts), names: true }), async { (composed("cannot be added: A contract is required", &["A contract is required".to_string()]), refused.said()) })
             .await;
         assert_eq!([own, wrapped], ["не додати: A contract is required", "не додати: A contract is required"]);
         assert_eq!(problems("a date is required", &authored), "a date is required");

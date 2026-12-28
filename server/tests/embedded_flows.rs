@@ -11,6 +11,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use mycrm_server::embedded_flows::{Flows, Start, with_flows};
+use mycrm_server::flowman::Flowman;
 use mycrm_server::health::Health;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::{AppState, app, auth};
@@ -19,6 +20,9 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tower::ServiceExt;
+
+#[path = "embedded_flows/of_records.rs"]
+mod of_records;
 
 #[global_allocator]
 static ALLOCATOR: flowman_server::Counting = flowman_server::Counting;
@@ -32,6 +36,7 @@ const EDITOR: &str = "editor()";
 struct Crm {
     app: Router,
     flows: Flows,
+    flowman: Flowman,
     db: PgPool,
 }
 
@@ -77,9 +82,10 @@ async fn start_over(db: &PgPool, key: Option<&str>, start: Start, within: impl F
         _ => None,
     };
     let mut state = AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats: Default::default(), limits: Default::default(), health: Health::default() };
-    let flows = Flows::start(db, within(app(state.clone())), start, var).await;
+    let flows = Flows::start(db, &state.flowman.clone(), within(app(state.clone())), start, var).await;
     state.health = Health::with_flows(flows.work());
-    Crm { app: with_flows(app(state), flows.clone()), flows, db: db.clone() }
+    let flowman = state.flowman.clone();
+    Crm { app: with_flows(app(state), flows.clone()), flows, flowman, db: db.clone() }
 }
 
 impl Crm {

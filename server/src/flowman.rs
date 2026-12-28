@@ -1,19 +1,20 @@
-//! Подключение Flowman (MC-74, контракт — `docs/flows.md`): один адрес и один токен на всю CRM. С ним флоу выбирают из списка, а
-//! не вписывают адреса webhook. Ни в журнал, ни в ошибки не идут ни токен, ни адрес, ни слова самого Flowman.
+//! Флоу, которые выбирают из списка (контракт — `docs/flows.md`): встроенного Flowman (MC-84) или подключённого — один адрес и один
+//! токен на всю CRM (MC-74). Ни в журнал, ни в ошибки не идут ни токен, ни адрес, ни слова самого Flowman.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use flowman_client::{Client, Error, RecordFlows, Settings};
+use flowman_server::Embedded;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 use url::Url;
 
@@ -25,10 +26,51 @@ use crate::{AppState, begin_as};
 /// Как сервер связывается с Flowman. Копия дешёвая, и места у копий общие.
 #[derive(Clone)]
 pub struct Flowman {
+    own: Arc<watch::Sender<Own>>,
+    /// Какие встроенные флоу привели к тому, что сейчас делается.
+    chain: Chain,
     /// Свои корневые сертификаты (`CRM_FLOWMAN_CA`).
     roots: Arc<Vec<Vec<u8>>>,
     /// Сколько пачек сразу ждут флоу до сохранения.
     places: Arc<Semaphore>,
+}
+
+/// Встроенный Flowman.
+#[derive(Clone, Default)]
+enum Own {
+    #[default]
+    Off,
+    /// Продолжает прежние запуски, а сам ещё не готов: их шаги сохраняют записи уже сейчас.
+    Starting,
+    /// Держит его программа: он сам держит приложение, а с ним и это.
+    Work(Weak<Embedded>),
+}
+
+/// Номера встроенных флоу по возрастанию. В расширениях запроса — от шага флоу.
+#[derive(Clone, Default)]
+pub(crate) struct Chain(Arc<[i64]>);
+
+impl Chain {
+    pub fn new(mut flows: Vec<i64>) -> Self {
+        flows.sort_unstable();
+        flows.dedup();
+        Self(flows.into())
+    }
+
+    pub fn flows(&self) -> &[i64] {
+        &self.0
+    }
+
+    /// Дальше флоу друг друга не запускают. То же число — в `crm.tg_flow_event`.
+    pub fn is_full(&self) -> bool {
+        self.0.len() >= 10
+    }
+
+    /// Настройка `crm.flow_chain`: с ней сверяет подписки `crm.tg_flow_event`.
+    pub fn text(&self) -> String {
+        let flows: Vec<String> = self.0.iter().map(i64::to_string).collect();
+        format!("{{{}}}", flows.join(","))
+    }
 }
 
 /// Ожидающее сохранение держит соединение с базой и замки записей; предел обрывает и цепочку, в которой флоу зовут друг друга.
@@ -43,7 +85,8 @@ tokio::task_local! {
 
 /// Помнит Flowman сервера, пока обрабатывается запрос: сохраняют записи многие обработчики.
 pub(crate) async fn with_flowman(State(flowman): State<Flowman>, request: Request, next: Next) -> Response {
-    flowman.during(next.run(request)).await
+    let chain = request.extensions().get::<Chain>().cloned().unwrap_or_default();
+    Flowman { chain, ..flowman }.during(next.run(request)).await
 }
 
 impl Default for Flowman {
@@ -54,7 +97,36 @@ impl Default for Flowman {
 
 impl Flowman {
     pub fn new(roots: Vec<Vec<u8>>) -> Self {
-        Self { roots: Arc::new(roots), places: Arc::new(Semaphore::new(PLACES)) }
+        Self { own: Arc::default(), chain: Chain::default(), roots: Arc::new(roots), places: Arc::new(Semaphore::new(PLACES)) }
+    }
+
+    /// Встроенный Flowman запускается: кто его спросит, подождёт.
+    pub(crate) fn own_starts(&self) {
+        self.own.send_replace(Own::Starting);
+    }
+
+    /// Запустился он или нет; действует на все копии.
+    pub(crate) fn own_started(&self, own: Option<&Arc<Embedded>>) {
+        self.own.send_replace(own.map_or(Own::Off, |own| Own::Work(Arc::downgrade(own))));
+    }
+
+    /// Встроенный Flowman; `None` — на этом сервере он не работает.
+    pub(crate) async fn own(&self) -> Option<Arc<Embedded>> {
+        let own = self.own.subscribe().wait_for(|own| !matches!(own, Own::Starting)).await.ok()?.clone();
+        if let Own::Work(own) = own { own.upgrade() } else { None }
+    }
+
+    pub(crate) fn chain(&self) -> &Chain {
+        &self.chain
+    }
+
+    /// Тот же Flowman, но для того, что делает флоу.
+    pub(crate) fn with_chain(&self, chain: Chain) -> Self {
+        Self { chain, ..self.clone() }
+    }
+
+    pub(crate) fn roots(&self) -> Vec<Vec<u8>> {
+        self.roots.to_vec()
     }
 
     /// Выполняет `work` с этим Flowman: его возьмёт каждое сохранение в ней. Своей задаче (`tokio::spawn`) он не достаётся.
@@ -167,7 +239,7 @@ pub async fn put(State(state): State<AppState>, user: CurrentUser, ApiJson(body)
     .execute(&mut *tx)
     .await?;
     // Подождать просил прежний.
-    sqlx::query("UPDATE crm.flow_subscription SET paused_until = NULL WHERE flow_id IS NOT NULL AND paused_until IS NOT NULL").execute(&mut *tx).await?;
+    sqlx::query("UPDATE crm.flow_subscription SET paused_until = NULL WHERE is_connected AND paused_until IS NOT NULL").execute(&mut *tx).await?;
     wake(&mut tx).await?;
     let saved = read(&mut tx).await?;
     tx.commit().await?;
@@ -188,9 +260,29 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser) -> Result<
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/flowman/flows` — флоу, которые можно выбрать: `{"flows": [{"id", "name", "description"}]}`.
-pub async fn flows(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+fn unavailable(text: &str) -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, "flowman_unavailable", text)
+}
+
+#[derive(Deserialize)]
+pub struct Which {
+    #[serde(default)]
+    connected: bool,
+}
+
+/// `GET /api/flowman/flows` — флоу, которые можно выбрать: `{"flows": [{"id", "name", "description"}], "is_own"}`. Работает встроенный
+/// Flowman — они его (`is_own`), иначе — подключённого; с `?connected=true` — подключённого и тогда.
+pub async fn flows(State(state): State<AppState>, user: CurrentUser, Query(which): Query<Which>) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
+    if !which.connected
+        && let Some(own) = state.flowman.own().await
+    {
+        let flows = own.record_flows().await.map_err(|error| {
+            tracing::error!("the list of flows did not come: {error}");
+            unavailable("Flowman did not answer: try again in a few seconds")
+        })?;
+        return Ok(Json(json!({ "flows": flows, "is_own": true })));
+    }
     // Соединение с базой ответа чужого сервера не ждёт.
     let link = link(&mut *state.db.acquire().await?).await?.ok_or_else(not_connected)?;
     let listed = async { state.flowman.flows(&link, Duration::from_secs(10))?.list().await };
@@ -201,8 +293,8 @@ pub async fn flows(State(state): State<AppState>, user: CurrentUser) -> Result<J
         }
         error => {
             tracing::error!("the list of flows did not come: {error}");
-            ApiError::new(StatusCode::BAD_GATEWAY, "flowman_unavailable", "Flowman did not answer: check its address and that it is running")
+            unavailable("Flowman did not answer: check its address and that it is running")
         }
     })?;
-    Ok(Json(json!({ "flows": flows })))
+    Ok(Json(json!({ "flows": flows, "is_own": false })))
 }

@@ -64,7 +64,7 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
   const runCheck = async () => {
     const asked = ++checks.current;
     setCheck({ state: 'asking' });
-    const result = await api.flowmanFlows().then(
+    const result = await api.connectedFlows().then(
       (flows): Check => ({ state: 'connected', flows }),
       (e: unknown): Check => ({ state: 'failed', error: asError(e) }),
     );
@@ -274,12 +274,12 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
 
 type Check = { state: 'asking' } | { state: 'connected'; flows: FlowmanFlow[] } | { state: 'failed'; error: Error };
 
-/** Подписки объектов, у которых флоу выбран из списка. */
+/** Подписки объектов, у которых флоу выбран из списка подключённого Flowman. */
 async function chosenFlows(objects: ObjectInfo[], signal: AbortSignal): Promise<{ object: ObjectInfo; flow: Flow }[]> {
   const found = await Promise.all(
     objects
       .filter((object) => !isAdminObject(object.name))
-      .map(async (object) => (await api.listFlows(object.name, signal)).filter((flow) => flow.flow_id !== null).map((flow) => ({ object, flow }))),
+      .map(async (object) => (await api.listFlows(object.name, signal)).filter((flow) => flow.flow_id !== null && !flow.is_own).map((flow) => ({ object, flow }))),
   );
   return found.flat();
 }

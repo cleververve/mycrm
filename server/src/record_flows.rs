@@ -76,7 +76,8 @@ async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Resu
                     'created_date', d.created_date, 'is_recent', d.created_date > now() - interval '1 hour',
                     'status', d.status, 'run_status', {RUN_STATUS}, 'run_ended_at', d.run_ended_at)
                 || CASE WHEN $2 THEN jsonb_build_object('error', d.error, 'run_error', d.run_error, 'run_id', d.run_id,
-                                                        'flowman_url', coalesce(substring(s.url FROM '^https?://[^/]+/'), (SELECT rtrim(url, '/') || '/' FROM crm.flowman_connection)) || 'executions') ELSE '{{}}' END
+                                                        'flowman_url', CASE WHEN s.is_own THEN '/flowman/'
+                                                                            ELSE coalesce(substring(s.url FROM '^https?://[^/]+/'), (SELECT rtrim(url, '/') || '/' FROM crm.flowman_connection)) END || 'executions') ELSE '{{}}' END
            FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id
           WHERE d.record_id = $3 AND d.status <> 'skipped' AND {seen}
           ORDER BY d.number DESC LIMIT $4"
@@ -178,6 +179,16 @@ impl Status {
     }
 }
 
+/// Конец запуска в том виде, в каком его хранят доставки.
+pub(crate) struct RunEnd {
+    pub run: i64,
+    /// `completed`, `failed` или `cancelled`.
+    pub status: &'static str,
+    pub error: Option<String>,
+    /// Секунды от начала 1970 года.
+    pub at: f64,
+}
+
 #[derive(Deserialize)]
 struct RunError {
     #[serde(rename = "type")]
@@ -186,64 +197,71 @@ struct RunError {
     detail: Option<String>,
 }
 
-impl RunError {
-    /// Название и подробности одной строкой, без управляющих знаков и не длиннее [`MAX_ERROR`]; сказать нечего — `None`.
-    fn text(&self) -> Option<String> {
-        let clean = |part: &Option<String>| {
-            let text: String = part.iter().flat_map(|part| part.chars()).map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect();
-            Some(text.trim().to_string()).filter(|text| !text.is_empty())
-        };
-        let parts: Vec<String> = [clean(&self.title).or_else(|| clean(&self.kind)), clean(&self.detail)].into_iter().flatten().collect();
-        let text = parts.join(": ");
-        if text.chars().count() <= MAX_ERROR {
-            return Some(text).filter(|text| !text.is_empty());
-        }
-        Some(text.chars().take(MAX_ERROR - 1).chain(['…']).collect())
+/// Название (а нет его — вид) ошибки и подробности одной строкой, без управляющих знаков и не длиннее [`MAX_ERROR`]; сказать нечего — `None`.
+pub(crate) fn error_text([kind, title, detail]: [Option<String>; 3]) -> Option<String> {
+    let clean = |part: Option<String>| {
+        let text: String = part.iter().flat_map(|part| part.chars()).map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+        Some(text.trim().to_string()).filter(|text| !text.is_empty())
+    };
+    let parts: Vec<String> = [clean(title).or_else(|| clean(kind)), clean(detail)].into_iter().flatten().collect();
+    let text = parts.join(": ");
+    if text.chars().count() <= MAX_ERROR {
+        return Some(text).filter(|text| !text.is_empty());
     }
+    Some(text.chars().take(MAX_ERROR - 1).chain(['…']).collect())
 }
 
-/// `POST /api/flow-runs/{call}` — запуск этого вызова кончился: 204. Меняет только состояние запуска у всех доставок вызова. Приходит
-/// дважды, не по порядку и раньше ответа на сам вызов. Номера запусков растут, поэтому верно сообщение о большем номере, а об одном
-/// запуске — то, у чего `ended_at` позже.
+/// `POST /api/flow-runs/{call}` — запуск этого вызова кончился: 204.
 pub async fn ended(
     State(state): State<AppState>,
     _program: Program,
     Path(call): Path<String>,
     ApiJson(body): ApiJson<Ended>,
 ) -> Result<StatusCode, ApiError> {
-    if !is_time(&state.db, &body.ended_at).await? {
+    let Some(at) = seconds(&state.db, &body.ended_at).await? else {
         return Err(ApiError::bad_request("validation_failed", "ended_at must be a date and time").with_field("ended_at"));
+    };
+    let error = body.error.and_then(|error| error_text([error.kind, error.title, error.detail]));
+    let end = RunEnd { run: body.execution_id, status: body.status.name(), error, at };
+    if note_end(&state.db, &call, &end).await? {
+        return Ok(StatusCode::NO_CONTENT);
     }
-    let unknown = || ApiError::not_found("this delivery does not exist: it may be too old");
-    if !is_uuid(&call) {
-        return Err(unknown());
+    Err(ApiError::not_found("this delivery does not exist: it may be too old"))
+}
+
+/// Меняет только состояние запуска у всех доставок вызова; `false` — такого вызова нет. Сообщение приходит дважды, не по порядку и
+/// раньше ответа на сам вызов. Номера запусков растут, поэтому верно сообщение о большем номере, а об одном запуске — то, что позже.
+pub(crate) async fn note_end(db: &PgPool, call: &str, end: &RunEnd) -> Result<bool, sqlx::Error> {
+    if !is_uuid(call) {
+        return Ok(false);
     }
-    let is_known: bool = sqlx::query_scalar(
+    sqlx::query_scalar(
         // По записям: в том же порядке их берёт окончательное удаление.
         "WITH d AS (SELECT id FROM crm.flow_delivery WHERE call_id = $1::uuid AND status <> 'skipped' ORDER BY record_id FOR NO KEY UPDATE),
-              changed AS (UPDATE crm.flow_delivery x SET run_id = $2, run_status = $3, run_ended_at = $5::timestamptz,
+              changed AS (UPDATE crm.flow_delivery x SET run_id = $2, run_status = $3, run_ended_at = to_timestamp($5),
                                                               -- В словах Flowman могут быть данные записи, а её больше нет.
                                                               run_error = CASE WHEN NOT x.record_gone THEN $4 END
                             FROM d WHERE x.id = d.id AND (x.run_id IS NULL OR x.run_id < $2 OR
-                                   x.run_id = $2 AND (x.run_ended_at IS NULL OR x.run_ended_at < $5::timestamptz)))
+                                   x.run_id = $2 AND (x.run_ended_at IS NULL OR x.run_ended_at < to_timestamp($5))))
          SELECT EXISTS (SELECT 1 FROM d)",
     )
-    .bind(&call)
-    .bind(body.execution_id)
-    .bind(body.status.name())
-    .bind(body.error.and_then(|error| error.text()))
-    .bind(&body.ended_at)
-    .fetch_one(&state.db)
-    .await?;
-    if is_known { Ok(StatusCode::NO_CONTENT) } else { Err(unknown()) }
+    .bind(call)
+    .bind(end.run)
+    .bind(end.status)
+    .bind(&end.error)
+    .bind(end.at)
+    .fetch_one(db)
+    .await
 }
 
-/// База понимает и «infinity» с «tomorrow»: такой конец был бы верен навсегда. Поэтому время начинается с цифры.
-async fn is_time(db: &PgPool, text: &str) -> Result<bool, sqlx::Error> {
+/// Время в секундах; `None` — это не время. База понимает и «infinity» с «tomorrow»: такой конец был бы верен навсегда. Поэтому
+/// время начинается с цифры.
+async fn seconds(db: &PgPool, text: &str) -> Result<Option<f64>, sqlx::Error> {
     if !text.starts_with(|c: char| c.is_ascii_digit()) || text.contains('\0') {
-        return Ok(false);
+        return Ok(None);
     }
-    sqlx::query_scalar("SELECT pg_input_is_valid($1, 'timestamptz')").bind(text).fetch_one(db).await
+    let sql = "SELECT CASE WHEN pg_input_is_valid($1, 'timestamptz') THEN extract(epoch FROM $1::timestamptz)::float8 END";
+    sqlx::query_scalar(sql).bind(text).fetch_one(db).await
 }
 
 /// Похож ли текст на номер вызова: сравнивать `call_id::text` значило бы читать всю таблицу.

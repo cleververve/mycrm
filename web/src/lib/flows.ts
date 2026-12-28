@@ -23,6 +23,8 @@ import { t } from './i18n';
 export const FLOWMAN_PATH = '/flowman-connection';
 /** Редактор встроенных флоу — другая страница того же сервера, а не часть этой (docs/embedded-flows.md). */
 export const FLOWS_PATH = '/flowman/';
+/** Запуски встроенных флоу — там же. */
+export const RUNS_PATH = `${FLOWS_PATH}executions`;
 /** Id в адресе страницы новой подписки. */
 export const NEW_FLOW = 'new';
 export const MAX_FLOWS = 20;
@@ -60,7 +62,7 @@ export const ON_FAILURE: { value: FlowOnFailure; label: string }[] = [
   { value: 'skip', label: t('Save without it') },
 ];
 
-/** Откуда флоу: из списка подключённого Flowman или по адресу webhook. */
+/** Откуда флоу: из списка Flowman, встроенного или подключённого, или по адресу webhook. */
 export type FlowSource = 'list' | 'address';
 export const FLOW_SOURCES: { value: FlowSource; label: string }[] = [
   { value: 'list', label: t('Choose from the list of Flowman') },
@@ -124,13 +126,14 @@ export interface FlowDraft {
   sent_fields: string[];
   ignored_user: Flow['ignored_user'];
   source: FlowSource;
-  chosen: { id: number; name: string } | null;
+  /** `is_own` — флоу встроенного Flowman, а не подключённого. */
+  chosen: { id: number; name: string; is_own: boolean } | null;
   url: string;
   secret: string;
 }
 
-export function flowDraft(flow: Flow | null, isConnected: boolean): FlowDraft {
-  const isListed = flow === null ? isConnected : flow.flow_id !== null;
+export function flowDraft(flow: Flow | null, hasList: boolean): FlowDraft {
+  const isListed = flow === null ? hasList : flow.flow_id !== null;
   return {
     kind: flow?.kind ?? 'events',
     roles: flow?.roles ?? [],
@@ -145,7 +148,7 @@ export function flowDraft(flow: Flow | null, isConnected: boolean): FlowDraft {
     sent_fields: flow?.sent_fields ?? [],
     ignored_user: flow?.ignored_user ?? null,
     source: isListed ? 'list' : 'address',
-    chosen: flow === null || flow.flow_id === null ? null : { id: flow.flow_id, name: flow.flow_name ?? '' },
+    chosen: flow === null || flow.flow_id === null ? null : { id: flow.flow_id, name: flow.flow_name ?? '', is_own: flow.is_own },
     url: '',
     secret: '',
   };
@@ -186,7 +189,7 @@ export function flowInput(draft: FlowDraft): FlowInput {
     ...(!isButton && draft.is_filtered && draft.condition !== null && { condition: draft.condition }),
     ...(kind === 'before' && { on_failure: draft.on_failure }),
     ...(flowSource(draft) === 'list'
-      ? chosen !== null && { flow_id: chosen.id, flow_name: chosen.name }
+      ? chosen !== null && { flow_id: chosen.id, flow_name: chosen.name, ...(chosen.is_own && { is_own: true }) }
       : { ...(url.trim() !== '' && { url: url.trim() }), ...(secret !== '' && { secret }) }),
   };
 }
@@ -287,9 +290,12 @@ export const END_YAML = `onEnd:
   credentials: mycrm
 `;
 
-/** Запуск флоу из списка, тоже для описания. `credentials` — чтобы Flowman сообщал, чем кончился запуск; решения и так ждут. */
-export const recordsYaml = (kind: FlowKind) => `schedule:
-  mycrm: ${kind === 'before' ? '{}' : '{credentials: mycrm}'}
+/**
+ * Запуск флоу из списка, тоже для описания. `credentials` — чтобы Flowman сообщал, чем кончился запуск: о встроенном CRM знает и
+ * так, а решения ждёт.
+ */
+export const recordsYaml = (kind: FlowKind, isOwn: boolean) => `schedule:
+  mycrm: ${isOwn || kind === 'before' ? '{}' : '{credentials: mycrm}'}
 `;
 
 /** Пример ответа флоу до сохранения: вместо полей и порога подставят свои. */

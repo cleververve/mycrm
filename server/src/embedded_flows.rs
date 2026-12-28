@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use axum::Router;
 use axum::extract::{FromRequestParts, Request, State};
@@ -14,7 +15,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use flowman_server::{Config, Embedded, Host, People, Person, Proof, Records, Stranger};
+use flowman_server::{Cause, Config, Embedded, Ended, Ends, Host, People, Person, Proof, Records, Stranger};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use sqlx::PgPool;
@@ -23,6 +24,8 @@ use tower::ServiceExt;
 use crate::attempts::sender;
 use crate::auth::{self, CurrentUser};
 use crate::error::{self, ApiError, Work};
+use crate::flowman::{Chain, Flowman};
+use crate::record_flows::{self, RunEnd};
 use crate::tokens::{self, Program};
 use crate::{compress, request_log};
 
@@ -66,8 +69,16 @@ pub struct Start {
 }
 
 impl Flows {
-    /// `crm` — приложение CRM: к нему идут шаги `mycrm`. `var` — переменные окружения. Зовётся внутри tokio.
-    pub async fn start(db: &PgPool, crm: Router, start: Start, var: impl Fn(&str) -> Option<String>) -> Self {
+    /// `crm` — приложение CRM: к нему идут шаги `mycrm`. `flowman` — его же, `AppState::flowman`: через него записи найдут эти
+    /// флоу. `var` — переменные окружения. Зовётся внутри tokio.
+    pub async fn start(db: &PgPool, flowman: &Flowman, crm: Router, start: Start, var: impl Fn(&str) -> Option<String>) -> Self {
+        flowman.own_starts();
+        let flows = Self::started(db, crm, start, var).await;
+        flowman.own_started(if let Self::Work(own) = &flows { Some(own) } else { None });
+        flows
+    }
+
+    async fn started(db: &PgPool, crm: Router, start: Start, var: impl Fn(&str) -> Option<String>) -> Self {
         match var(KEY) {
             Some(key) if !key.is_empty() => {}
             // Пустой ключ — выключены нарочно, а пропавший при живых флоу — беда.
@@ -83,6 +94,7 @@ impl Flows {
         let host = Host {
             people: Arc::new(Administrators(db.clone())),
             records: Some(Arc::new(OwnRecords { db: db.clone(), crm })),
+            ends: Some(Arc::new(Runs(db.clone()))),
             schema: SCHEMA.to_owned(),
             may_migrate: start.may_migrate,
             threads: half_of_cores(),
@@ -178,20 +190,21 @@ struct OwnRecords {
     crm: Router,
 }
 
+/// Кто правит: названный запуском, а нет никого или его уже отключили — служебный пользователь.
+pub(crate) const EDITOR: &str = "SELECT coalesce((SELECT id FROM crm.app_user WHERE id = $1 AND is_active AND NOT is_deleted), crm.system_user_id())::text";
+
 /// Вместо Id токена: места у всех флоу общие, и всех мест программ они не займут.
 const SEATS: &str = "flows";
 
 impl Records for OwnRecords {
-    fn answer<'a>(&'a self, author: Option<&'a str>, mut request: Request) -> BoxFuture<'a, Response> {
+    fn answer<'a>(&'a self, cause: &'a Cause, mut request: Request) -> BoxFuture<'a, Response> {
         async move {
-            // Нет никого или его уже отключили — правит служебный пользователь.
-            let id = sqlx::query_scalar(
-                "SELECT coalesce((SELECT id FROM crm.app_user WHERE id = $1 AND is_active AND NOT is_deleted), crm.system_user_id())::text",
-            );
-            let id = match error::working(Work::Reads, id.bind(author).fetch_one(&self.db)).await {
+            let id = sqlx::query_scalar(EDITOR).bind(cause.author.as_deref()).fetch_one(&self.db);
+            let id = match error::working(Work::Reads, id).await {
                 Ok(id) => id,
                 Err(error) => return ApiError::from(error).into_response(),
             };
+            request.extensions_mut().insert(Chain::new(cause.chain.clone()));
             request.extensions_mut().insert(Program { user: CurrentUser { id, is_admin: true }, token: SEATS.to_owned() });
             // Паника обработчика по сети была бы обрывом связи; здесь она оборвала бы весь запуск, мимо его `try`.
             match AssertUnwindSafe(self.crm.clone().oneshot(request)).catch_unwind().await {
@@ -200,6 +213,29 @@ impl Records for OwnRecords {
             }
         }
         .boxed()
+    }
+}
+
+/// Концы запусков, которые начали записи.
+struct Runs(PgPool);
+
+impl Ends for Runs {
+    fn ended<'a>(&'a self, call: &'a str, ended: Ended) -> BoxFuture<'a, bool> {
+        async move {
+            // Вызова, о котором CRM уже забыла, она не вспомнит: повторять незачем.
+            let kept = record_flows::note_end(&self.0, call, &RunEnd::from(ended)).await;
+            kept.inspect_err(|error| tracing::error!("the end of a run of a flow is not saved: {error}")).is_ok()
+        }
+        .boxed()
+    }
+}
+
+impl From<Ended> for RunEnd {
+    fn from(ended: Ended) -> Self {
+        let at = ended.ended_at.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let error = ended.error.map(|error| record_flows::error_text([error.kind, error.title, error.detail]));
+        let status = if ended.is_cancelled { "cancelled" } else if error.is_some() { "failed" } else { "completed" };
+        Self { run: ended.execution_id, status, error: error.flatten(), at: at.as_secs_f64() }
     }
 }
 

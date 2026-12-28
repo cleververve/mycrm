@@ -19,11 +19,13 @@ import {
   ANSWER_YAML,
   END_YAML,
   FLOWMAN_PATH,
+  FLOWS_PATH,
   FLOW_KINDS,
   FLOW_SOURCES,
   MAX_SENT_FIELDS,
   NEW_FLOW,
   ON_FAILURE,
+  RUNS_PATH,
   credentialName,
   draftKey,
   eventsOf,
@@ -72,14 +74,14 @@ export function FlowPage() {
   return (
     <div className="page" key={key}>
       <FlowForm loaded={flow} describe={data.describe} fields={data.fields} names={data.names} connection={connection} onSaved={(next) => setData({ ...data, flow: next })} />
-      {flow?.kind === 'before' && <RunsInFlowman connection={connection} hasDeliveries={hasDeliveries(flow)} />}
+      {flow?.kind === 'before' && <RunsInFlowman runs={flow.is_own ? RUNS_PATH : connection && new URL('/executions', connection.url).href} hasDeliveries={hasDeliveries(flow)} />}
       {flow && hasDeliveries(flow) && <FlowDeliveries object={object} flow={flow.id} />}
     </div>
   );
 }
 
 /** Флоу до сохранения сервер не доставляет, а спрашивает: в журнале у него только то, что осталось от прежнего вида. */
-function RunsInFlowman({ connection, hasDeliveries }: { connection: FlowmanConnection | null; hasDeliveries: boolean }) {
+function RunsInFlowman({ runs, hasDeliveries }: { runs: string | null; hasDeliveries: boolean }) {
   return (
     <section className="card" aria-label={t('Runs', {}, 'noun')}>
       <h2>{t('Runs', {}, 'noun')}</h2>
@@ -88,8 +90,8 @@ function RunsInFlowman({ connection, hasDeliveries }: { connection: FlowmanConne
           ? t('A save waits for the answer of this flow. If the flow fails, the person sees why when saving. Look for its runs in Flowman, under Executions. The deliveries below are left from the time when it did not run before the save.')
           : t('A save waits for the answer of this flow, so there is no list of deliveries. If the flow fails, the person sees why when saving. Look for its runs in Flowman, under Executions.')}
       </p>
-      {connection && (
-        <a href={new URL('/executions', connection.url).href} target="_blank" rel="noreferrer">
+      {runs !== null && (
+        <a href={runs} target="_blank" rel="noreferrer">
           {t('Open Executions in Flowman')}
         </a>
       )}
@@ -104,7 +106,7 @@ interface FormProps {
   fields: FieldMeta[];
   /** Названия записей из сохранённого условия. */
   names: NameMap;
-  /** `null` — Flowman не подключён. */
+  /** `null` — отдельный Flowman не подключён. */
   connection: FlowmanConnection | null;
   onSaved: (flow: Flow) => void;
 }
@@ -112,9 +114,12 @@ interface FormProps {
 function FlowForm({ loaded, describe, fields, names: loadedNames, connection, onSaved }: FormProps) {
   const navigate = useNavigate();
   const object = describe.name;
-  const isConnected = connection !== null;
+  const { me } = useObjects();
+  const hasOwn = me?.flows != null;
+  /** Есть ли откуда взять список флоу. */
+  const hasList = hasOwn || connection !== null;
   const [flow, setFlow] = useState(loaded);
-  const [draft, setDraft] = useState(() => flowDraft(loaded, isConnected));
+  const [draft, setDraft] = useState(() => flowDraft(loaded, hasList));
   const [names, setNames] = useState(loadedNames);
   /** Сколько раз сохранили: редактор условий ведёт свои строки сам и после сохранения начинает заново. */
   const [saves, setSaves] = useState(0);
@@ -124,9 +129,11 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
   const [status, setStatus] = useState('');
   /** Секрет, который составила страница: показывается, пока его не сменили и не сохранили. */
   const [generated, setGenerated] = useState<string | null>(null);
-  const changed = draftKey(draft) !== draftKey(flowDraft(flow, isConnected));
+  const changed = draftKey(draft) !== draftKey(flowDraft(flow, hasList));
   const isButton = draft.kind === 'button';
   const isListed = flowSource(draft) === 'list';
+  /** Флоу — встроенного Flowman: выбран такой, или выбирать будут из них. */
+  const isOwn = isListed && (draft.chosen?.is_own ?? hasOwn);
   const events = eventsOf(draft.kind);
 
   const form = useRef<HTMLFormElement>(null);
@@ -181,7 +188,7 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
       }
       const next = await api.replaceFlow(object, flow.id, flowInput(draft));
       setFlow(next);
-      setDraft(flowDraft(next, isConnected));
+      setDraft(flowDraft(next, hasList));
       setSaves((n) => n + 1);
       if (shown.current) onSaved(next);
       setGenerated(null);
@@ -298,8 +305,12 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
                   onChange={(id, name) => patch('ignored_user_id', { ignored_user: id === '' ? null : { id, name } })}
                 />
                 <div id="flow-ignored-hint">
-                  <div className="hint">{t('The user the flow itself works as, so that its changes do not start it again.')}</div>
-                  {draft.kind === 'events' && isListed && draft.ignored_user === null && watchesFields(draft) && (
+                  <div className="hint">
+                    {isOwn
+                      ? t('Needed only for another program that writes to CRM as this user. The changes a flow makes do not start it again.')
+                      : t('The user the flow itself works as, so that its changes do not start it again.')}
+                  </div>
+                  {draft.kind === 'events' && isListed && !isOwn && draft.ignored_user === null && watchesFields(draft) && (
                     <div className="hint">{t('If the flow changes the same record, it starts itself again and again until you choose here the user it writes as.')}</div>
                   )}
                 </div>
@@ -360,14 +371,16 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
           <div className="record-form">
             {draft.kind === 'before' ? (
               <p className="hint">
-                {t('The flow must not write the same record with a step: the record is locked until the flow answers. Let it answer with “set”. Messages and calls to other systems belong to a flow after the save: this save may still fail.')}
+                {isOwn
+                  ? t('The steps that work with the records of this CRM are a part of this save: if it fails, nothing of them stays. The record itself is changed only by the answer, with “set”. Messages and calls to other systems belong to a flow after the save: this save may still fail.')
+                  : t('The flow must not write the same record with a step: the record is locked until the flow answers. Let it answer with “set”. Messages and calls to other systems belong to a flow after the save: this save may still fail.')}
               </p>
             ) : (
               <RadioOptions label={t('Where the flow is')} options={FLOW_SOURCES} value={draft.source} onChange={(source) => patch('flow_id', { source })} />
             )}
             {isListed && (
               <div className="field">
-                {isConnected ? (
+                {hasList ? (
                   <FlowPicker chosen={draft.chosen} describedBy={a11y('flow_id')['aria-describedby']} onChoose={(chosen) => patch('flow_id', { chosen })} />
                 ) : (
                   <p>
@@ -393,7 +406,7 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
                       {...a11y('url')}
                       onChange={(e) => patch('url', { url: e.target.value })}
                     />
-                    <div className="hint">{flow && hasAddress(flow) ? t('An address on {host} is saved; leave blank to keep.', { host: flow.host }) : t('The address of the webhook of the flow in Flowman.')}</div>
+                    <div className="hint">{flow && hasAddress(flow) ? t('An address on {host} is saved; leave blank to keep.', { host: flow.host ?? '' }) : t('The address of the webhook of the flow in Flowman.')}</div>
                     {problem('url')}
                   </div>
                   <div className="field">
@@ -460,7 +473,7 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
         </section>
       </fieldset>
 
-      <FlowmanSetup object={object} isListed={isListed} kind={draft.kind} />
+      <FlowmanSetup object={object} isListed={isListed} isOwn={isOwn} kind={draft.kind} />
     </form>
   );
 }
@@ -477,16 +490,23 @@ const WHICH_RECORDS = [
 ];
 
 /** Что вписать в описание флоу во Flowman. */
-function FlowmanSetup({ object, isListed, kind }: { object: string; isListed: boolean; kind: FlowDraft['kind'] }) {
+function FlowmanSetup({ object, isListed, isOwn, kind }: { object: string; isListed: boolean; isOwn: boolean; kind: FlowDraft['kind'] }) {
   const code = (inside: ReactNode) => <code>{inside}</code>;
   return (
     <section className="card">
       <h2>{t('Set up the flow in Flowman')}</h2>
       {isListed ? (
         <>
+          {isOwn && (
+            <p>
+              <a href={FLOWS_PATH} target="_blank" rel="noreferrer">
+                {t('Open the flows')}
+              </a>
+            </p>
+          )}
           <p className="hint">{t('The list has the active flows that records may start. Paste this into the definition of the flow.')}</p>
-          <Copyable label={t('Flow trigger')} text={recordsYaml(kind)} button={t('Copy YAML')} />
-          {kind !== 'before' && (
+          <Copyable label={t('Flow trigger')} text={recordsYaml(kind, isOwn)} button={t('Copy YAML')} />
+          {kind !== 'before' && !isOwn && (
             <p className="hint">
               {rich('<code>mycrm</code> is a credential of the type “mycrm”: the address of this CRM and an API token. With it you see here and on the record how each run ended; without it a run stays “Started”.', { code })}
             </p>

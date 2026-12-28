@@ -2381,7 +2381,9 @@ export interface FlowInput {
   condition?: ListFilter;
   /** Только у `before`, и там он нужен. */
   on_failure?: FlowOnFailure;
-  /** Флоу из списка подключённого Flowman; тогда адреса и секрета нет. */
+  /** Флоу встроенного Flowman; без ключа — подключённого. */
+  is_own?: boolean;
+  /** Флоу из списка; тогда адреса и секрета нет. */
   flow_id?: number;
   flow_name?: string;
   /** Адрес и секрет сервер не показывает; при правке нет ключа — останутся прежние. */
@@ -2401,12 +2403,14 @@ export interface Flow {
   ignored_user: { id: string; name: string } | null;
   condition: ListFilter | null;
   on_failure: FlowOnFailure | null;
+  /** Флоу встроенного Flowman, а не подключённого: номера у них свои. */
+  is_own: boolean;
   /** `null` — вписан адрес webhook. */
   flow_id: number | null;
   /** Как флоу назывался, когда его выбрали. */
   flow_name: string | null;
-  /** Узел сохранённого адреса или подключённого Flowman. */
-  host: string;
+  /** Узел сохранённого адреса или подключённого Flowman; у встроенного — `null`. */
+  host: string | null;
   counts: { pending: number; failed: number };
   last_done_at: string | null;
 }
@@ -2451,7 +2455,12 @@ export interface FlowmanConnection {
   token_tail: string;
 }
 
-/** Флоу из списка подключённого Flowman. */
+/** Флоу, которые можно выбрать: встроенного Flowman, если он работает, иначе подключённого. */
+export interface FlowmanFlows {
+  is_own: boolean;
+  flows: FlowmanFlow[];
+}
+
 export interface FlowmanFlow {
   id: number;
   name: string;
@@ -2918,7 +2927,9 @@ export const api = {
 
   disconnectFlowman: () => request<void>('DELETE', '/flowman'),
 
-  flowmanFlows: (signal?: AbortSignal) => request<{ flows: FlowmanFlow[] }>('GET', '/flowman/flows', undefined, signal).then((r) => r.flows),
+  flowmanFlows: (signal?: AbortSignal) => request<FlowmanFlows>('GET', '/flowman/flows', undefined, signal),
+  /** Список подключённого Flowman, хотя бы встроенный и работал. */
+  connectedFlows: () => request<FlowmanFlows>('GET', '/flowman/flows?connected=true').then((r) => r.flows),
 
   listFlows: (object: string, signal?: AbortSignal) =>
     request<{ flows: Flow[] }>('GET', `/objects/${enc(object)}/flows`, undefined, signal).then((r) => r.flows),

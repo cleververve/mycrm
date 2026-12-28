@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use mycrm_server::flow_worker::{LEASE, keep_going, roots};
+use mycrm_server::flowman;
 use mycrm_server::limits::{self, Limits};
 use mycrm_server::seats::{CONNECTIONS, ONE_PROGRAM, PEOPLE, PROGRAMS, Seats};
 use mycrm_server::triggers::TIME_LIMIT;
@@ -381,7 +382,7 @@ impl Worker {
     }
 
     fn with(db: &PgPool, roots: Vec<Vec<u8>>, lease: Duration) -> Self {
-        Self(tokio::spawn(keep_going(db.clone(), roots, lease, std::future::pending())))
+        Self(tokio::spawn(keep_going(db.clone(), flowman::Flowman::new(roots), lease, std::future::pending())))
     }
 }
 
@@ -901,7 +902,7 @@ async fn flows_are_set_up_by_administrators(db: PgPool) {
     let id = made["id"].as_str().unwrap();
     let expected = json!({
         "id": id, "kind": "events", "roles": [], "label": "Accounts", "is_active": true, "events": ["created", "deleted"], "watched_fields": ["name", "phone"],
-        "flow_id": null, "flow_name": null, "on_failure": null, "condition": null, "sent_fields": ["name", "phone"], "ignored_user": { "id": crm.ids["dana"], "name": "dana" }, "host": flowman.url.strip_prefix("http://").unwrap(),
+        "is_own": false, "flow_id": null, "flow_name": null, "on_failure": null, "condition": null, "sent_fields": ["name", "phone"], "ignored_user": { "id": crm.ids["dana"], "name": "dana" }, "host": flowman.url.strip_prefix("http://").unwrap(),
         "counts": { "pending": 0, "failed": 0 }, "last_done_at": null });
     assert_eq!(made, expected);
     let path = format!("objects/account/flows/{id}");
@@ -2176,7 +2177,8 @@ async fn flowman_is_connected_once(db: PgPool) {
         (status.as_u16(), answer)
     };
     let flows = json!({ "flows": [{ "id": 7, "name": "Won deals", "description": null }, { "id": 9, "name": "Zeta", "description": "z" }] });
-    assert_eq!(ask(200, flows.to_string()).await, (200, flows));
+    let listed = json!({ "flows": flows["flows"], "is_own": false });
+    assert_eq!(ask(200, flows.to_string()).await, (200, listed));
     for (status, body, code) in [
         (401, format!("the token {TOKEN} is unknown"), "flowman_refused"),
         (403, "no".into(), "flowman_refused"),

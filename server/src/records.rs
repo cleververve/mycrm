@@ -951,6 +951,14 @@ pub async fn list(
     Path(object): Path<String>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let answer = list_in(&mut tx, &user, &object, &params).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+/// [`list`] в начатой транзакции.
+pub(crate) async fn list_in(conn: &mut PgConnection, user: &CurrentUser, object: &str, params: &ListParams) -> Result<Value, ApiError> {
     let (limit, offset) = page_bounds(params.limit, params.offset)?;
     let sort = params.sort.as_deref().filter(|s| !s.is_empty()).unwrap_or("name");
     let place: Option<Place> = match params.after.as_deref().filter(|place| !place.is_empty()) {
@@ -965,35 +973,33 @@ pub async fn list(
         return Err(ApiError::bad_request("invalid_parameter", error).with_field("after"));
     }
 
-    let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
+    let obj = load_object(&mut *conn, object).await?;
+    let access = Access::load(&mut *conn, user).await?;
     access.require(&obj.name, Action::Read)?;
-    let mut selection = Selection::of_list(&mut tx, &user, &access, &obj, &params.selection).await?;
+    let mut selection = Selection::of_list(&mut *conn, user, &access, &obj, &params.selection).await?;
     if let Some(column) = params.column.as_deref().filter(|c| !c.is_empty()) {
-        selection = selection.in_column(&mut tx, column).await?;
+        selection = selection.in_column(&mut *conn, column).await?;
     }
     selection = selection.recent(params.closed_days, params.selection.zone())?;
     // Число записей от порядка и колонок не зависит: считается без них.
-    let total = if params.total == Some(false) { None } else { Some(selection.count(&mut tx).await?) };
+    let total = if params.total == Some(false) { None } else { Some(selection.count(&mut *conn).await?) };
     let many = total.map_or(place.as_ref().is_some_and(|place| place.many), |total| total >= MANY);
     // Где в порядке названий стоит найденное по названию, тоже неизвестно: частое имя из конца алфавита ждало бы обхода с начала.
     selection.sorted = !many || params.selection.q.as_deref().is_some_and(|q| !q.trim().is_empty());
     let include: Vec<&str> = params.include.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
-    let mut selection = selection.sort(&mut tx, sort).await?.include(&mut tx, &include).await?;
+    let mut selection = selection.sort(&mut *conn, sort).await?.include(&mut *conn, &include).await?;
     if params.access == Some(true) {
         selection = selection.with_access(&obj);
     }
     if params.after.is_some() {
         selection = selection.in_sequence(sort, place)?;
     }
-    let mut records = selection.fetch(&mut tx, limit, offset).await?;
+    let mut records = selection.fetch(&mut *conn, limit, offset).await?;
     let next = selection.next_place(sort, &mut records, limit);
     let mut records = json!(records);
     if language::renames(&obj.name) {
-        show_names(&mut tx, &obj, &mut records).await?;
+        show_names(conn, &obj, &mut records).await?;
     }
-    tx.commit().await?;
 
     let mut answer = json!({ "records": records, "limit": limit, "offset": offset });
     if let Some(total) = total {
@@ -1002,7 +1008,7 @@ pub async fn list(
     if params.after.is_some() {
         answer["next"] = json!(next);
     }
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// `_shown_name` — название на языке пользователя, где оно не то, что в самой записи: в ней название правят, а в подсказках
@@ -1050,15 +1056,18 @@ pub async fn get_one(
     Path((object, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
-    access.require(&obj.name, Action::Read)?;
-    let record = fetch_record(&mut tx, &access, &obj, &id)
-        .await?
-        .filter(|r| r["_access"]["read"] == true)
-        .ok_or_else(|| record_not_found(&id))?;
+    let record = get_in(&mut tx, &user, &object, &id).await?;
     tx.commit().await?;
     Ok(Json(record))
+}
+
+/// [`get_one`] в начатой транзакции.
+pub(crate) async fn get_in(conn: &mut PgConnection, user: &CurrentUser, object: &str, id: &str) -> Result<Value, ApiError> {
+    let obj = load_object(&mut *conn, object).await?;
+    let access = Access::load(&mut *conn, user).await?;
+    access.require(&obj.name, Action::Read)?;
+    let record = fetch_record(conn, &access, &obj, id).await?;
+    record.filter(|r| r["_access"]["read"] == true).ok_or_else(|| record_not_found(id))
 }
 
 /// Свою запись администратор не может ни удалить, ни отключить, ни лишить
@@ -1093,12 +1102,16 @@ pub async fn create(
     ApiJson(body): ApiJson<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
-    let mut run = Run::new(&user).in_time_zone(&zone);
-    let record = insert_record(&mut tx, &mut run, &access, &obj, &body).await?;
+    let record = create_in(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &user, &object, &body).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// [`create`] в начатой транзакции.
+pub(crate) async fn create_in(conn: &mut PgConnection, run: &mut Run, user: &CurrentUser, object: &str, body: &Value) -> Result<Value, ApiError> {
+    let obj = load_object(&mut *conn, object).await?;
+    let access = Access::load(&mut *conn, user).await?;
+    insert_record(conn, run, &access, &obj, body).await
 }
 
 pub async fn update(
@@ -1109,14 +1122,24 @@ pub async fn update(
     ApiJson(body): ApiJson<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
-    access.require(&obj.name, Action::Edit)?;
-    check_own_user(&user, &obj, &id, Some(&body))?;
-    let mut run = Run::new(&user).in_time_zone(&zone);
-    let record = update_record(&mut tx, &mut run, &access, &obj, &id, &body).await?;
+    let record = update_in(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &user, (&object, &id), &body).await?;
     tx.commit().await?;
     Ok(Json(record))
+}
+
+/// [`update`] в начатой транзакции.
+pub(crate) async fn update_in(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    user: &CurrentUser,
+    (object, id): (&str, &str),
+    body: &Value,
+) -> Result<Value, ApiError> {
+    let obj = load_object(&mut *conn, object).await?;
+    let access = Access::load(&mut *conn, user).await?;
+    access.require(&obj.name, Action::Edit)?;
+    check_own_user(user, &obj, id, Some(body))?;
+    update_record(conn, run, &access, &obj, id, body).await
 }
 
 const MAX_NAMES: usize = 500;
@@ -1177,24 +1200,35 @@ pub async fn delete(
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
+    delete_in(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &user, (&object, &id), &params).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// [`delete`] в начатой транзакции.
+pub(crate) async fn delete_in(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    user: &CurrentUser,
+    (object, id): (&str, &str),
+    params: &DeleteParams,
+) -> Result<(), ApiError> {
+    let obj = load_object(&mut *conn, object).await?;
+    let access = Access::load(&mut *conn, user).await?;
     access.require(&obj.name, Action::Delete)?;
-    check_own_user(&user, &obj, &id, None)?;
+    check_own_user(user, &obj, id, None)?;
     if !params.permanent {
-        delete_record(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &access, &obj, &id).await?;
-    } else if let Err(error) = require_record(&mut tx, &access, &obj, &id, Action::Delete, true).await {
+        return delete_record(conn, run, &access, &obj, id).await;
+    }
+    if let Err(error) = require_record(&mut *conn, &access, &obj, id, Action::Delete, true).await {
         // Запись есть, но не в корзине, — это другой случай, чем «нет такой».
-        require_record(&mut tx, &access, &obj, &id, Action::Delete, false).await.map_err(|_| error)?;
+        require_record(conn, &access, &obj, id, Action::Delete, false).await.map_err(|_| error)?;
         return Err(ApiError::conflict(
             "not_in_recycle_bin",
             "only a record in the recycle bin can be deleted permanently",
         ));
-    } else {
-        purge_record(&mut tx, &id).await?;
     }
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    purge_record(conn, id).await
 }
 
 /// Роль, которая кому-то назначена — основной или дополнительной, — не удаляется: эти
