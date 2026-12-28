@@ -201,6 +201,19 @@ mycrm api POST /api/approvals/<запрос>/reassign --body '{"level": 1, "user
 `mycrm api GET /api/overdue` (`is_due` — пора по срокам из `reminder_days`), письмо клиенту до отправки — `GET /api/accounts/<Id>/reminder` (`docs/reminders.md`). `POST` туда же отправляет письмо
 клиенту: только когда пользователь одобрил текст и адресатов. Молчать о счёте до срока — `remind_after` и `remind_note` счёта.
 
+## Звонки и номера телефонов
+
+`docs/phone-calls.md`. Кто с таким номером: `mycrm api GET '/api/phone-matches?number=%2B380441234567'` (`+` в адресе — `%2B`).
+
+- Искать и по своему полю — отметить его номером: `mycrm api PATCH /api/objects/<объект>/fields/<поле> --body '{"text_format": "phone"}'`;
+  снять — `null`. Отметка строит индекс: на большой таблице — не в рабочие часы.
+- Звонки из другой системы — по ключу, чтобы повтор не задвоил: `PUT /api/records/voice_call/by/call_key/<ключ>` либо импорт CSV с колонкой
+  Call Key. Привязку к контакту звонок находит сам только при создании и только среди записей, видимых загружающему.
+- Программе, которая ведёт звонки сотрудников (`owner_id` — сотрудник), — своя роль: Phone Call — Read, Create, Edit, Delete, View All,
+  Modify All; Contact, Lead, Account — Read, View All. Без Modify All второй `PUT` по ключу — `403`, без View All звонок никого не найдёт.
+- Звонок не привязался, хотя контакт с таким номером есть, — причины по порядку: номеров с этими цифрами несколько
+  (`/api/phone-matches` покажет), общих цифр меньше восьми, направление не `Inbound`/`Outbound`.
+
 ## Остальное — `mycrm api`
 
 `mycrm api <МЕТОД> /api/… [--body '…' | @файл | -]`. Маршруты — `server/src/lib.rs`, контракты — `docs/`.

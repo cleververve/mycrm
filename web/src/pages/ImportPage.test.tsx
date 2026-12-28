@@ -40,6 +40,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     searchable: false,
     external_id: false,
     money: false,
+    text_format: null,
     ...extra,
   };
 }

@@ -1197,5 +1197,9 @@
  "ASOFTODAY needs one argument: a field": "ASOFTODAY skal have ét argument: et felt",
  "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY virker kun med quantity, unit_price og period_total på et abonnement",
  "a standard formula cannot be changed, only its label: add a formula field of your own instead": "en standardformel kan ikke ændres, kun dens navn: tilføj i stedet dit eget formelfelt",
- "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY virker kun med felter på selve abonnementet: brug her {path}_today i stedet"
+ "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY virker kun med felter på selve abonnementet: brug her {path}_today i stedet",
+ "a phone number has {MAX_NUMBER_CHARS} characters at most": "et telefonnummer har højst {MAX_NUMBER_CHARS} tegn",
+ "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "feltet »{1}« kan ikke indeholde et telefonnummer: det kan kun et tekstfelt, der ikke er en formel",
+ "leave it optional": "lad det være valgfrit",
+ "the answer cannot be before the start": "besvarelsen kan ikke ligge før starttidspunktet"
 }

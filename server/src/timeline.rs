@@ -50,6 +50,7 @@ struct Kind {
     defaults: Value,
     completion: Option<Value>,
     is_active: bool,
+    quick_create: bool,
 }
 
 impl Kind {
@@ -117,7 +118,8 @@ impl Timeline {
         timeline.kinds = sqlx::query_as(
             "SELECT k.key, k.label, k.icon, c.relname::text AS object, k.subtype_field, k.subtype_value,
                     k.date_field, d.type AS date_type, k.end_field, e.type AS end_type,
-                    k.done_field, k.done_date_field, dd.type AS done_date_type, k.defaults, k.completion, k.is_active
+                    k.done_field, k.done_date_field, dd.type AS done_date_type, k.defaults, k.completion, k.is_active,
+                    k.quick_create
                FROM crm.activity_kind k
                JOIN pg_class c ON c.oid = k.object_rel
                JOIN crm.field d ON d.object_rel = k.object_rel AND d.column_name = k.date_field
@@ -243,7 +245,8 @@ impl Timeline {
             .shown()
             .map(|k| {
                 let link = self.link_field(access, k);
-                let creates = access.can(&k.object, Action::Create)
+                let creates = k.quick_create
+                    && access.can(&k.object, Action::Create)
                     && link.is_some()
                     && k.may_set(access, &k.defaults, Saving::New);
                 let completion = k.completion.as_ref().filter(|values| {

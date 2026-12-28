@@ -29,6 +29,7 @@ const FOR_PROGRAMS: &[(&str, &[Method])] = &[
     ("/api/me", &[Method::GET]),
     ("/api/names", &[Method::POST]),
     ("/api/search", &[Method::GET]),
+    ("/api/phone-matches", &[Method::GET]),
     ("/api/objects", &[Method::GET]),
     ("/api/objects/{object}", &[Method::GET]),
     ("/api/records/{object}", &[Method::GET, Method::POST]),

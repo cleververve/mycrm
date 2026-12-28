@@ -55,6 +55,7 @@ pub mod limits;
 pub mod mail;
 pub mod meta;
 pub mod orders;
+pub mod phone;
 pub mod picklists;
 pub mod price_procedures;
 pub mod price_rules;
@@ -287,6 +288,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/reports/{id}", get(reports::get).put(reports::replace).delete(reports::delete))
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
+        .route("/api/phone-matches", get(phone::matches))
         .route("/api/me", get(auth::me))
         .route("/api/me/currency", put(currencies::set_own))
         .route("/api/me/language", put(translations::set_own))

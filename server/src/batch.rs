@@ -50,7 +50,7 @@ use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
 use crate::quotes::LinePrice;
 use crate::after_write::{self, Written};
-use crate::{AppState, attributes, begin_as, bundles, configurator, formula, quotes};
+use crate::{AppState, attributes, begin_as, bundles, configurator, formula, phone, quotes};
 
 /// Записей в одной пачке.
 pub const MAX_RECORDS: usize = 200;
@@ -718,6 +718,7 @@ impl Attempt<'_, '_> {
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);
             }
+            phone::prepare(conn, access, obj, &mut body).await?;
             return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new(), sent_attributes, sent_quantity, cleared: None });
         };
         if self.options.deleting {

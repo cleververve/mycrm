@@ -24,6 +24,7 @@ export function testField(name: string, type: FieldType, extra: Partial<FieldMet
     searchable: false,
     external_id: false,
     money: false,
+    text_format: null,
     ...extra,
   };
 }

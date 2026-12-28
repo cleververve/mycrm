@@ -1197,5 +1197,9 @@
  "ASOFTODAY needs one argument: a field": "ASOFTODAY принимает один аргумент — поле",
  "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY работает только с quantity, unit_price и period_total подписки",
  "a standard formula cannot be changed, only its label: add a formula field of your own instead": "стандартную формулу изменить нельзя, только её подпись: добавьте своё поле-формулу",
- "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY работает только с полями самой подписки: здесь возьмите {path}_today"
+ "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY работает только с полями самой подписки: здесь возьмите {path}_today",
+ "a phone number has {MAX_NUMBER_CHARS} characters at most": "в номере телефона не более {MAX_NUMBER_CHARS} символов",
+ "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "поле «{1}» не может хранить номер телефона: им может быть только текстовое поле, которое не формула",
+ "leave it optional": "оставьте поле необязательным",
+ "the answer cannot be before the start": "ответ не может быть раньше начала"
 }

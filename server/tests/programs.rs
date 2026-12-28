@@ -251,7 +251,7 @@ fn routes() -> Vec<(&'static str, String)> {
 fn is_for_programs(method: &str, path: &str) -> bool {
     path.starts_with("/api/records/") && path != "/api/records/{object}/{id}/translations" && !path.starts_with("/api/records/{object}/{id}/flows")
         || (method, path) == ("POST", "/api/flow-runs/{call}")
-        || matches!((method, path), ("GET", "/api/objects" | "/api/objects/{object}" | "/api/me" | "/api/search") | ("POST", "/api/names"))
+        || matches!((method, path), ("GET", "/api/objects" | "/api/objects/{object}" | "/api/me" | "/api/search" | "/api/phone-matches") | ("POST", "/api/names"))
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

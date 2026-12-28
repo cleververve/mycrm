@@ -23,7 +23,7 @@ const KIND_JSON: &str = "jsonb_build_object(
     'date_field', k.date_field, 'end_field', k.end_field,
     'done_field', k.done_field, 'done_date_field', k.done_date_field,
     'defaults', k.defaults, 'completion', k.completion,
-    'sort_order', k.sort_order, 'is_active', k.is_active)";
+    'sort_order', k.sort_order, 'is_active', k.is_active, 'quick_create', k.quick_create)";
 
 fn default_icon() -> String {
     "activity".to_string()
@@ -57,6 +57,9 @@ pub struct KindBody {
     sort_order: i32,
     #[serde(default = "active")]
     is_active: bool,
+    /// Есть ли у вида кнопка в ленте: записи, которые заводит программа (звонок телефонии), руками там не создают.
+    #[serde(default = "active")]
+    quick_create: bool,
 }
 
 async fn all(conn: &mut PgConnection) -> Result<Value, ApiError> {
@@ -124,15 +127,15 @@ pub async fn put(
         "WITH k AS (
             INSERT INTO crm.activity_kind
                    (key, label, icon, object_rel, subtype_field, subtype_value, date_field, end_field,
-                    done_field, done_date_field, defaults, completion, sort_order, is_active)
-            VALUES ($1, btrim($2), $3, $4::regclass, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                    done_field, done_date_field, defaults, completion, sort_order, is_active, quick_create)
+            VALUES ($1, btrim($2), $3, $4::regclass, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             ON CONFLICT (key) DO UPDATE
                SET label = EXCLUDED.label, icon = EXCLUDED.icon, object_rel = EXCLUDED.object_rel,
                    subtype_field = EXCLUDED.subtype_field, subtype_value = EXCLUDED.subtype_value,
                    date_field = EXCLUDED.date_field, end_field = EXCLUDED.end_field,
                    done_field = EXCLUDED.done_field, done_date_field = EXCLUDED.done_date_field,
                    defaults = EXCLUDED.defaults, completion = EXCLUDED.completion,
-                   sort_order = EXCLUDED.sort_order, is_active = EXCLUDED.is_active
+                   sort_order = EXCLUDED.sort_order, is_active = EXCLUDED.is_active, quick_create = EXCLUDED.quick_create
             RETURNING *)
          SELECT {KIND_JSON} FROM k JOIN pg_class c ON c.oid = k.object_rel"
     )))
@@ -150,6 +153,7 @@ pub async fn put(
     .bind(body.completion.map(Value::Object))
     .bind(body.sort_order)
     .bind(body.is_active)
+    .bind(body.quick_create)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

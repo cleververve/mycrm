@@ -28,9 +28,12 @@
 строку целиком). Нужны поля подходящих типов и владелец у объекта; у видов одного объекта `subtype_field` общий.
 
 ```
-mycrm api PUT /api/activity-kinds/voice_call --body '{"label": "Phone call", "object": "voice_call",
-  "date_field": "started_at", "end_field": "ended_at", "icon": "call", "sort_order": 4}'
+mycrm api PUT /api/activity-kinds/site_visit --body '{"label": "Site visit", "object": "site_visit",
+  "date_field": "arrived_at", "end_field": "left_at", "icon": "event", "sort_order": 5}'
 ```
+
+С MC-100 поставляется и четвёртый вид — `voice_call`, звонок телефонии (`docs/phone-calls.md`). У вида есть `quick_create`:
+`false` — кнопки создания в ленте у него нет, записи заводит программа. Не назван — кнопка есть.
 
 - С `done_field`: не выполнена — Upcoming & Overdue (и без срока), выполнена — история.
 - Без него: до `end_field` (нет его — до `date_field`) — предстоящая, после — история.

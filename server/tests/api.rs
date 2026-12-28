@@ -23,6 +23,8 @@ mod common;
 use common::wait_for_lock;
 #[path = "api/answers.rs"]
 mod answers;
+#[path = "api/phone.rs"]
+mod phone;
 
 async fn system_user(db: &PgPool) -> String {
     sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await.unwrap()
@@ -822,6 +824,7 @@ async fn standard_objects_are_described(db: PgPool) {
             "sales_order",
             "order_line",
             "payment",
+            "voice_call",
             "pricebook",
             "pricebook_entry",
             "product",
@@ -3814,7 +3817,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 33);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 34);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -4154,7 +4157,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 31);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 32);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -11528,18 +11531,18 @@ async fn activity_types_are_data(db: PgPool) {
     let u = Users::new(&db, &["root", "dana"]).await;
     let kinds = u.ok("root", "GET", "activity-kinds", None).await;
     let keys: Vec<&str> = kinds["kinds"].as_array().unwrap().iter().map(|k| k["key"].as_str().unwrap()).collect();
-    assert_eq!(keys, ["event", "call", "task"]);
+    assert_eq!(keys, ["event", "call", "task", "voice_call"]);
     for (method, path) in [("GET", "activity-kinds"), ("DELETE", "activity-kinds/task")] {
         u.refused("dana", method, path, None, "forbidden").await;
     }
 
     // Новый вид — свой объект и строка.
-    u.ok("root", "POST", "objects", Some(json!({ "name": "voice_call", "label": "Voice Call", "owner": true }))).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "site_visit", "label": "Site Visit", "owner": true }))).await;
     for (name, kind) in [("started_at", "datetime"), ("ended_at", "datetime"), ("notes", "text"), ("channel", "picklist")] {
-        u.ok("root", "POST", "objects/voice_call/fields", Some(json!({ "name": name, "type": kind, "label": name }))).await;
+        u.ok("root", "POST", "objects/site_visit/fields", Some(json!({ "name": name, "type": kind, "label": name }))).await;
     }
-    let body = json!({ "label": "Phone call", "object": "voice_call", "date_field": "started_at", "end_field": "ended_at" });
-    let path = "activity-kinds/voice_call";
+    let body = json!({ "label": "Site visit", "object": "site_visit", "date_field": "started_at", "end_field": "ended_at" });
+    let path = "activity-kinds/site_visit";
     u.refused("dana", "PUT", path, Some(body.clone()), "forbidden").await;
     let saved = u.ok("root", "PUT", path, Some(body.clone())).await;
     assert_eq!((&saved["icon"], &saved["is_active"], &saved["defaults"]), (&json!("activity"), &json!(true), &json!({})));
@@ -11548,9 +11551,9 @@ async fn activity_types_are_data(db: PgPool) {
         changed.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         Some(changed)
     };
-    u.ok("root", "PUT", path, with(json!({ "label": "CTI", "sort_order": 9 }))).await;
-    let last = u.ok("root", "GET", "activity-kinds", None).await["kinds"][3].clone();
-    assert_eq!((&last["label"], &last["object"]), (&json!("CTI"), &json!("voice_call")));
+    u.ok("root", "PUT", path, with(json!({ "label": "Visit", "sort_order": 9 }))).await;
+    let last = u.ok("root", "GET", "activity-kinds", None).await["kinds"][4].clone();
+    assert_eq!((&last["label"], &last["object"]), (&json!("Visit"), &json!("site_visit")));
 
     // Поле, которого нет или не того типа, и две строки об одних записях.
     for (more, code, field) in [
@@ -11568,17 +11571,17 @@ async fn activity_types_are_data(db: PgPool) {
     ] {
         assert_eq!(u.refused("root", "PUT", path, with(more.clone()), code).await, field, "{more}");
     }
-    assert_eq!(u.refused("root", "PUT", "activity-kinds/Voice%20Call", with(json!({})), "validation_failed").await, "key");
+    assert_eq!(u.refused("root", "PUT", "activity-kinds/Site%20Visit", with(json!({})), "validation_failed").await, "key");
     assert_eq!(u.refused("root", "PUT", "activity-kinds/again", with(json!({})), "duplicate_value").await, "subtype_value");
     let other = with(json!({ "object": "task", "date_field": "due_date", "end_field": null, "subtype_field": "status", "subtype_value": "Deferred" }));
     assert_eq!(u.refused("root", "PUT", "activity-kinds/deferred", other, "validation_failed").await, "subtype_field");
 
     // Поле, по которому вид ставит дату, удалить нельзя; убрали вид — можно.
-    let (_, answer) = u.call("root", "DELETE", "objects/voice_call/fields/started_at", None).await;
-    assert!(answer["error"]["message"].as_str().unwrap().contains("activity type \"CTI\""), "{answer}");
+    let (_, answer) = u.call("root", "DELETE", "objects/site_visit/fields/started_at", None).await;
+    assert!(answer["error"]["message"].as_str().unwrap().contains("activity type \"Visit\""), "{answer}");
     u.ok("root", "DELETE", path, None).await;
     u.refused("root", "DELETE", path, None, "not_found").await;
-    u.ok("root", "DELETE", "objects/voice_call/fields/started_at", None).await;
+    u.ok("root", "DELETE", "objects/site_visit/fields/started_at", None).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -11898,10 +11901,10 @@ async fn the_timeline_keeps_closed_activities_to_itself(db: PgPool) {
         let info = u.ok("eve", "GET", "objects/account/timeline", None).await;
         info["kinds"].as_array().unwrap().iter().map(|k| k["key"].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(kinds().await, ["event", "call", "task"]);
+    assert_eq!(kinds().await, ["event", "call", "task", "voice_call"]);
     for field in ["due_date", "completed_at"] {
         set_fields(&u, &role, "task", json!({ field: "none" })).await;
-        assert_eq!(kinds().await, ["event"], "{field}");
+        assert_eq!(kinds().await, ["event", "voice_call"], "{field}");
         assert_eq!(all("eve").await, [""; 0], "{field}");
         set_fields(&u, &role, "task", json!({ field: "edit" })).await;
     }
@@ -11953,31 +11956,31 @@ async fn the_timeline_says_what_one_may_do(db: PgPool) {
     let info = u.ok("root", "GET", "objects/app_user/timeline", None).await;
     assert_eq!((&info["kinds"], &info["rollup"]), (&json!([]), &json!([])));
     let activities = async |who: &str, object: &str| u.ok(who, "GET", &format!("objects/{object}"), None).await["activities"].clone();
-    assert_eq!(activities("dana", "contact").await, json!(["event", "task"]));
+    assert_eq!(activities("dana", "contact").await, json!(["event", "task", "voice_call"]));
     assert_eq!(activities("dana", "app_user").await, json!([]));
     assert_eq!(activities("dana", "product_class").await, json!([]));
 
     // Вид, который ссылается только на контакт, виден и в ленте клиента, но не создаётся в ней.
-    u.ok("root", "POST", "objects", Some(json!({ "name": "voice_call", "label": "Voice Call", "owner": true }))).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "site_visit", "label": "Site Visit", "owner": true }))).await;
     for field in [
         json!({ "name": "started_at", "type": "datetime", "label": "Started" }),
         json!({ "name": "contact_id", "type": "lookup", "label": "Contact", "references": "contact" }),
     ] {
-        u.ok("root", "POST", "objects/voice_call/fields", Some(field)).await;
+        u.ok("root", "POST", "objects/site_visit/fields", Some(field)).await;
     }
-    let body = json!({ "label": "Phone call", "object": "voice_call", "date_field": "started_at", "sort_order": 4 });
-    u.ok("root", "PUT", "activity-kinds/voice_call", Some(body)).await;
+    let body = json!({ "label": "Site visit", "object": "site_visit", "date_field": "started_at", "sort_order": 5 });
+    u.ok("root", "PUT", "activity-kinds/site_visit", Some(body)).await;
     let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
     let ann = u.create("root", "contact", json!({ "last_name": "Ann", "account_id": acme })).await;
     let started = json!({ "name": "Rang", "contact_id": ann, "started_at": in_hours(&db, -1).await });
-    u.create("root", "voice_call", started).await;
+    u.create("root", "site_visit", started).await;
     let info = u.ok("root", "GET", "objects/account/timeline", None).await;
-    assert_eq!((&info["kinds"][3]["key"], &info["kinds"][3]["create"]), (&json!("voice_call"), &json!(false)));
+    assert_eq!((&info["kinds"][4]["key"], &info["kinds"][4]["create"]), (&json!("site_visit"), &json!(false)));
     let path = format!("account/{acme}");
     assert_eq!(timeline(&u, "root", &path, "section=past").await, ["Rang"]);
     assert_eq!(timeline(&u, "root", &path, "section=past&rollup=").await, [""; 0]);
     // Роль без этого объекта вида не видит.
-    assert_eq!(kind("voice_call").await, Value::Null);
+    assert_eq!(kind("site_visit").await, Value::Null);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

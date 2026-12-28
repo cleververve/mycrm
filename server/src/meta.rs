@@ -166,6 +166,7 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
                     'searchable', f.is_searchable OR f.column_name = 'name',
                     'external_id', f.is_external_id,
                     'money', f.is_money,
+                    'text_format', f.text_format,
                     'length', f.length,
                     'precision', f.precision,
                     'scale', f.scale,
@@ -448,7 +449,7 @@ pub async fn create_field(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     if body.required || body.field_type == "masterdetail" {
-        can_require(&obj, if body.field_type == "masterdetail" { "use a lookup field instead of master-detail" } else { "leave it optional and add a validation rule" })?;
+        can_require(&obj, body.field_type == "masterdetail")?;
     }
     if body.field_type == "formula" || body.formula.is_some() {
         // Своей колонки у формулы нет: значение считается при чтении.
@@ -671,25 +672,43 @@ pub struct FieldChanges {
     external_id: Option<bool>,
     /// Сумма ли это (`crm.set_field_money`): только у своих числовых полей, считая сводные и формулы; отказ — `not_money`.
     money: Option<bool>,
+    /// Что за текст в поле (`crm.set_field_text_format`, `docs/phone-calls.md`): `"phone"` — номер телефона, `null` — обычный
+    /// текст; отказ — `not_a_phone`.
+    #[serde(default, deserialize_with = "present")]
+    text_format: Option<Option<TextFormat>>,
     /// Новый текст формулы; только у поля-формулы.
     formula: Option<String>,
 }
 
-/// Объекты, записи которых CRM заводит сама: при принятии квоты, выставлении счетов и зачёте кредит-нот.
-const MADE_BY_CRM: [&str; 6] = ["sales_order", "order_line", "subscription", "invoice", "invoice_line", "payment"];
+/// Объекты, записи которых CRM заводит сама: при принятии квоты, выставлении счетов и зачёте кредит-нот, а звонки — пока
+/// телефон ещё звонит.
+const MADE_BY_CRM: [&str; 7] = ["sales_order", "order_line", "subscription", "invoice", "invoice_line", "payment", crate::phone::CALL_OBJECT];
 
 /// Обязательное поле, о котором CRM не знает, остановило бы принятие квот и счета. Правило проверки действует только на
-/// сохранение людьми.
-fn can_require(obj: &ObjectMeta, instead: &str) -> Result<(), ApiError> {
+/// сохранение людьми — кроме звонка: его программа телефонии сохраняет обычным запросом, и правило остановило бы и её.
+fn can_require(obj: &ObjectMeta, master_detail: bool) -> Result<(), ApiError> {
     if !MADE_BY_CRM.contains(&obj.name.as_str()) {
         return Ok(());
     }
+    let instead = if master_detail {
+        "use a lookup field instead of master-detail"
+    } else if obj.name == crate::phone::CALL_OBJECT {
+        "leave it optional"
+    } else {
+        "leave it optional and add a validation rule"
+    };
     let message = format!("CRM creates records of {} itself and could not fill a required field in: {instead}", obj.name);
     Err(ApiError::bad_request("validation_failed", message).with_field("required"))
 }
 
 fn field_of<'a>(obj: &'a ObjectMeta, field: &str) -> Result<&'a FieldMeta, ApiError> {
     obj.field(field).ok_or_else(|| ApiError::not_found(format!("field \"{field}\" not found")))
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum TextFormat {
+    Phone,
 }
 
 /// `PATCH /api/objects/{object}/fields/{field}`. Уже введённые данные не
@@ -721,7 +740,7 @@ pub async fn update_field(
             .fetch_one(&mut *tx)
             .await?;
         if !already {
-            can_require(&obj, "leave it optional and add a validation rule")?;
+            can_require(&obj, false)?;
         }
     }
     let (is_formula, is_custom, current_scale): (bool, bool, Option<i32>) = sqlx::query_as(
@@ -779,6 +798,14 @@ pub async fn update_field(
     .execute(&mut *tx)
     .await?;
     set_field_flags(&mut tx, &obj, name, body.track_history, body.searchable, body.external_id, body.money).await?;
+    if let Some(format) = body.text_format {
+        sqlx::query("SELECT crm.set_field_text_format($1::regclass, $2, $3)")
+            .bind(obj.table())
+            .bind(name)
+            .bind(format.map(|TextFormat::Phone| "phone"))
+            .execute(&mut *tx)
+            .await?;
+    }
     let described = describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;
     Ok(Json(described))

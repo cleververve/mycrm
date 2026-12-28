@@ -35,6 +35,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "id"
     },
@@ -58,6 +59,7 @@ export default {
       "scale": null,
       "searchable": true,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "text"
     },
@@ -81,6 +83,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "checkbox"
     },
@@ -104,6 +107,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "lookup"
     },
@@ -127,6 +131,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "datetime"
     },
@@ -150,6 +155,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "lookup"
     },
@@ -173,6 +179,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "datetime"
     },
@@ -196,6 +203,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "datetime"
     },
@@ -219,6 +227,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "integer"
     },
@@ -242,6 +251,7 @@ export default {
       "scale": 2,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "decimal"
     },
@@ -265,6 +275,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "checkbox"
     },
@@ -288,6 +299,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "date"
     },
@@ -311,6 +323,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "datetime"
     },
@@ -359,6 +372,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "picklist"
     },
@@ -407,6 +421,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "multipicklist"
     },
@@ -430,6 +445,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "lookup"
     },
@@ -453,6 +469,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "text"
     },
@@ -481,6 +498,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "integer"
     },
@@ -504,6 +522,7 @@ export default {
       "scale": 2,
       "searchable": false,
       "system": false,
+      "text_format": null,
       "track_history": false,
       "type": "decimal"
     },
@@ -527,6 +546,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "datetime"
     },
@@ -550,6 +570,7 @@ export default {
       "scale": null,
       "searchable": false,
       "system": true,
+      "text_format": null,
       "track_history": false,
       "type": "datetime"
     }

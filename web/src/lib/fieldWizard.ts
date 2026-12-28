@@ -169,6 +169,7 @@ export function draftMeta(draft: FieldDraft): FieldMeta {
     searchable: false,
     external_id: false,
     money: false,
+    text_format: null,
   };
 }
 

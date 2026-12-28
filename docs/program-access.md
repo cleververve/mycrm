@@ -17,7 +17,8 @@
 ## Где токен действует
 
 `/api/records/**` (список, карточка, создание, правка, удаление, `batch`, `import`, `by/…`, история, лента, доступ к записи, согласование, планы
-действий; кроме переводов записи и кнопок флоу), `POST /api/flow-runs/{call}` (ниже), `GET /api/objects`, `GET /api/objects/{object}`, `GET /api/me`, `POST /api/names`, `GET /api/search`.
+действий; кроме переводов записи и кнопок флоу), `POST /api/flow-runs/{call}` (ниже), `GET /api/objects`, `GET /api/objects/{object}`, `GET /api/me`, `POST /api/names`, `GET /api/search`,
+`GET /api/phone-matches` (кто звонит — `docs/phone-calls.md`).
 
 На остальных маршрутах — 403 `not_for_programs`, даже если пользователь — администратор: настройка (в том числе подключение Flowman), языки и переводы, пароли, сами токены, вход и
 выход. Список разрешённого — `FOR_PROGRAMS` в `server/src/tokens.rs`. Новый маршрут закрыт для программ, пока его туда не впишут; за списком

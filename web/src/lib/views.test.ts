@@ -27,6 +27,7 @@ function field(name: string, type: FieldType): FieldMeta {
     searchable: false,
     external_id: false,
     money: false,
+    text_format: null,
   };
 }
 

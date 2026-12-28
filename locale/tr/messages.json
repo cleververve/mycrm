@@ -1197,5 +1197,9 @@
  "ASOFTODAY needs one argument: a field": "ASOFTODAY tek bir bağımsız değişken ister: bir alan",
  "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY yalnızca aboneliğin quantity, unit_price ve period_total alanlarıyla çalışır",
  "a standard formula cannot be changed, only its label: add a formula field of your own instead": "standart bir formül değiştirilemez, yalnızca etiketi değiştirilebilir: bunun yerine kendi formül alanınızı ekleyin",
- "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY yalnızca aboneliğin kendi alanlarıyla çalışır: burada bunun yerine {path}_today kullanın"
+ "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY yalnızca aboneliğin kendi alanlarıyla çalışır: burada bunun yerine {path}_today kullanın",
+ "a phone number has {MAX_NUMBER_CHARS} characters at most": "telefon numarası en fazla {MAX_NUMBER_CHARS} karakter olabilir",
+ "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "\"{1}\" alanı telefon numarası tutamaz: yalnızca formül olmayan bir metin alanı tutabilir",
+ "leave it optional": "isteğe bağlı bırakın",
+ "the answer cannot be before the start": "yanıt, başlangıçtan önce olamaz"
 }

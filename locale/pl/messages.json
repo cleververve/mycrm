@@ -1197,5 +1197,9 @@
  "ASOFTODAY needs one argument: a field": "ASOFTODAY wymaga jednego argumentu: pola",
  "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY działa tylko z quantity, unit_price i period_total subskrypcji",
  "a standard formula cannot be changed, only its label: add a formula field of your own instead": "standardowej formuły nie można zmienić, tylko jej etykietę: dodaj własne pole formuły",
- "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY działa tylko z polami samej subskrypcji: tutaj użyj {path}_today"
+ "ASOFTODAY works only with fields of the subscription itself: here use {path}_today instead": "ASOFTODAY działa tylko z polami samej subskrypcji: tutaj użyj {path}_today",
+ "a phone number has {MAX_NUMBER_CHARS} characters at most": "numer telefonu ma najwyżej {MAX_NUMBER_CHARS} znaków",
+ "field \"{1}\" cannot hold a phone number: only a text field that is not a formula can": "pole „{1}” nie może zawierać numeru telefonu: może nim być tylko pole tekstowe, które nie jest formułą",
+ "leave it optional": "zostaw je opcjonalne",
+ "the answer cannot be before the start": "odebranie nie może być przed początkiem"
 }

@@ -484,6 +484,73 @@ async fn migration_0102_names_the_kinds_of_price_steps(db: PgPool) {
     assert_eq!(empty, 1);
 }
 
+/// 0110 открывает номера звонка только роли, от которой не скрыт ни один телефон контактов, лидов и клиентов; права на сам
+/// объект — те же, что на задачи.
+#[sqlx::test(migrations = false)]
+async fn migration_0110_opens_the_numbers_of_a_call_to_those_who_see_phones(db: PgPool) {
+    migrate(&db, 1..=109).await;
+    run(&db, "
+        BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        INSERT INTO crm.role (name) VALUES ('Edits'), ('Reads'), ('Half'), ('Blind');
+        CREATE TEMP TABLE mine ON COMMIT DROP AS SELECT id, name FROM crm.role WHERE name IN ('Edits', 'Reads', 'Half', 'Blind');
+        CREATE TEMP TABLE phones ON COMMIT DROP AS
+        SELECT * FROM (VALUES ('crm.account'::regclass, 'phone'), ('crm.contact', 'phone'), ('crm.contact', 'mobile_phone'),
+                              ('crm.lead', 'phone'), ('crm.lead', 'mobile_phone')) AS p (rel, name);
+        DELETE FROM crm.field_permission p USING mine m, phones f WHERE p.role_id = m.id AND p.object_rel = f.rel AND p.column_name = f.name;
+        INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+        SELECT m.id, f.rel, f.name, m.name = 'Edits' FROM mine m CROSS JOIN phones f
+         WHERE m.name IN ('Edits', 'Reads') OR m.name = 'Half' AND (f.rel, f.name) <> ('crm.lead'::regclass, 'mobile_phone');
+        DELETE FROM crm.object_permission p USING mine m WHERE p.role_id = m.id AND p.object_rel = 'crm.task'::regclass;
+        INSERT INTO crm.object_permission (role_id, object_rel, can_read, can_create, can_edit)
+        SELECT id, 'crm.task', true, true, name = 'Edits' FROM mine WHERE name IN ('Edits', 'Blind');
+        COMMIT;").await;
+    migrate(&db, 110..=110).await;
+    let rights: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT r.name,
+                coalesce((SELECT string_agg(p.column_name || CASE WHEN p.can_edit THEN '' ELSE '(read)' END, ' ' ORDER BY p.column_name)
+                            FROM crm.field_permission p
+                           WHERE p.role_id = r.id AND p.object_rel = 'crm.voice_call'::regclass
+                             AND p.column_name IN ('from_number', 'to_number', 'outcome', 'duration', 'name')), ''),
+                coalesce((SELECT concat_ws(' ', CASE WHEN o.can_read THEN 'read' END, CASE WHEN o.can_create THEN 'create' END,
+                                           CASE WHEN o.can_edit THEN 'edit' END, CASE WHEN o.can_delete THEN 'delete' END)
+                            FROM crm.object_permission o WHERE o.role_id = r.id AND o.object_rel = 'crm.voice_call'::regclass), '')
+           FROM crm.role r WHERE r.name IN ('Edits', 'Reads', 'Half', 'Blind') ORDER BY r.name",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let rights: Vec<(&str, &str, &str)> = rights.iter().map(|(role, fields, object)| (role.as_str(), fields.as_str(), object.as_str())).collect();
+    assert_eq!(
+        rights,
+        [
+            // Телефонов не видит — номеров звонка тоже; остальное открыто.
+            ("Blind", "duration(read) outcome", "read create"),
+            ("Edits", "duration(read) from_number outcome to_number", "read create edit"),
+            // Скрыт один телефон лида — звонок лида его выдал бы.
+            ("Half", "duration(read) outcome", ""),
+            // Видит телефоны только на чтение — номер звонка всё равно правит: без него звонок руками не записать.
+            ("Reads", "duration(read) from_number outcome to_number", ""),
+        ]
+    );
+    // Поля с номерами отмечены, и у каждого — индекс по цифрам с конца.
+    let marked: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname || '.' || f.column_name
+           FROM crm.field f JOIN pg_class c ON c.oid = f.object_rel
+          WHERE f.text_format = 'phone'
+            AND EXISTS (SELECT 1 FROM pg_index i JOIN pg_class n ON n.oid = i.indexrelid
+                         WHERE i.indrelid = f.object_rel AND n.relname = crm.phone_index_name(f.object_rel, f.column_name))
+          ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        marked,
+        ["account.phone", "contact.mobile_phone", "contact.phone", "lead.mobile_phone", "lead.phone", "voice_call.from_number", "voice_call.to_number"]
+    );
+}
+
 /// Формулы, заведённые миграциями (0042, 0076, 0101, 0106): их SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn formulas_of_migrations_are_what_the_server_compiles(db: PgPool) {

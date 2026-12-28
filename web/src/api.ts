@@ -99,6 +99,8 @@ export interface FieldMeta {
   external_id: boolean;
   /** Сумма в валюте записи: отчёты пересчитывают её по курсу (`docs/currencies.md`). */
   money: boolean;
+  /** Что за текст в поле: `phone` — номер телефона, по нему звонок находит запись (`docs/phone-calls.md`). */
+  text_format: 'phone' | null;
 }
 
 /** Права на записи объекта: в роли либо у текущего пользователя. */
