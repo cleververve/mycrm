@@ -496,9 +496,12 @@ async fn prepare_rows(
 ) -> Result<Vec<Result<Prepared, ApiError>>, ApiError> {
     if rows.len() > 1 {
         sqlx::query("SAVEPOINT import_row").execute(&mut *conn).await?;
+        let names = ctx.names.clone();
         let together = prepare_together(conn, ctx, rows).await;
         ctx.cells = Cells::default();
         if together.is_err() {
+            // Найденное по названию — тоже: пока строка ждёт чужой замок, название могли отдать другой записи.
+            ctx.names = names;
             sqlx::query("ROLLBACK TO SAVEPOINT import_row").execute(&mut *conn).await?;
         }
         sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *conn).await?;
@@ -549,7 +552,7 @@ async fn prepare_together(
             }
         }
     }
-    // Строка, которой уже отказано, запись не держит.
+    // Строка, которой уже отказано, запись не держит; которой откажет право — держит до конца запроса (docs/bulk-save.md).
     let ids: Vec<&str> = found
         .iter()
         .filter_map(|row| row.as_ref().ok()?.id.as_deref())

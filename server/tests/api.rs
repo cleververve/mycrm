@@ -15238,7 +15238,8 @@ async fn an_import_waits_for_a_record_with_its_row(db: PgPool) {
     sqlx::query("DELETE FROM crm.record_share WHERE record_id = $1").bind(&ids[2]).execute(&mut *tx).await.unwrap();
     let task = {
         let (app, cookie) = (u.app.clone(), u.cookies["dana"].clone());
-        let body = json!({ "mode": "upsert", "rows": ids.iter().map(|id| json!({ "id": id, "qty": "2" })).collect::<Vec<_>>() });
+        // Последняя ничего не меняет: её право при записи второй раз не проверяют.
+        let body = json!({ "mode": "upsert", "rows": [{ "id": ids[0], "qty": "2" }, { "id": ids[1], "qty": "2" }, { "id": ids[2] }] });
         tokio::spawn(async move { call_with(&app, "POST", "/api/records/part/import", Some(body), &[("cookie", &cookie)]).await })
     };
     wait_for_lock(&db, &task).await;
@@ -15251,6 +15252,29 @@ async fn an_import_waits_for_a_record_with_its_row(db: PgPool) {
     tx.commit().await.unwrap();
     let (_, _, answer) = task.await.unwrap();
     assert_eq!(outcomes(&answer), ["updated", "updated", "not_found"], "{answer}");
+}
+
+/// Пока строка ждёт чужой замок, название клиента отдают другому: следующая строка ищет его заново (MC-91).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_import_looks_a_name_up_after_it_has_waited(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    parts(&u).await;
+    let (old, new) = (u.create("root", "account", json!({ "name": "Acme" })).await, u.create("root", "account", json!({ "name": "Other" })).await);
+    let (busy, linked) = (u.create("root", "part", json!({ "name": "A" })).await, u.create("root", "part", json!({ "name": "B" })).await);
+    let mut tx = lock_record(&db, &u, "root", "part", &busy).await;
+    for (id, name) in [(&old, "Acme Old"), (&new, "Acme")] {
+        sqlx::query("UPDATE crm.account SET name = $2 WHERE id = $1").bind(id).bind(name).execute(&mut *tx).await.unwrap();
+    }
+    let task = {
+        let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+        let body = json!({ "mode": "upsert", "rows": [{ "id": busy, "qty": "2" }, { "id": linked, "account_id": "Acme" }] });
+        tokio::spawn(async move { call_with(&app, "POST", "/api/records/part/import", Some(body), &[("cookie", &cookie)]).await })
+    };
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    let (_, _, answer) = task.await.unwrap();
+    assert_eq!(outcomes(&answer), ["updated", "updated"], "{answer}");
+    assert_eq!(u.ok("root", "GET", &format!("records/part/{linked}"), None).await["account_id"], json!(new));
 }
 
 /// Ячейка, на которой отказывает сама база, портит только свою строку, а не прочитанное вместе с ней.
@@ -21007,7 +21031,6 @@ async fn a_rule_adds_what_a_line_needs(db: PgPool) {
     assert_eq!((said(&plain), &plain["rules"]["added"]), (vec![], &json!({})));
 }
 
-/// Правило ставит компонент в тот бандл, где стоит строка, а двум правилам хватает одной строки.
 /// Правила состава смотрят и на возвращённую строку (MC-91): то, что она требует, возвращается с ней.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_restored_line_gets_what_its_rule_needs(db: PgPool) {
@@ -21027,6 +21050,7 @@ async fn a_restored_line_gets_what_its_rule_needs(db: PgPool) {
     assert_eq!(u.ok("root", "GET", &format!("records/quote/{quote}"), None).await["total"], 560.0);
 }
 
+/// Правило ставит компонент в тот бандл, где стоит строка, а двум правилам хватает одной строки.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_rule_adds_a_component_to_its_bundle(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;

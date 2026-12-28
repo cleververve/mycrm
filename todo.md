@@ -1666,7 +1666,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-64] Check import and batch rows in sets rather than one query at a time [RESOLVED as of 2026-12-28]
-- Status: done, MC-91: `server/src/sets.rs`, 19-54 queries per 200 rows; what is still per row is listed there
+- Status: done, MC-91: `server/src/sets.rs`, 19-54 queries per 200 rows; what is still per row is listed in `docs/bulk-save.md`
 - Severity: P4
 - Area: performance
 - Location: server/src/batch.rs:474-503, 563-684; server/src/import.rs:215-243, 463-558; server/src/records.rs:168-195
