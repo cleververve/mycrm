@@ -1193,5 +1193,7 @@
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "en annen bruker har logget inn etter at denne siden ble åpnet, så det sendes ikke mer: last siden på nytt",
  "this invoice is marked Do Not Email": "denne fakturaen er merket «Ikke send på e-post»",
  "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "after hører til en liste sortert etter \"{was}\", ikke etter \"{sort}\": begynn på nytt med en tom after",
- "after was given by an earlier version of the CRM: start again with an empty after": "after er fra en tidligere versjon av CRM: begynn på nytt med en tom after"
+ "after was given by an earlier version of the CRM: start again with an empty after": "after er fra en tidligere versjon av CRM: begynn på nytt med en tom after",
+ "ASOFTODAY needs one argument: a field": "ASOFTODAY trenger ett argument: et felt",
+ "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY virker bare med quantity, unit_price og period_total på et abonnement"
 }

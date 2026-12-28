@@ -955,6 +955,18 @@ describe('RecordPage: accepting a quote', () => {
   });
 });
 
+describe('RecordPage: subscriptions', () => {
+  it('says above the form what an accepted change will bring', async () => {
+    const record = { ...RECORD, status: 'Active', quantity: 7, quantity_today: 9, changed_on: '2099-03-01' };
+    mocks.describe.mockResolvedValue({ ...item(false), name: 'subscription' });
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue(record);
+    mocks.subscriptionChanges.mockResolvedValue([]);
+    render(<RouterProvider router={createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: ['/o/subscription/R1'] })} />);
+    expect((await screen.findByText('Quantity: 9 today, 7 from 3/1/2099.')).className).toBe('notice');
+  });
+});
+
 describe('RecordPage: flows', () => {
   const card = { buttons: [{ id: 'B1', label: 'Send to billing', busy: false }], runs: [{ id: 1, flow: { id: 'B1', label: 'Send to billing' }, event: 'requested', user: null, created_date: '2026-12-26T08:00:00Z', is_recent: true, status: 'done', run_status: 'completed', run_ended_at: null }] };
   const show = (described: ObjectDescribe) => {

@@ -2937,5 +2937,8 @@
  "{count, plural, one {# report} other {# reports}}": "{count, plural, one {# raport} few {# raporty} many {# raportów} other {# raportu}}",
  "{count, plural, one {# running action plan} other {# running action plans}}": "{count, plural, one {# trwający plan działań} few {# trwające plany działań} many {# trwających planów działań} other {# trwającego planu działań}}",
  "{count, plural, one {# translation} other {# translations}}": "{count, plural, one {# tłumaczenie} few {# tłumaczenia} many {# tłumaczeń} other {# tłumaczenia}}",
- "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# reguła walidacji} few {# reguły walidacji} many {# reguł walidacji} other {# reguły walidacji}}"
+ "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# reguła walidacji} few {# reguły walidacji} many {# reguł walidacji} other {# reguły walidacji}}",
+ "Quantity: {today} today, {later} from {date}.": "Ilość: dzisiaj {today}, od {date} — {later}.",
+ "Net price: {today} today, {later} from {date}.": "Cena netto: dzisiaj {today}, od {date} — {later}.",
+ "Only for quantity, unit_price and period_total of a subscription: the value in effect today, without changes that start later. Empty if the subscription is not in effect.": "Tylko dla quantity, unit_price i period_total subskrypcji: wartość obowiązująca dzisiaj, bez zmian, które wejdą w życie później. Puste, jeśli subskrypcja nie obowiązuje."
 }

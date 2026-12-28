@@ -23,7 +23,9 @@
   - числа — `ROUND`, `FLOOR` (к нулю), `CEILING` (от нуля), `MFLOOR` (вниз), `MCEILING` (вверх), `ABS`, `MOD`, `SQRT`, `MIN`, `MAX`, `VALUE`;
   - текст — `TEXT`, `LEN`, `LEFT`, `RIGHT`, `MID`, `LOWER`, `UPPER`, `TRIM`, `CONTAINS`, `BEGINS`, `FIND`,
     `SUBSTITUTE`, `LPAD`, `RPAD`;
-  - даты — `TODAY`, `NOW`, `DATE`, `DATEVALUE`, `ADDMONTHS`, `YEAR`, `MONTH`, `DAY`, `WEEKDAY` (воскресенье — 1).
+  - даты — `TODAY`, `NOW`, `DATE`, `DATEVALUE`, `ADDMONTHS`, `YEAR`, `MONTH`, `DAY`, `WEEKDAY` (воскресенье — 1);
+  - подписка — `ASOFTODAY(quantity)`, `(unit_price)` или `(period_total)`: значение, которое действует сегодня, без изменений с будущего дня; подписка не
+    действует — пусто (`docs/subscriptions.md`). Только в формулах самой подписки; из других объектов — `subscription_id.quantity_today`.
 - Типы проверяются при сохранении: число с текстом сложить нельзя (`TEXT`, `VALUE` переводят). Ссылка, пиклист и
   Id — текст (значение пиклиста, а не подпись). Мульти-пиклист — только в `INCLUDES` и `ISBLANK`.
 - Результат: `text`, `decimal` (знаки после запятой — `scale`, 0–18), `checkbox`, `date`, `datetime`. Тип
@@ -39,7 +41,7 @@
 ноль — `BLANKVALUE(qty, 0)`. `MIN` и `MAX` пустые пропускают. Пустой текст — то же, что `""`. Сравнение `<`, `>` с пустым — ложь; `= NULL` работает
 как `ISBLANK`. Флажок пустым не бывает.
 
-`TODAY()` и день в `DATEVALUE` считаются в часовом поясе того, кто смотрит (заголовок `X-Time-Zone`; при импорте —
+`TODAY()`, `ASOFTODAY` и день в `DATEVALUE` считаются в часовом поясе того, кто смотрит (заголовок `X-Time-Zone`; при импорте —
 пояс файла), `TEXT` даты-времени — в UTC.
 
 ## Где видна

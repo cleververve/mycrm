@@ -1375,7 +1375,7 @@ async fn every_object_has_its_currency_and_its_day(db: PgPool) {
 async fn every_standard_decimal_is_known_to_be_money_or_not(db: PgPool) {
     let others: Vec<String> = sqlx::query_scalar(
         "SELECT object_rel::text || '.' || column_name FROM crm.field
-          WHERE type = 'decimal' AND NOT is_money AND column_name !~ '(quantity|quantity_from|percent|usage|probability)$' ORDER BY 1",
+          WHERE type = 'decimal' AND NOT is_money AND column_name !~ '(quantity|quantity_from|quantity_today|percent|usage|probability)$' ORDER BY 1",
     )
     .fetch_all(&db)
     .await
@@ -1494,4 +1494,54 @@ async fn subscriptions_in_effect_today_are_counted_once(db: PgPool) {
     assert_eq!(u.run("sue", seats("is_in_effect", json!(true))).await["total"]["count"], 5);
     see(json!({ "quantity": "read" })).await;
     assert_eq!(u.refused("sue", "POST", "reports/run", Some(seats("is_in_effect", json!(true)))).await.0, "unknown_field");
+}
+
+/// Места и деньги на сегодня складываются по продуктам и пересчитываются по курсам; видит их тот, кому поле открыто.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn seats_and_money_of_today_are_summed(db: PgPool) {
+    let u = Crm::new(&db, &["root", "sue"]).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let (seat, disk) = (u.create("root", "product", json!({ "name": "Seat" })).await, u.create("root", "product", json!({ "name": "Disk" })).await);
+    let rates = json!([{ "currency": "EUR", "date": "2020-01-01", "rate": "2" }]);
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": rates }))).await;
+    // Количество сегодня → потом: отмену и прибавку приняли, но они ещё не вступили; последней — смена дня на востоке раньше, чем на западе.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); SET LOCAL crm.system_update = 'on';
+         CREATE TEMP TABLE s ON COMMIT DROP AS
+         SELECT x.*, (now() AT TIME ZONE 'UTC')::date AS d, (now() AT TIME ZONE 'Pacific/Kiritimati')::date AS east
+           FROM (VALUES (1, '{seat}', 'EUR', 5, 0, 20), (2, '{seat}', 'USD', 7, 9, 20), (3, '{disk}', 'USD', 3, 3, -9), (4, '{disk}', 'USD', 100, 200, 0))
+                AS x (n, product, currency, quantity, later, day);
+         INSERT INTO crm.subscription (account_id, product_id, currency, unit_price, period_total, billing_period, quantity, status, start_date, changed_on, cancelled_on, version, usage_period)
+         SELECT '{account}', product, currency, 10, 10 * later, 'Month', later, CASE WHEN later = 0 THEN 'Cancelled' ELSE 'Active' END, d - 9,
+                CASE WHEN n = 4 THEN east ELSE d + day END, CASE WHEN later = 0 THEN d + day END, 2, n::text FROM s;
+         INSERT INTO crm.subscription_change (subscription_id, version, changed_on, quantity, unit_price, period_total, amount)
+         SELECT o.id, v.version, CASE v.version WHEN 1 THEN o.start_date ELSE o.changed_on END, v.quantity, 10, 10 * v.quantity, 0
+           FROM s JOIN crm.subscription o ON o.usage_period = s.n::text CROSS JOIN LATERAL (VALUES (1, s.quantity), (2, s.later)) AS v (version, quantity); COMMIT"
+    ))).execute(&db).await.unwrap();
+    let sum = |field: &str, less: i32| {
+        json!({ "object": "subscription", "chart": "bar", "group": { "field": "product_id" }, "measure": { "function": "sum", "field": field },
+                "filter": { "conditions": [{ "field": "quantity_today", "op": "gt", "value": 0 }, { "field": "quantity_today", "op": "lt", "value": less }] } })
+    };
+    let read = |answer: &Value| {
+        let of = |id: &str| answer["groups"].as_array().unwrap().iter().find(|g| g["key"] == *id).map(|g| g["value"].as_str().unwrap().parse::<f64>().unwrap());
+        (of(&seat), of(&disk))
+    };
+    assert_eq!(read(&u.run("root", sum("quantity_today", 50)).await), (Some(12.0), Some(3.0)));
+    assert_eq!(read(&u.run("root", sum("quantity", 50)).await), (Some(9.0), Some(3.0)));
+    // 5 × 10 EUR по 2 и 7 × 10 USD: деньги складываются в одной валюте.
+    let money = u.run("root", sum("period_total_today", 50)).await;
+    assert_eq!((read(&money), &money["currency"]), ((Some(170.0), Some(30.0)), &json!("USD")));
+    // Сегодня — день того, кто смотрит.
+    let all = json!({ "object": "subscription", "chart": "number", "measure": { "function": "sum", "field": "quantity_today" } });
+    for (zone, seats) in [("Pacific/Kiritimati", 215.0), ("Pacific/Pago_Pago", 115.0)] {
+        let (_, answer) = u.call_in(zone, "root", "POST", "reports/run", Some(all.clone())).await;
+        assert_eq!(answer["total"]["value"].as_str().unwrap().parse::<f64>().unwrap(), seats, "{zone}");
+    }
+
+    // Готовой роли поля открыла миграция; закрывают их, как любые другие.
+    u.run("sue", sum("period_total_today", 50)).await;
+    u.role("sue", json!({ "account": { "read": true }, "subscription": { "read": true }, "product": { "read": true } }),
+        json!({ "subscription": { "quantity": "read", "product_id": "read", "quantity_today": "read", "period_total": "read" } })).await;
+    assert_eq!(read(&u.run("sue", sum("quantity_today", 50)).await), (Some(12.0), Some(3.0)));
+    assert_eq!(u.refused("sue", "POST", "reports/run", Some(sum("period_total_today", 50))).await.0, "unknown_field");
 }

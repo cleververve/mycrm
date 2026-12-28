@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type ListQuery } from '../api';
 import { SubscriptionChanges } from '../components/SubscriptionChanges';
-import { today, unavailable } from '../lib/subscriptions';
+import { laterText, today, unavailable } from '../lib/subscriptions';
 import { AccountSubscriptions } from './AccountSubscriptions';
 
 const mocks = vi.hoisted(() => ({
@@ -136,6 +136,20 @@ describe('subscriptions of an account', () => {
     render(<RouterProvider router={router} />);
     const rows = (await screen.findAllByRole('row')).slice(1).map((r) => [...r.querySelectorAll('td')].map((cell) => cell.textContent));
     expect(rows).toEqual([['8/8/2027', 'Q-2', '1,200.5', '', '', ''], ['1/1/2027', '', '9', '900.00', '8,100.00', '8,100.00 EUR']]);
+  });
+
+  it('names the accepted change that has not started yet', () => {
+    const later = (extra = {}) => laterText(row('1', { status: 'Active', changed_on: '2027-03-01', quantity: 7, quantity_today: 1200, unit_price_today: 900, ...extra }) as never, '2027-02-28');
+    expect(later()).toBe('Quantity: 1,200 today, 7 from 3/1/2027.');
+    expect(later({ unit_price: 800.5 })).toBe('Quantity: 1,200 today, 7 from 3/1/2027. Net price: 900.00 today, 800.50 from 3/1/2027.');
+    expect(later({ status: 'Cancelled', quantity: 0, unit_price: 800 })).toBe('Quantity: 1,200 today, 0 from 3/1/2027.');
+    // Ещё не началась: цены сегодня нет.
+    expect(later({ quantity_today: 0, unit_price_today: null })).toBe('Quantity: 0 today, 7 from 3/1/2027.');
+    // Уже вступило, ничего не изменило или скрыто от пользователя.
+    expect(later({ changed_on: '2027-02-28' })).toBeNull();
+    expect(later({ quantity_today: 7 })).toBeNull();
+    expect(later({ quantity: undefined })).toBeNull();
+    expect(later({ quantity_today: undefined })).toBeNull();
   });
 
   it('knows today by the clock of the user', () => {

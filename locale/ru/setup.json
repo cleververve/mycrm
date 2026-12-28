@@ -434,5 +434,8 @@
  "Reason Not to Remind": "Почему не напоминать",
  "Reminded On": "Напомнили",
  "Do Not Email": "Не отправлять по почте",
- "In Effect Today": "Действует сегодня"
+ "In Effect Today": "Действует сегодня",
+ "Quantity Today": "Количество сегодня",
+ "Net Price Today": "Цена со скидкой сегодня",
+ "Total Per Period Today": "Итого за период сегодня"
 }

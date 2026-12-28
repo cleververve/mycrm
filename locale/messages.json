@@ -79,6 +79,8 @@
 "(in the recycle bin: {1})",
 ", _ and -",
 "AND or OR is missing between conditions",
+"ASOFTODAY needs one argument: a field",
+"ASOFTODAY works only with quantity, unit_price and period_total of a subscription",
 "Added units only",
 "CASE needs pairs of a value and a result, then the result for everything else",
 "CRM creates records of {1} itself and could not fill a required field in: {instead}",

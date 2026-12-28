@@ -426,5 +426,8 @@
  "Reason Not to Remind": "Grunn til ikke å påminne",
  "Reminded On": "Påminnet",
  "Do Not Email": "Ikke send på e-post",
- "In Effect Today": "Gjelder i dag"
+ "In Effect Today": "Gjelder i dag",
+ "Quantity Today": "Antall i dag",
+ "Net Price Today": "Nettopris i dag",
+ "Total Per Period Today": "Totalt per periode i dag"
 }

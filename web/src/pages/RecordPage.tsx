@@ -59,7 +59,7 @@ import { formRecord, type ShownSection } from '../lib/layouts';
 import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
 import { ORDER_LINE_OBJECT, ORDER_OBJECT } from '../lib/orders';
-import { ACCOUNT_OBJECT, SUBSCRIPTION_OBJECT, subscriptionsUrl, today } from '../lib/subscriptions';
+import { ACCOUNT_OBJECT, SUBSCRIPTION_OBJECT, laterText, subscriptionsUrl, today } from '../lib/subscriptions';
 import {
   activeTab,
   parseTabParam,
@@ -755,6 +755,11 @@ function RecordView({ describe, page, record, names: loadedNames, documentCurren
             {isExpired(describe, record, today()) && (
               <p className="notice warning" role="status">
                 {expiredNotice(record)}
+              </p>
+            )}
+            {object === SUBSCRIPTION_OBJECT && laterText(record, today()) !== null && (
+              <p className="notice" role="status">
+                {laterText(record, today())}
               </p>
             )}
             {sharing && canShare && (

@@ -454,5 +454,8 @@
  "Reason Not to Remind": "Powód wstrzymania przypomnień",
  "Reminded On": "Data przypomnienia",
  "Do Not Email": "Nie wysyłaj e-mailem",
- "In Effect Today": "Obowiązuje dziś"
+ "In Effect Today": "Obowiązuje dziś",
+ "Quantity Today": "Ilość dzisiaj",
+ "Net Price Today": "Cena netto dzisiaj",
+ "Total Per Period Today": "Suma za okres dzisiaj"
 }

@@ -484,16 +484,67 @@ async fn migration_0102_names_the_kinds_of_price_steps(db: PgPool) {
     assert_eq!(empty, 1);
 }
 
-/// Формулы, заведённые миграциями (0042, 0076, 0101): их SQL — тот же, что собрал бы сервер.
+/// Формулы, заведённые миграциями (0042, 0076, 0101, 0106): их SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn formulas_of_migrations_are_what_the_server_compiles(db: PgPool) {
     let mut conn = db.acquire().await.unwrap();
-    for (object, field) in [("pricebook_entry", "on_sale"), ("invoice", "is_overdue"), ("subscription", "is_in_effect")] {
-        let (expression, sql): (String, String) =
-            sqlx::query_as("SELECT expression, sql FROM crm.formula WHERE column_name = $1").bind(field).fetch_one(&mut *conn).await.unwrap();
-        let compiled = mycrm_server::formula::compile(&mut conn, object, &expression, "checkbox", None).await.unwrap();
+    type Stored = (String, String, String, String, Option<i32>, Vec<String>);
+    let stored: Vec<Stored> = sqlx::query_as(
+        "SELECT c.relname::text, x.column_name, x.expression, x.sql, f.scale,
+                ARRAY(SELECT used_column FROM crm.formula_reference r WHERE (r.object_rel, r.column_name) = (x.object_rel, x.column_name) ORDER BY 1)
+           FROM crm.formula x JOIN crm.field f USING (object_rel, column_name) JOIN pg_class c ON c.oid = x.object_rel ORDER BY 2",
+    ).fetch_all(&mut *conn).await.unwrap();
+    let names: Vec<&str> = stored.iter().map(|f| f.1.as_str()).collect();
+    assert_eq!(names, ["is_in_effect", "is_overdue", "on_sale", "period_total_today", "quantity_today", "unit_price_today"]);
+    for (object, field, expression, sql, scale, used) in &stored {
+        let kind = if scale.is_some() { "decimal" } else { "checkbox" };
+        let compiled = mycrm_server::formula::compile(&mut conn, object, expression, kind, *scale).await.unwrap();
         assert_eq!(sql, compiled.sql(), "{field}");
+        assert_eq!(*used, compiled.used().iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(), "{field}");
     }
+}
+
+/// 0106 на базе с принятыми вперёд изменениями: прежние значения берутся из истории, нет её — нынешние. Записи, счета и
+/// события не тронуты, поля видит роль, которой открыто всё, из чего они складываются.
+#[sqlx::test(migrations = false)]
+async fn migration_0106_reads_the_history_of_subscriptions(db: PgPool) {
+    migrate(&db, 1..=105).await;
+    run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.account (name) VALUES ('Acme');
+              SET LOCAL crm.system_update = 'on';
+              INSERT INTO crm.subscription (account_id, currency, quantity, unit_price, period_total, start_date, changed_on, cancelled_on, version, billing_period, status, usage_period)
+              SELECT a.id, 'EUR', q, 10, 10 * q, d - 9, d + n, CASE WHEN q = 0 THEN d + n END, 3, 'Month', 'Active', what
+                FROM crm.account a, (SELECT crm.local_date(now()) AS d) t,
+                     (VALUES ('cancelled', 0, 5), ('grown', 9, 6), ('unknown', 4, 7), ('past', 8, -1)) AS x (what, q, n);
+              INSERT INTO crm.subscription_change (subscription_id, version, changed_on, quantity, unit_price, period_total, amount)
+              SELECT s.id, v, CASE v WHEN 1 THEN s.start_date WHEN 2 THEN crm.local_date(now()) ELSE s.changed_on END, v, v + 0.5, v * (v + 0.5) + 0.004, 0
+                FROM crm.subscription s, generate_series(1, 3) v WHERE s.usage_period <> 'unknown'; END $$").await;
+    run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.role (name) VALUES ('Prices'), ('No dates'); END $$").await;
+    run(&db, "INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+              SELECT r.id, 'crm.subscription'::regclass, f, false FROM crm.role r, unnest('{quantity,unit_price,start_date,end_date,cancelled_on,changed_on}'::text[]) f
+               WHERE r.name = 'Prices' OR (r.name = 'No dates' AND f <> 'changed_on')").await;
+    let untouched = "SELECT concat_ws('|', (SELECT string_agg(s::text, ',' ORDER BY id) FROM crm.subscription s), (SELECT count(*) FROM crm.flow_delivery),
+                                      (SELECT string_agg(q::text, ',' ORDER BY q::text) FROM crm.billing_queue q), (SELECT count(*) FROM crm.invoice))";
+    let before: String = sqlx::query_scalar(untouched).fetch_one(&db).await.unwrap();
+    migrate(&db, 106..=106).await;
+    assert_eq!(sqlx::query_scalar::<_, String>(untouched).fetch_one(&db).await.unwrap(), before);
+    let today: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', usage_period, quantity_today, unit_price_today, period_total_today) FROM crm.v_subscription ORDER BY usage_period")
+        .fetch_all(&db).await.unwrap();
+    assert_eq!(today, ["cancelled 2.00 2.500000 5.00", "grown 2.00 2.500000 5.00", "past 8.00 10.000000 80.00", "unknown 4.00 10.000000 40.00"]);
+    let shown = |role: &str| format!(
+        "SELECT coalesce(string_agg(column_name, ' ' ORDER BY column_name), '') FROM crm.field_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = '{role}' AND p.object_rel = 'crm.subscription'::regclass AND column_name LIKE '%_today' AND NOT can_edit");
+    for (role, fields) in [("Prices", "quantity_today unit_price_today"), ("No dates", ""), ("Standard User", "period_total_today quantity_today unit_price_today")] {
+        assert_eq!(sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(shown(role))).fetch_one(&db).await.unwrap(), fields, "{role}");
+    }
+    // Счета и квоты читают таблицу, где этих полей нет, и сами их не называют.
+    let readers: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM pg_attribute WHERE attrelid = 'crm.subscription'::regclass AND attname LIKE '%\\_today')
+              + (SELECT count(*) FROM pg_proc WHERE pronamespace = 'crm'::regnamespace AND prosrc ~ '(quantity|price|total)_today|v_subscription')")
+        .fetch_one(&db).await.unwrap();
+    assert_eq!(readers, 0);
 }
 
 /// Доля срока: целые периоды от даты начала и дни остатка, делённые на длину неполного периода.

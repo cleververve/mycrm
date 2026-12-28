@@ -1193,5 +1193,7 @@
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "відколи відкрито цю сторінку, увійшов інший користувач, тому більше нічого не надсилається: оновіть сторінку",
  "this invoice is marked Do Not Email": "цей рахунок позначено «Не надсилати поштою»",
  "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "значення after дано для списку, впорядкованого за «{was}», а не за «{sort}»: почніть знову з порожнім after",
- "after was given by an earlier version of the CRM: start again with an empty after": "значення after видане попередньою версією CRM: почніть знову з порожнім after"
+ "after was given by an earlier version of the CRM: start again with an empty after": "значення after видане попередньою версією CRM: почніть знову з порожнім after",
+ "ASOFTODAY needs one argument: a field": "ASOFTODAY приймає один аргумент — поле",
+ "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY працює лише з quantity, unit_price і period_total підписки"
 }

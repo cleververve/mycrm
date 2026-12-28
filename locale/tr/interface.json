@@ -2937,5 +2937,8 @@
  "{count, plural, one {# report} other {# reports}}": "{count, plural, one {# rapor} other {# rapor}}",
  "{count, plural, one {# running action plan} other {# running action plans}}": "{count, plural, one {# devam eden eylem planı} other {# devam eden eylem planı}}",
  "{count, plural, one {# translation} other {# translations}}": "{count, plural, one {# çeviri} other {# çeviri}}",
- "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# doğrulama kuralı} other {# doğrulama kuralı}}"
+ "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# doğrulama kuralı} other {# doğrulama kuralı}}",
+ "Quantity: {today} today, {later} from {date}.": "Miktar: bugün {today}, {date} tarihinden itibaren {later}.",
+ "Net price: {today} today, {later} from {date}.": "Net fiyat: bugün {today}, {date} tarihinden itibaren {later}.",
+ "Only for quantity, unit_price and period_total of a subscription: the value in effect today, without changes that start later. Empty if the subscription is not in effect.": "Yalnızca aboneliğin quantity, unit_price ve period_total alanları için: daha sonra başlayan değişiklikler olmadan bugün geçerli olan değer. Abonelik bugün geçerli değilse boştur."
 }

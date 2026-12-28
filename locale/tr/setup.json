@@ -429,5 +429,8 @@
  "Reason Not to Remind": "Hatırlatmama nedeni",
  "Reminded On": "Hatırlatma tarihi",
  "Do Not Email": "E-postayla gönderme",
- "In Effect Today": "Bugün geçerli"
+ "In Effect Today": "Bugün geçerli",
+ "Quantity Today": "Bugünkü Miktar",
+ "Net Price Today": "Bugünkü Net Fiyat",
+ "Total Per Period Today": "Bugünkü Dönem Toplamı"
 }

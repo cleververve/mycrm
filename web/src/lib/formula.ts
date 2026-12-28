@@ -64,6 +64,10 @@ export const FORMULA_FUNCTIONS: { group: string; items: { usage: string; hint: s
       { usage: 'DATE(year, month, day)', hint: t('A date from numbers.') },
       { usage: 'DATEVALUE(value)', hint: t('The day of a date and time, or a date from text such as "2026-12-31".') },
       { usage: 'ADDMONTHS(date, count)', hint: t('Moves the date by months.') },
+      {
+        usage: 'ASOFTODAY(field)',
+        hint: t('Only for quantity, unit_price and period_total of a subscription: the value in effect today, without changes that start later. Empty if the subscription is not in effect.'),
+      },
       { usage: 'YEAR(date)', hint: t('The year.') },
       { usage: 'MONTH(date)', hint: t('The month, 1 to 12.') },
       { usage: 'DAY(date)', hint: t('The day of the month.') },

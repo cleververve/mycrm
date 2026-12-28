@@ -1193,5 +1193,7 @@
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "od otwarcia tej strony zalogował się inny użytkownik, więc nic więcej nie zostanie wysłane: odśwież stronę",
  "this invoice is marked Do Not Email": "ta faktura jest oznaczona „Nie wysyłaj e-mailem”",
  "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "wartość after pochodzi z listy posortowanej według „{was}”, a nie „{sort}”: zacznij od nowa z pustym after",
- "after was given by an earlier version of the CRM: start again with an empty after": "wartość after pochodzi z wcześniejszej wersji CRM: zacznij od nowa z pustym after"
+ "after was given by an earlier version of the CRM: start again with an empty after": "wartość after pochodzi z wcześniejszej wersji CRM: zacznij od nowa z pustym after",
+ "ASOFTODAY needs one argument: a field": "ASOFTODAY wymaga jednego argumentu: pola",
+ "ASOFTODAY works only with quantity, unit_price and period_total of a subscription": "ASOFTODAY działa tylko z quantity, unit_price i period_total subskrypcji"
 }

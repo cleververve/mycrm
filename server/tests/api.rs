@@ -18458,6 +18458,111 @@ async fn a_subscription_is_renewed(db: PgPool) {
     u.refused("root", "POST", "subscriptions/quote", Some(early), "validation_failed").await;
 }
 
+/// Прошло `n` дней: подписки вместе с их историей сдвигаются в прошлое.
+async fn subscriptions_age(db: &PgPool, n: i32) {
+    let sql = format!(
+        "BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); SET LOCAL crm.system_update = 'on';
+         UPDATE crm.subscription SET start_date = start_date - {n}, end_date = end_date - {n}, changed_on = changed_on - {n}, cancelled_on = cancelled_on - {n};
+         UPDATE crm.subscription_change SET changed_on = changed_on - {n}; COMMIT"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(db).await.unwrap();
+}
+
+/// Подписка сегодня: «количество x цена = за период».
+async fn today_of(u: &Users, subscription: &str) -> String {
+    let s = u.ok("root", "GET", &format!("records/subscription/{subscription}"), None).await;
+    // Действует — значит, количество есть, и наоборот.
+    assert_eq!(s["is_in_effect"], json!(s["quantity_today"].as_f64().unwrap() > 0.0), "{s}");
+    format!("{} x {} = {}", s["quantity_today"], s["unit_price_today"], s["period_total_today"])
+}
+
+/// Приняли несколько изменений вперёд, два из них — с одного дня, а потом и отмену: каждое видно со своего дня.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_subscription_shows_what_is_in_effect_today(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let day = async |n: i32| json!(sql_text(&db, &format!("SELECT (crm.local_date(now()) + {n})::text")).await);
+    let id = sell(&u, &s.deal, json!({ "pricebook_entry_id": s.seat, "quantity": 9, "start_date": day(10).await, "term": 1 })).await;
+    assert_eq!(today_of(&u, &id).await, "0.0 x null = 0.0", "it has not started");
+    for (from, quantity) in [(40, 12), (70, 3), (70, 20)] {
+        let (quote, line) = about(&u, &id, "change", day(from).await).await;
+        accept_with(&u, &quote, json!([{ "id": line["id"], "quantity": quantity }])).await;
+        assert_eq!(today_of(&u, &id).await, "0.0 x null = 0.0");
+    }
+    let (quote, _) = about(&u, &id, "cancel", day(100).await).await;
+    accept_with(&u, &quote, json!([])).await;
+    assert_eq!(state(&u, &id).await, "Cancelled 0.0 x 700.0 v5");
+
+    let mut passed = 0;
+    for (days, expected) in [
+        (9, "0.0 x null = 0.0"),
+        (10, "9.0 x 900.0 = 8100.0"),
+        (39, "9.0 x 900.0 = 8100.0"),
+        (40, "12.0 x 800.0 = 9600.0"),
+        (69, "12.0 x 800.0 = 9600.0"),
+        // Из двух изменений одного дня верно последнее.
+        (70, "20.0 x 700.0 = 14000.0"),
+        (99, "20.0 x 700.0 = 14000.0"),
+        (100, "0.0 x null = 0.0"),
+    ] {
+        subscriptions_age(&db, days - passed).await;
+        passed = days;
+        assert_eq!(today_of(&u, &id).await, expected, "day {days}");
+        // Отбор видит то же самое.
+        let quantity = expected.split(' ').next().unwrap();
+        let filter = json!({ "conditions": [{ "field": "quantity_today", "op": "eq", "value": quantity.parse::<f64>().unwrap() }] }).to_string();
+        let list = u.ok("root", "GET", &format!("records/subscription?sort=-period_total_today&filter={}", percent_encode(&filter)), None).await;
+        assert_eq!(list["total"], 1, "day {days}");
+    }
+    assert_eq!(state(&u, &id).await, "Cancelled 0.0 x 700.0 v5", "the last accepted one is as it was");
+}
+
+/// Прежняя подписка кончилась — продление началось; бессрочная меняется в свой день, а смена одних условий расхода
+/// количества не трогает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn renewed_endless_and_metered_subscriptions_are_right_today(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let day = async |n: i32| json!(sql_text(&db, &format!("SELECT (crm.local_date(now()) + {n})::text")).await);
+    let sold_to = json!({ "pricebook_entry_id": s.seat, "quantity": 2, "start_date": day(-10).await, "end_date": day(5).await });
+    let old = sell(&u, &s.deal, sold_to).await;
+    let (quote, line) = about(&u, &old, "renew", Value::Null).await;
+    accept_with(&u, &quote, json!([{ "id": line["id"], "quantity": 5 }])).await;
+    let new = subscription_with(&u, "renewed_from_id", &json!(old)).await["id"].as_str().unwrap().to_string();
+
+    let endless = priced_as(&u, &s, "Line", json!({ "selling_model": "Evergreen", "billing_period": "Month", "unit_price": 30 })).await;
+    let endless = sell(&u, &s.deal, json!({ "pricebook_entry_id": endless, "quantity": 1, "start_date": day(-10).await })).await;
+    let (quote, line) = about(&u, &endless, "change", day(3).await).await;
+    accept_with(&u, &quote, json!([{ "id": line["id"], "quantity": 4, "discount_percent": 50 }])).await;
+    // Свои формулы поверх — и у самой подписки, и по ссылке на неё.
+    for (object, id, expression, now) in [
+        ("subscription", endless.as_str(), "quantity_today + ASOFTODAY(quantity) + quantity", 6.0),
+        ("quote_line", line["id"].as_str().unwrap(), "subscription_id.quantity_today", 1.0),
+    ] {
+        let field = json!({ "name": "seats_now", "label": "Seats Now", "type": "formula", "scale": 0, "formula": { "expression": expression, "result": "decimal" } });
+        u.ok("root", "POST", &format!("objects/{object}/fields"), Some(field)).await;
+        assert_eq!(u.ok("root", "GET", &format!("records/{object}/{id}"), None).await["seats_now"], now, "{expression}");
+    }
+
+    let calls = usage_type(&u, "API calls", json!({})).await;
+    let terms = json!({ "selling_model": "Evergreen", "billing_period": "Month", "unit_price": 10, "included_usage": 100, "usage_price": 1 });
+    let metered = measured(&u, &s, "Metered", &calls, terms).await;
+    let metered = sold(&u, &s, json!({ "pricebook_entry_id": metered, "quantity": 3, "start_date": day(-10).await })).await;
+    let (quote, line) = about(&u, &metered, "change", day(3).await).await;
+    accept_with(&u, &quote, json!([{ "id": line["id"], "included_usage": 999 }])).await;
+    assert_eq!(state(&u, &metered).await, "Active 3.0 x 10.0 v2");
+
+    let all = async || [today_of(&u, &old).await, today_of(&u, &new).await, today_of(&u, &endless).await, today_of(&u, &metered).await];
+    let (none, two, five) = ("0.0 x null = 0.0", "2.0 x 1000.0 = 2000.0", "5.0 x 900.0 = 4500.0");
+    assert_eq!(all().await, [two, none, "1.0 x 30.0 = 30.0", "3.0 x 10.0 = 30.0"]);
+    subscriptions_age(&db, 3).await;
+    assert_eq!(all().await, [two, none, "4.0 x 15.0 = 60.0", "3.0 x 10.0 = 30.0"]);
+    subscriptions_age(&db, 2).await;
+    assert_eq!(all().await[..2], [two, none], "the last day of the old one");
+    subscriptions_age(&db, 1).await;
+    assert_eq!(all().await, [none, five, "4.0 x 15.0 = 60.0", "3.0 x 10.0 = 30.0"]);
+}
+
 /// Нестандартная логика — процедурой и правилом: новая цена только добавленным местам, продление — от прежней цены.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_procedure_changes_the_subscription_logic(db: PgPool) {
