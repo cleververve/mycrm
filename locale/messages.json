@@ -431,7 +431,6 @@
 "field \"{field}\" not found",
 "field \"{key}\" is read-only",
 "field \"{key}\" is read-only{place}",
-"field \"{label}\" cannot be deleted: {1}",
 "field \"{name}\" is on the card already",
 "field \"{name}\" is read-only",
 "field \"{name}\" is read-only: show the message at a field users can change",

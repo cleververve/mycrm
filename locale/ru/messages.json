@@ -885,7 +885,6 @@
  "this field is not a formula": "это поле не формула",
  "decimal places must be from 0 to 18": "число знаков после запятой — от 0 до 18",
  "only a number has decimal places": "знаки после запятой есть только у чисел",
- "field \"{label}\" cannot be deleted: {1}": "поле «{label}» удалить нельзя: {1}",
  "the probability of \"{1}\" must be between 0 and 100": "вероятность для «{1}» должна быть от 0 до 100",
  "\"{category}\" is not a forecast category of an open stage: use {1}": "«{category}» — не категория прогноза для открытой стадии: используйте {1}",
  "picklist value cannot be empty": "значение списка не может быть пустым",

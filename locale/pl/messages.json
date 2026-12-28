@@ -885,7 +885,6 @@
  "this field is not a formula": "to pole nie jest formułą",
  "decimal places must be from 0 to 18": "miejsc po przecinku musi być od 0 do 18",
  "only a number has decimal places": "miejsca po przecinku ma tylko liczba",
- "field \"{label}\" cannot be deleted: {1}": "nie można usunąć pola „{label}”: {1}",
  "the probability of \"{1}\" must be between 0 and 100": "prawdopodobieństwo „{1}” musi być od 0 do 100",
  "\"{category}\" is not a forecast category of an open stage: use {1}": "„{category}” nie jest kategorią prognozy otwartego etapu: użyj {1}",
  "picklist value cannot be empty": "wartość listy wyboru nie może być pusta",

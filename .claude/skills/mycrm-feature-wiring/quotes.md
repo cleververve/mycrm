@@ -14,7 +14,7 @@
   даты после любой правки выравнивает `crm.settle_bundles` (мимо триггеров) — оба из `after_write::recalculate`, до `quotes::settle`.
   Место в бандле проверяет `crm.settle_component`, полноту состава — `crm.bundle_problem`. Копию или квоту из готовых строк
   пишут `bundles::save_tree` с `Expand::Nothing`: иначе состав добавится второй раз. Последняя версия
-  `crm.product_attributes` — в 0051, `crm.tg_before_delete` — в 0072, остальных — ниже. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
+  `crm.product_attributes` — в 0051, остальных — ниже. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
 - PDF квоты и счёта (`docs/quote-pdf.md`): данные собирает `quote_templates::document` или `billing::document` — только видимое пользователю, числа
   текстом; вёрстка — `print::print`, отдельный процесс того же бинарника (`render-pdf`), поэтому в тестах
   `AppState.printer` — `CARGO_BIN_EXE_mycrm-server`. Что попало в документ, тест читает шаблоном `SPILL` (`#panic`), а не из PDF.

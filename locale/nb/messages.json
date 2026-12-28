@@ -885,7 +885,6 @@
  "this field is not a formula": "dette feltet er ikke en formel",
  "decimal places must be from 0 to 18": "antall desimaler må være fra 0 til 18",
  "only a number has decimal places": "bare et tall har desimaler",
- "field \"{label}\" cannot be deleted: {1}": "feltet «{label}» kan ikke slettes: {1}",
  "the probability of \"{1}\" must be between 0 and 100": "sannsynligheten for «{1}» må være mellom 0 og 100",
  "\"{category}\" is not a forecast category of an open stage: use {1}": "«{category}» er ikke en prognosekategori for en åpen fase: bruk {1}",
  "picklist value cannot be empty": "en verdi i valglisten kan ikke være tom",

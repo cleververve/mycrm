@@ -27196,7 +27196,7 @@ async fn setup_keeps_the_names_and_translates_the_messages(db: PgPool) {
     let said = |text: &str, own: &str| translated("message", "", text, own);
     translate(&u, json!([
         translated("object", "account", "label", "Kliento"),
-        said("field \"{label}\" cannot be deleted: {1}", "ne eblas forigi la kampon «{label}»: {1}"),
+        said("field \"{1}\" cannot be deleted: {2}", "ne eblas forigi la kampon «{1}»: {2}"),
         said("validation rule \"{1}\" of {2} uses it", "ĝin uzas la regulo «{1}» de {2}"),
         said("report \"{1}\" uses it", "ĝin uzas la raporto «{1}»"),
         said("line {line}: {1}", "linio {line}: {1}"),

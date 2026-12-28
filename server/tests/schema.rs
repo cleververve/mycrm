@@ -60,6 +60,64 @@ sql_tests!(
     user_role_test,
 );
 
+/// Что держит поле и что стирается вместе с записью — реестры (0104). Новая миграция добавляет функцию и строку, а не переопределяет
+/// `field_blockers` и `tg_before_delete`: копия их прежнего тела потеряла бы чужое.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn blockers_and_purge_steps_are_added_to_their_registries(db: PgPool) {
+    for (function, last) in [("field_blockers", 95), ("tg_before_delete", 88)] {
+        let call = format!("FUNCTION crm.{function}(");
+        // Не вызов в `CREATE TRIGGER`, а определение: за скобками — `RETURNS`.
+        let defines = |sql: &str| sql.split(&call).skip(1).any(|rest| rest.split(')').nth(1).is_some_and(|end| end.trim_start().starts_with("RETURNS")));
+        let versions: Vec<i64> = mycrm_server::MIGRATOR.iter().filter(|m| defines(m.sql.as_str())).map(|m| m.version).collect();
+        assert_eq!(versions[versions.len() - 2..], [last, 104], "crm.{function} is a registry: add a function and a row, not a new body");
+    }
+    // Написанное и не внесённое в реестр не работало бы.
+    let forgotten: Vec<String> = sqlx::query_scalar(
+        "SELECT p.oid::regprocedure::text FROM pg_proc p
+          WHERE p.pronamespace = 'crm'::regnamespace
+            AND (p.proname LIKE 'field_used_by_%' AND p.oid NOT IN (SELECT source FROM crm.field_blocker_source)
+              OR p.proname LIKE 'purge_%' AND p.proname <> 'purge_record' AND p.oid NOT IN (SELECT step FROM crm.purge_step))",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(forgotten, Vec::<String>::new());
+
+    // Добавленное — после прежнего, и отказывает им сама база.
+    sqlx::raw_sql(
+        "SELECT set_config('crm.user_id', crm.system_user_id(), false);
+         SELECT crm.add_field('crm.account', 'tier', 'text', 'Tier', p_custom => true);
+         INSERT INTO crm.report (label, object_rel, definition)
+         VALUES ('Tiers', 'crm.account', '{\"filter\": {\"conditions\": [{\"field\": \"tier\", \"op\": \"empty\"}, {\"field\": \"phone\", \"op\": \"empty\"}]}}');
+         CREATE FUNCTION crm.field_used_by_test(regclass, text) RETURNS text[] LANGUAGE sql AS $$ SELECT ARRAY['a test uses it'] $$;
+         INSERT INTO crm.field_blocker_source VALUES ('test', 200, 'crm.field_used_by_test(regclass, text)');
+         CREATE TABLE crm.test_purged (id text);
+         CREATE FUNCTION crm.purge_test(p_id text) RETURNS void LANGUAGE sql AS $$ INSERT INTO crm.test_purged VALUES (p_id) $$;
+         INSERT INTO crm.purge_step VALUES ('test', 200, 'crm.purge_test(text)');",
+    )
+    .execute(&mut *db.acquire().await.unwrap())
+    .await
+    .unwrap();
+    let blockers: Vec<String> = sqlx::query_scalar("SELECT crm.field_blockers('crm.account', 'tier')").fetch_one(&db).await.unwrap();
+    assert_eq!(blockers, ["report \"Tiers\" uses it", "a test uses it"]);
+    let refused = sqlx::query("SELECT crm.drop_field('crm.account', 'tier')").execute(&db).await.unwrap_err().to_string();
+    assert!(refused.contains("field \"Tier\" cannot be deleted: report \"Tiers\" uses it; a test uses it"), "{refused}");
+    let standard: Vec<String> = sqlx::query_scalar("SELECT crm.field_blockers('crm.account', 'phone')").fetch_one(&db).await.unwrap();
+    assert_eq!(standard, ["it is a standard field", "report \"Tiers\" uses it"]);
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(
+        "SELECT set_config('crm.user_id', crm.system_user_id(), true);
+         INSERT INTO crm.account (name) VALUES ('Gone');
+         SELECT crm.delete_record(id), crm.purge_record(id) FROM crm.account WHERE name = 'Gone';",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let purged: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.test_purged").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(purged, 1);
+}
+
 /// Миграции `versions` по порядку, каждая — своей транзакцией, как у сервера.
 async fn migrate(db: &PgPool, versions: std::ops::RangeInclusive<i64>) {
     for m in mycrm_server::MIGRATOR.iter().filter(|m| versions.contains(&m.version)) {

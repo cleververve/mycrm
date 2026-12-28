@@ -885,7 +885,6 @@
  "this field is not a formula": "це поле не є формулою",
  "decimal places must be from 0 to 18": "знаків після коми має бути від 0 до 18",
  "only a number has decimal places": "знаки після коми є лише в числа",
- "field \"{label}\" cannot be deleted: {1}": "поле «{label}» не можна видалити: {1}",
  "the probability of \"{1}\" must be between 0 and 100": "імовірність для «{1}» має бути від 0 до 100",
  "\"{category}\" is not a forecast category of an open stage: use {1}": "«{category}» не є категорією прогнозу відкритого етапу: використайте {1}",
  "picklist value cannot be empty": "значення списку вибору не може бути порожнім",

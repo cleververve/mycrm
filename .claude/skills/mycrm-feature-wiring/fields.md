@@ -12,24 +12,26 @@
   `every_standard_decimal_is_known_to_be_money_or_not`.
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `drop_field`, `alter_field`,
-  `refresh_object_view` — 0039, `field_usage` — 0085, `set_sharing` — 0060, `field_blockers`, `tg_before_delete` — 0088, `object_usage` — 0102, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
+  `refresh_object_view` — 0039, `field_usage` — 0085, `set_sharing` — 0060, `object_usage` — 0102, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
   сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
   взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,
   `share_recipients`, `field_is_open` — 0038, `page_condition_fields`, `block_without_list`, `tg_relationship_leave_layout` — 0062, `register_object` — 0096 (ставит на новую таблицу и индексы поиска и порядка по названию),
   `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —
   `crm.page_lists_full`, те же числа, что `MAX_RELATED_LISTS`/`MAX_TABS` в `layouts.rs`).
+- `field_blockers` и `tg_before_delete` не переопределять (MC-91, 0104; за этим следит тест схемы): это обход реестров
+  `crm.field_blocker_source` и `crm.purge_step`. Новая миграция пишет функцию `crm.field_used_by_<задача>(regclass, text) → text[]` или
+  `crm.purge_<задача>(text)` и строку в реестр; место — `position`, шаг 10.
 - Таблица, ссылающаяся на запись ЛЮБОГО объекта (образцы `field_history` 0023, `record_share` 0030): `record_id
   crm.record_id` без FK (id уникален между объектами, префикс объекта — первые 3 символа), `object_rel regclass`
   → `crm.object_type (rel) ON DELETE CASCADE` (уходит с объектом), чистка при окончательном удалении записи —
-  строкой в новой версии `crm.tg_before_delete`. Побочный эффект смены значения поля мимо API (образец — смена
+  функцией в реестре `crm.purge_step`. Побочный эффект смены значения поля мимо API (образец — смена
   владельца стирает перечень, 0030) — триггер `AFTER UPDATE … FOR EACH ROW WHEN (OLD.<колонка> IS DISTINCT FROM NEW.<колонка>)` — без `OF <колонка>`:
   с `OF` он не сработает, когда значение подменил BEFORE-триггер базы, а колонки в `SET` нет, — на
   таблице объекта; ставить его по появлению поля в `crm.field` (триггер на `crm.field`), а не в одной из
   функций-создателей: путей появления поля несколько. Такой триггер держит колонку — снять его в `crm.drop_field`.
-- MC-41 (0060): последняя версия `set_sharing`, у `field_blockers` — 0088; в `field_blockers` вошли и запреты CPQ
-  (0052, MC-36). Миграция, которая снова меняет эти функции, — с номером больше 0088 (`field_blockers`) и 0060 (`set_sharing`): 0053–0059 на базе, где 0060 уже стоит,
-  применится после неё и сотрёт её запреты, а на новой базе — наоборот.
+- MC-41 (0060): последняя версия `set_sharing`. Миграция, которая снова меняет эту функцию, — с номером больше 0060: 0053–0059 на базе, где 0060 уже стоит,
+  применится после неё и сотрёт её правку, а на новой базе — наоборот.
 - Доступ к записям — только `Access::condition` / `row_condition` (`access.rs`): списки, карточка, `/api/names`, колонки связанных
   записей, поиск, история, корзина, проверка ссылок, импорт. Своих проверок `owner_id = current_user` не писать —
   их не увидит иерархия руководителей (MC-8, `docs/role-hierarchy.md`).
@@ -57,8 +59,7 @@
   (`server/src/apps.rs`) и `APP_PAGES` (`web/src/lib/apps.ts`), вкладку готовому приложению — миграцией (`crm.app.tabs`), если
   администратор её не переставил сам; без этого — только «All items».
 - Новая таблица, которая упоминает поля (условия, место показа), — блокировать удаление поля:
-  `CREATE OR REPLACE FUNCTION crm.field_blockers` в новой миграции, тело — копия ПОСЛЕДНЕЙ версии
-  (`grep -n "FUNCTION crm.field_blockers" migrations/*.sql`, сейчас 0088) плюс своё условие через
+  своя функция и строка в `crm.field_blocker_source` (выше), условие — через
   `crm.field_paths` / `crm.path_matches` (они покрывают своё поле, путь через ссылку и поле чужого объекта).
 - Таблица с `object_rel … REFERENCES crm.object_type (rel) ON DELETE CASCADE` уходит вместе с объектом. То, что в ней создаёт человек, —
   счётом в `crm.object_usage` и строкой в `objectRemovalEffects` (`web/src/lib/schema.ts`): без этого падает `schema_changes_test`.

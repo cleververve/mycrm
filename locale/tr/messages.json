@@ -885,7 +885,6 @@
  "this field is not a formula": "bu alan formül değil",
  "decimal places must be from 0 to 18": "ondalık basamak sayısı 0 ile 18 arasında olmalı",
  "only a number has decimal places": "yalnızca sayıların ondalık basamağı olur",
- "field \"{label}\" cannot be deleted: {1}": "\"{label}\" alanı silinemez: {1}",
  "the probability of \"{1}\" must be between 0 and 100": "\"{1}\" olasılığı 0 ile 100 arasında olmalı",
  "\"{category}\" is not a forecast category of an open stage: use {1}": "\"{category}\" açık bir aşamanın tahmin kategorisi değil: {1} kullanın",
  "picklist value cannot be empty": "seçim listesi değeri boş olamaz",

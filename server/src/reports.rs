@@ -934,8 +934,3 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
-
-/// Общие отчёты, которые называют поле: пока они есть, его не удалить.
-pub async fn users_of(conn: &mut PgConnection, table: &str, field: &str) -> Result<Vec<String>, ApiError> {
-    Ok(sqlx::query_scalar("SELECT crm.reports_with_field($1::regclass, $2)").bind(table).bind(field).fetch_one(conn).await?)
-}

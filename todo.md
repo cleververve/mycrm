@@ -980,6 +980,9 @@ master-detail, сводные поля, стандартные объекты п
   Прежний и новый путь сверены на случайных пачках: ответы и база одинаковы.
 - [x] Что сервер делает после записи (планы, бандлы, правила состава, цены, принятие, согласование), — одна последовательность в
   `after_write.rs` на сохранение, удаление и возврат из корзины. О каждом событии действие отвечает явно; забытое не компилируется.
+- [x] Что держит поле и что стирается вместе с записью, — реестры (миграция 0104): задача добавляет функцию и строку, а не копирует
+  чужое тело; прямое переопределение роняет тест. `crm.drop_field` теперь сама знает об отчётах. Окончательное удаление записи — 0,28 мс
+  вместо 0,23 (задача), 0,46 вместо 0,39 (лид).
 - [ ] По запросу на запись остались: приведение к типам того, что поставил триггер, ссылки, которые поставил флоу до сохранения,
   количество и атрибуты строк квоты, проверка роли при её удалении.
 
@@ -1492,7 +1495,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add a read-only currency to the opportunity from its price book or primary quote, then group totals by it or at least flag a mixed total.
 - Effort: M
 
-### [R20261224-44] Turn `crm.field_blockers` and `crm.tg_before_delete` into registries
+### [R20261224-44] Turn `crm.field_blockers` and `crm.tg_before_delete` into registries [RESOLVED as of 2026-12-28]
+- Status: done, MC-91: `crm.field_blocker_source`, `crm.purge_step` (migration 0104); before it the two functions had 10 definitions each
 - Severity: P3
 - Area: architecture
 - Location: migrations: `field_blockers` in 0017, 0022, 0039, 0042, 0043, 0047, 0052, 0060; `tg_before_delete` in 0001 … 0072; server/src/meta.rs:869-893
