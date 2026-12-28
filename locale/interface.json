@@ -336,6 +336,7 @@
  "Cancellation",
  "Cancelled by a credit note",
  "Cancelled by credit note <link>{number}</link>",
+ "Cancelled from {date}",
  "Cancels another invoice",
  "Cancels invoice <link>{number}</link>",
  "Cannot be changed.",

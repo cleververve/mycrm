@@ -2985,5 +2985,6 @@
  "Answers": "Svarer",
  "Finish the call before signing out.": "Avslutt samtalen før du logger ut.",
  "The call is not saved yet. Finish with it in the Phone panel, then sign out.": "Samtalen er ikke lagret ennå. Gjør den ferdig i panelet «Telefon», og logg deretter ut.",
- "Could not close a call that was left open: {reason}": "Kunne ikke lukke en samtale som ble stående åpen: {reason}"
+ "Could not close a call that was left open: {reason}": "Kunne ikke lukke en samtale som ble stående åpen: {reason}",
+ "Cancelled from {date}": "Sagt opp fra {date}"
 }

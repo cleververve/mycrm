@@ -2985,5 +2985,6 @@
  "Answers": "Svarer",
  "Finish the call before signing out.": "Afslut opkaldet, før du logger ud.",
  "The call is not saved yet. Finish with it in the Phone panel, then sign out.": "Opkaldet er ikke gemt endnu. Gør det færdigt i panelet »Telefon«, og log derefter ud.",
- "Could not close a call that was left open: {reason}": "Kunne ikke lukke et opkald, der stod åbent: {reason}"
+ "Could not close a call that was left open: {reason}": "Kunne ikke lukke et opkald, der stod åbent: {reason}",
+ "Cancelled from {date}": "Opsagt fra {date}"
 }

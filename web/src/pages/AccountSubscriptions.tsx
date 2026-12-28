@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
-import { api, type ListFilter } from '../api';
+import { ApiError, api, type ListFilter, type RecordData } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
@@ -13,18 +13,33 @@ import {
   ACTIONS,
   SUBSCRIPTION_OBJECT,
   hasEnded,
+  isCancelled,
   today,
   todayText,
   unavailable,
   type SubscriptionAction,
 } from '../lib/subscriptions';
 import { formatDate } from '../lib/fields';
+import { shiftDay } from '../lib/recycleBin';
 
 /** Подписок на экране не больше. */
 const LIMIT = 200;
 
 /** В строке — последнее принятое, а под ним сегодняшнее, если изменение ещё не вступило. */
 const Today = ({ text }: { text: string | null }) => (text === null ? null : <div className="hint">{text}</div>);
+
+/** Поле условия скрыто от пользователя — сервер его не знает; прочие отказы остаются отказами. */
+const unlessHidden = (e: unknown) => {
+  if (e instanceof ApiError && e.status === 400) return { records: [], total: 0 };
+  throw e;
+};
+
+/** Последний день: у отменённой вперёд он раньше конца срока. */
+const lastDay = (row: RecordData): string => {
+  if (typeof row.cancelled_on === 'string') return formatDate(shiftDay(row.cancelled_on, -1));
+  if (row.end_date) return formatDate(row.end_date);
+  return row.selling_model === 'Evergreen' ? t('until cancelled') : '';
+};
 
 /** Действующие подписки клиента: отмеченные меняет, продлевает или отменяет новая квота. */
 export function AccountSubscriptions() {
@@ -40,11 +55,14 @@ export function AccountSubscriptions() {
       const active = { field: 'status', op: 'eq', value: 'Active' } as const;
       const read = (filter: ListFilter) =>
         api.listRecords(SUBSCRIPTION_OBJECT, { filter, sort: '-created_date', limit: LIMIT }, signal);
-      const [account, found, renewals] = await Promise.all([
+      const day = today();
+      const [account, found, renewals, leaving] = await Promise.all([
         api.getRecord(ACCOUNT_OBJECT, id, signal),
         read(own(active)),
-        // Поле скрыто от пользователя — о продлении скажет сервер.
-        read(own({ field: 'renewed_from_id', op: 'not_empty' })).catch(() => ({ records: [] })),
+        // Без этого поля о продлении скажет сервер.
+        read(own({ field: 'renewed_from_id', op: 'not_empty' })).catch(unlessHidden),
+        // Отменены вперёд: до своего дня ещё действуют.
+        read(own({ field: 'status', op: 'eq', value: 'Cancelled' }, { field: 'cancelled_on', op: 'gt', value: day })).catch(unlessHidden),
       ]);
       const renewed = new Set(renewals.records.map((r) => String(r.renewed_from_id)));
       // По ссылке с карточки приходят и за той, что в список не поместилась.
@@ -53,10 +71,11 @@ export function AccountSubscriptions() {
         found.total > found.records.length
           ? (await Promise.all(missing.map((one) => read(own(active, { field: 'id', op: 'eq', value: one }))))).flatMap((r) => r.records)
           : [];
-      const day = today();
       // С закончившейся и уже продлённой делать нечего.
       const rows = [...extra, ...found.records].filter((r) => !(hasEnded(r, day) && renewed.has(r.id)));
-      const list = { rows, shown: found.records.length, total: found.total };
+      // Отменённая с первого же дня не начнётся.
+      rows.push(...leaving.records.filter((r) => !(r.start_date && r.cancelled_on) || String(r.start_date) < String(r.cancelled_on)));
+      const list = { rows, shown: found.records.length + leaving.records.length, total: found.total + leaving.total };
       const products = [...new Set(rows.flatMap((r) => (r.product_id ? [String(r.product_id)] : [])))];
       const names = products.length > 0 ? await api.names(products, signal) : {};
       return { account, list, names, renewed, day };
@@ -179,7 +198,7 @@ export function AccountSubscriptions() {
                       <Today text={todayText(row, 'unit_price', (value) => money(value, row.currency))} />
                     </td>
                     <td>{formatDate(row.start_date)}</td>
-                    <td>{row.end_date ? formatDate(row.end_date) : row.selling_model === 'Evergreen' ? t('until cancelled') : ''}</td>
+                    <td>{lastDay(row)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -190,47 +209,49 @@ export function AccountSubscriptions() {
               </p>
             )}
           </section>
-          <section className="card">
-            <h2>{t('Make a quote for the chosen ones')}</h2>
-            <div className="fields">
-              <div className="field">
-                <label htmlFor="subscription-kind">{t('What to do')}</label>
-                <select id="subscription-kind" value={kind} disabled={busy} onChange={(e) => setKind(e.target.value as SubscriptionAction)}>
-                  {ACTIONS.map((action) => (
-                    <option key={action.value} value={action.value}>
-                      {action.label}
-                    </option>
-                  ))}
-                </select>
-                <div className="hint">{ACTIONS.find((a) => a.value === kind)?.hint}</div>
+          {list.rows.some((row) => !isCancelled(row)) && (
+            <section className="card">
+              <h2>{t('Make a quote for the chosen ones')}</h2>
+              <div className="fields">
+                <div className="field">
+                  <label htmlFor="subscription-kind">{t('What to do')}</label>
+                  <select id="subscription-kind" value={kind} disabled={busy} onChange={(e) => setKind(e.target.value as SubscriptionAction)}>
+                    {ACTIONS.map((action) => (
+                      <option key={action.value} value={action.value}>
+                        {action.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="hint">{ACTIONS.find((a) => a.value === kind)?.hint}</div>
+                </div>
+                <div className="field">
+                  <label htmlFor="subscription-start">{t('First day')}</label>
+                  <input id="subscription-start" type="date" value={start} disabled={busy} onChange={(e) => setStart(e.target.value)} />
+                  <div className="hint">{ACTIONS.find((a) => a.value === kind)?.start}</div>
+                </div>
+                <div className="field">
+                  <label htmlFor="subscription-deal">{t('Opportunity')}</label>
+                  <LookupInput
+                    id="subscription-deal"
+                    object="opportunity"
+                    value={deal.id}
+                    displayName={deal.name || undefined}
+                    fieldLabel={t('Opportunity')}
+                    invalid={false}
+                    filter={{ conditions: [{ field: 'account_id', op: 'eq', value: id }] }}
+                    onChange={(chosenId, name) => setDeal({ id: chosenId, name })}
+                    onTyped={setTypedDeal}
+                  />
+                  <div className="hint">{t('Empty: a new one is created.')}</div>
+                </div>
               </div>
-              <div className="field">
-                <label htmlFor="subscription-start">{t('First day')}</label>
-                <input id="subscription-start" type="date" value={start} disabled={busy} onChange={(e) => setStart(e.target.value)} />
-                <div className="hint">{ACTIONS.find((a) => a.value === kind)?.start}</div>
+              <div className="form-actions">
+                <button type="submit" className="primary" disabled={busy || picked.length === 0}>
+                  {busy ? t('Creating…') : t('Create the quote ({count})', { count: picked.length })}
+                </button>
               </div>
-              <div className="field">
-                <label htmlFor="subscription-deal">{t('Opportunity')}</label>
-                <LookupInput
-                  id="subscription-deal"
-                  object="opportunity"
-                  value={deal.id}
-                  displayName={deal.name || undefined}
-                  fieldLabel={t('Opportunity')}
-                  invalid={false}
-                  filter={{ conditions: [{ field: 'account_id', op: 'eq', value: id }] }}
-                  onChange={(chosenId, name) => setDeal({ id: chosenId, name })}
-                  onTyped={setTypedDeal}
-                />
-                <div className="hint">{t('Empty: a new one is created.')}</div>
-              </div>
-            </div>
-            <div className="form-actions">
-              <button type="submit" className="primary" disabled={busy || picked.length === 0}>
-                {busy ? t('Creating…') : t('Create the quote ({count})', { count: picked.length })}
-              </button>
-            </div>
-          </section>
+            </section>
+          )}
         </form>
       )}
     </div>

@@ -2985,5 +2985,6 @@
  "Answers": "Відповідає",
  "Finish the call before signing out.": "Спершу завершіть дзвінок, а потім виходьте.",
  "The call is not saved yet. Finish with it in the Phone panel, then sign out.": "Дзвінок ще не збережено. Завершіть роботу з ним на панелі «Телефон», а потім виходьте.",
- "Could not close a call that was left open: {reason}": "Не вдалося закрити дзвінок, який лишився відкритим: {reason}"
+ "Could not close a call that was left open: {reason}": "Не вдалося закрити дзвінок, який лишився відкритим: {reason}",
+ "Cancelled from {date}": "Скасовано з {date}"
 }

@@ -40,6 +40,9 @@ export function today(now = new Date()): string {
 
 export const hasEnded = (row: RecordData, day: string): boolean => typeof row.end_date === 'string' && row.end_date < day;
 
+/** Отменена, пусть и вперёд: ни менять, ни продлевать, ни отменять её больше нельзя. */
+export const isCancelled = (row: RecordData): boolean => row.status === 'Cancelled';
+
 /** Больше смен строка не перечисляет, а только считает. */
 const LISTED = 3;
 
@@ -113,6 +116,7 @@ export function todayText(row: RecordData, field: 'quantity' | 'unit_price', sho
 
 /** Почему подписку не выбрать для этого действия; `null` — можно. Сервер отказал бы всей квоте. */
 export function unavailable(row: RecordData, action: SubscriptionAction, renewed: ReadonlySet<string>, day: string): string | null {
+  if (isCancelled(row)) return t('Cancelled from {date}', { date: formatDate(row.cancelled_on) });
   if (action !== 'renew') return hasEnded(row, day) ? t('Ended: renew it instead') : null;
   if (row.selling_model === 'Evergreen') return t('Has no end and needs no renewal');
   return renewed.has(row.id) ? t('Already renewed') : null;

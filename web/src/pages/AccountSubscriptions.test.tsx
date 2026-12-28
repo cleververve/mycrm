@@ -18,11 +18,12 @@ vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof i
 
 const row = (id: string, extra = {}) => ({ id, name: `SUB-${id}`, product_id: 'P1', quantity: 9, unit_price: 900, currency: 'EUR', billing_period: 'Year', selling_model: 'Term', start_date: '2027-01-01', end_date: '2099-12-31', ...extra });
 
-/** Действующие подписки и те, что продлевают другую. */
-function list(rows: unknown[], renewals: unknown[] = [], total = rows.length) {
+/** Действующие подписки, те, что продлевают другую, и отменённые вперёд. */
+function list(rows: unknown[], renewals: unknown[] = [], total = rows.length, leaving: unknown[] = []) {
   mocks.listRecords.mockImplementation(async (_: string, query: ListQuery) => {
     const fields = query.filter!.conditions.map((c) => c.field);
     if (fields.includes('renewed_from_id')) return { records: renewals, total: renewals.length };
+    if (fields.includes('cancelled_on')) return { records: leaving, total: leaving.length };
     // `in` сервер для Id не знает.
     const one = query.filter!.conditions.find((c) => c.field === 'id' && c.op === 'eq');
     if (one) return { records: [row(String(one.value))], total: 1 };
@@ -107,6 +108,54 @@ describe('subscriptions of an account', () => {
     expect((screen.getByLabelText('Choose SUB-old') as HTMLInputElement).checked).toBe(true);
     expect(screen.queryByText('SUB-3')).toBeNull();
     screen.getByText('Showing the latest 2 of 300.');
+  });
+
+  it('shows the cancelled one until its day and offers nothing to do with it', async () => {
+    const gone = (id: string, extra = {}) => row(id, { status: 'Cancelled', cancelled_on: '2099-06-01', quantity: 0, quantity_today: 9, ...extra });
+    list([row('1')], [], 1, [gone('2'), gone('3', { start_date: '2099-06-01' }), gone('4', { selling_model: 'Evergreen', end_date: null })]);
+    open();
+    await screen.findByText('SUB-2');
+    const asked = mocks.listRecords.mock.calls.map((call) => (call[1] as ListQuery).filter!.conditions).find((all) => all.some((c) => c.field === 'cancelled_on'));
+    expect(asked).toEqual([
+      { field: 'account_id', op: 'eq', value: 'A1' },
+      { field: 'status', op: 'eq', value: 'Cancelled' },
+      { field: 'cancelled_on', op: 'gt', value: today() },
+    ]);
+    const cells = [...screen.getByText('SUB-2').closest('tr')!.cells].map((cell) => cell.textContent);
+    expect([cells[1], cells[3], cells[6]]).toEqual(['SUB-2Cancelled from 6/1/2099', '09 today', '5/31/2099']);
+    expect(screen.getByText('SUB-4').closest('tr')!.cells[6]!.textContent).toBe('5/31/2099');
+    // Отменена с первого же дня — не начнётся.
+    expect(screen.queryByText('SUB-3')).toBeNull();
+    for (const kind of ['change', 'renew', 'cancel']) {
+      fireEvent.change(screen.getByLabelText('What to do'), { target: { value: kind } });
+      expect((screen.getByLabelText('Choose SUB-2') as HTMLInputElement).disabled).toBe(true);
+    }
+    fireEvent.click(screen.getByLabelText('Choose all'));
+    screen.getByRole('button', { name: 'Create the quote (1)' });
+  });
+
+  it('has no quote to make when all of them are cancelled', async () => {
+    list([], [], 0, [row('2', { status: 'Cancelled', cancelled_on: '2099-06-01' })]);
+    open();
+    await screen.findByText('SUB-2');
+    expect(screen.queryByText('Make a quote for the chosen ones')).toBeNull();
+    expect(screen.queryByText(/No active subscriptions/)).toBeNull();
+  });
+
+  it('tells a failure from a hidden field', async () => {
+    const read = mocks.listRecords.getMockImplementation()!;
+    const fail = (error: ApiError) =>
+      mocks.listRecords.mockImplementation(async (object: string, query: ListQuery) => {
+        if (query.filter!.conditions.some((c) => c.field === 'cancelled_on')) throw error;
+        return read(object, query);
+      });
+    fail(new ApiError(503, 'unavailable', 'the database is busy', null));
+    open();
+    await screen.findByText(/the database is busy/);
+    cleanup();
+    fail(new ApiError(400, 'invalid_filter', 'hidden', null));
+    open();
+    await screen.findByText('SUB-1');
   });
 
   it('asks nothing of a role that cannot see the renewals', async () => {
