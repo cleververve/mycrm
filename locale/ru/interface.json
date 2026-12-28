@@ -2984,6 +2984,6 @@
  "Answer": "Ответить",
  "Answers": "Отвечает",
  "Finish the call before signing out.": "Сначала завершите звонок, а потом выходите.",
- "The call is not saved yet. Press Done in the Phone panel, then sign out.": "Звонок ещё не сохранён. Нажмите «Готово» в панели «Телефон», а потом выходите.",
+ "The call is not saved yet. Finish with it in the Phone panel, then sign out.": "Звонок ещё не сохранён. Закончите с ним в панели «Телефон», а потом выходите.",
  "Could not close a call that was left open: {reason}": "Не удалось закрыть звонок, который остался открытым: {reason}"
 }

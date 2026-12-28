@@ -424,7 +424,7 @@ describe('saving', () => {
     await open();
     await act(async () => dial!('102', { contact_id: 'C1', account_id: 'A1' }));
     await click('Answers');
-    // Контакт назвать нельзя — не назван и клиент: по половине связи сервер контакт искать бы уже не стал.
+    // Контакт назвать нельзя — не назван и клиент: получив одного клиента, сервер контакт искать бы уже не стал.
     expect(puts().map((body) => Object.keys(body).sort())).toEqual([
       ['channel', 'direction', 'started_at', 'status', 'to_number'],
       ['answered_at', 'direction', 'started_at', 'status', 'to_number'],
@@ -432,11 +432,25 @@ describe('saving', () => {
     expect(screen.queryByText(/^Not saved/)).toBeNull();
   });
 
-  it('names the record it was dialled from when the role lets write the whole link', async () => {
+  it('names the record it was dialled from, with its account when the role lets', async () => {
     mocks.describe.mockResolvedValue({ ...CALL, fields: CALL.fields.filter((field) => field.name !== 'from_number') });
     await open();
     await act(async () => dial!('102', { contact_id: 'C1', account_id: 'A1' }));
     expect(puts()[0]).toMatchObject({ contact_id: 'C1', account_id: 'A1', to_number: '102' });
+    await click('Does not answer');
+    await click('Done');
+
+    mocks.describe.mockResolvedValue({ ...CALL, fields: CALL.fields.filter((field) => field.name !== 'account_id') });
+    cleanup();
+    Tabs.open.clear();
+    await open();
+    await act(async () => dial!('103', { contact_id: 'C1', account_id: 'A1' }));
+    expect(Object.keys(puts().at(-1)!).sort()).toEqual(['channel', 'contact_id', 'direction', 'started_at', 'status', 'to_number']);
+    // С карточки клиента: назвать его нельзя — связь ищет сервер.
+    await click('Does not answer');
+    await click('Done');
+    await act(async () => dial!('104', { account_id: 'A1' }));
+    expect(Object.keys(puts().at(-1)!).sort()).toEqual(['channel', 'direction', 'started_at', 'status', 'to_number']);
   });
 
   it('is sent whole when the fields of the role are not known: the server decides', async () => {
@@ -506,6 +520,48 @@ describe('after the page is loaded again', () => {
       ['voice_call', 'C8', { status: 'Failed', ended_at: '2026-12-28T09:10:00.000Z' }],
     ]);
     expect(localStorage.getItem('mycrm-phone-left')).toBeNull();
+  });
+
+  it('reads when the tab left before it asks the server, and forgets only what it has closed', async () => {
+    const old = new Date(Date.UTC(2026, 10, 1)).toISOString();
+    localStorage.setItem('mycrm-phone-left', JSON.stringify({
+      'practice:x': '2026-12-28T09:55:00.000Z', 'practice:of-another-user': '2026-12-27T15:00:00.000Z', 'practice:long-ago': old,
+    }));
+    mocks.listRecords.mockImplementation(async () => {
+      // Вкладка, открытая заодно, уже закрыла запись и убрала время, а третья за это время ушла.
+      localStorage.setItem('mycrm-phone-left', JSON.stringify({
+        'practice:of-another-user': '2026-12-27T15:00:00.000Z', 'practice:long-ago': old, 'practice:just-left': '2026-12-28T10:00:00.400Z',
+      }));
+      return { records: [record('C7', 'In Progress', 'x')], total: 1 };
+    });
+    await open();
+    await wait(500);
+    expect(mocks.updateRecord.mock.calls).toEqual([['voice_call', 'C7', { status: 'Completed', ended_at: '2026-12-28T09:55:00.000Z' }]]);
+    expect(JSON.parse(localStorage.getItem('mycrm-phone-left')!)).toEqual({
+      'practice:of-another-user': '2026-12-27T15:00:00.000Z', 'practice:just-left': '2026-12-28T10:00:00.400Z',
+    });
+  });
+
+  it('leaves the time of its end when a call is over but not saved', async () => {
+    await open();
+    await ring();
+    await click('Answer');
+    const key = mocks.saveRecordByKey.mock.calls[0]![2] as string;
+    await wait(30_000);
+    mocks.saveRecordByKey.mockRejectedValue(new Error('offline'));
+    await click('Hang up');
+    await wait(60_000);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(JSON.parse(localStorage.getItem('mycrm-phone-left')!)).toEqual({ [key]: '2026-12-28T10:00:30.000Z' });
+  });
+
+  it('does not touch a record whose status the role does not let change', async () => {
+    const fields = CALL.fields.map((field) => (field.name === 'status' ? { ...field, read_only_on: 'edit' as const } : field));
+    mocks.describe.mockResolvedValue({ ...CALL, fields });
+    mocks.listRecords.mockResolvedValue({ records: [record('C7', 'In Progress', 'x')], total: 1 });
+    await open();
+    await wait(500);
+    expect(mocks.updateRecord).not.toHaveBeenCalled();
   });
 
   it('closes the rest when one is refused, and sends only what the role lets write', async () => {

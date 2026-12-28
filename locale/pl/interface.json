@@ -2984,6 +2984,6 @@
  "Answer": "Odbierz",
  "Answers": "Odbiera",
  "Finish the call before signing out.": "Zakończ połączenie, zanim się wylogujesz.",
- "The call is not saved yet. Press Done in the Phone panel, then sign out.": "Połączenie nie zostało jeszcze zapisane. Naciśnij „Gotowe” w panelu „Telefon”, a potem się wyloguj.",
+ "The call is not saved yet. Finish with it in the Phone panel, then sign out.": "Połączenie nie zostało jeszcze zapisane. Dokończ je w panelu „Telefon”, a potem się wyloguj.",
  "Could not close a call that was left open: {reason}": "Nie udało się zamknąć połączenia, które pozostało otwarte: {reason}"
 }

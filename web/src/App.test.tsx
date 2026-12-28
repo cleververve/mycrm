@@ -266,7 +266,7 @@ describe('the phone', () => {
     // Причина прежнего отказа ушла — ушёл и он.
     await waitFor(() => expect(screen.queryByText('Finish the call before signing out.')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
-    const unsaved = 'The call is not saved yet. Press Done in the Phone panel, then sign out.';
+    const unsaved = 'The call is not saved yet. Finish with it in the Phone panel, then sign out.';
     expect(await screen.findByText(unsaved)).toBeTruthy();
     expect(mocks.logout).not.toHaveBeenCalled();
 

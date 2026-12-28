@@ -2984,6 +2984,6 @@
  "Answer": "Yanıtla",
  "Answers": "Yanıtlıyor",
  "Finish the call before signing out.": "Çıkış yapmadan önce aramayı bitirin.",
- "The call is not saved yet. Press Done in the Phone panel, then sign out.": "Arama henüz kaydedilmedi. \"Telefon\" panelinde \"Bitti\"ye basın, sonra çıkış yapın.",
+ "The call is not saved yet. Finish with it in the Phone panel, then sign out.": "Arama henüz kaydedilmedi. \"Telefon\" panelinde işini bitirin, sonra çıkış yapın.",
  "Could not close a call that was left open: {reason}": "Açık kalan bir arama kapatılamadı: {reason}"
 }

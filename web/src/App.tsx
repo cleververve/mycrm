@@ -120,7 +120,7 @@ function SignOutButton({ onSignOut, onRefused }: { onSignOut: () => void; onRefu
   const why = calls.some(({ call }) => isLive(call))
     ? t('Finish the call before signing out.')
     : calls.some(({ unsaved }) => unsaved)
-      ? t('The call is not saved yet. Press Done in the Phone panel, then sign out.')
+      ? t('The call is not saved yet. Finish with it in the Phone panel, then sign out.')
       : null;
   // Причина ушла или стала другой — прежнего отказа на экране нет.
   const refused = useRef<string | null>(null);

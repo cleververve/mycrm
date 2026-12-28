@@ -103,6 +103,13 @@ function keepLeft(left: Record<string, string>): void {
     // См. `leftAt`.
   }
 }
+/** Столько помнят время ухода: запись давно закрыл кто-то другой, или её не закрыть вовсе. */
+const LEFT_KEPT = 30 * 24 * 3600 * 1000;
+/** Убирает времена закрытых записей — и только их: рядом могут лежать времена другого сотрудника этого компьютера. */
+function forgetLeft(closed: readonly string[], now: number): void {
+  const fresh = Object.entries(leftAt()).filter(([key, time]) => !closed.includes(key) && now - Date.parse(time) < LEFT_KEPT);
+  keepLeft(Object.fromEntries(fresh));
+}
 
 /** Адаптеры, встроенные в страницу; незнакомый этой сборке — `undefined`. */
 const ADAPTERS: Partial<Record<string, () => Adapter & { partner?: Partner }>> = { practice: () => practicePhone() };
@@ -157,16 +164,21 @@ export class PhoneSession {
     this.#adapter.send({ type: 'init', version: VERSION, user: { name: this.#user.name }, language: this.#user.language });
   }
 
-  /** Вкладка закрывается, и звонки обрываются вместе с ней: когда — пригодится тому, кто будет закрывать их записи. */
+  /**
+   * Вкладка закрывается, и звонки обрываются вместе с ней: когда — пригодится тому, кто будет закрывать их записи. Кончившийся, но
+   * не сохранённый звонок оставляет своё время конца: его запись так и стоит открытой.
+   */
   #leave = (): void => {
-    const live = [...this.#lines.values()].filter((line) => isLive(line.call));
-    if (live.length === 0) return;
+    const open = [...this.#lines.values()].filter((line) => isLive(line.call) || line.waiting > 0 || line.callError !== null);
+    if (open.length === 0) return;
     const now = new Date().toISOString();
-    keepLeft({ ...leftAt(), ...Object.fromEntries(live.map((line) => [recordKey(this.channel.key, line.key), now])) });
+    keepLeft({ ...leftAt(), ...Object.fromEntries(open.map((line) => [recordKey(this.channel.key, line.key), line.call.endedAt ?? now])) });
   };
 
   /** Начатые сохранения доходят до конца: рвётся только голос. */
   close(): void {
+    // Вошёл другой сотрудник: `pagehide` этому телефону уже не достанется.
+    this.#leave();
     this.#closed = true;
     clearTimeout(this.#orphans);
     for (const line of this.#lines.values()) clearTimeout(line.timer);
@@ -327,11 +339,11 @@ export class PhoneSession {
     const describe = await this.#described();
     const saving = line.recordId === null ? 'create' : 'edit';
     const open = <T,>(fields: Record<string, T>) => (describe ? permitted(fields, describe, saving) : fields);
-    // Связь — только пока записи нет: потом её мог поправить человек. И только целиком: получив половину, сервер сам собеседника
-    // искать уже не станет.
-    const link = saving === 'create' && line.link ? line.link : {};
-    const whole = Object.keys(open(link)).length === Object.keys(link).length;
-    const body = { ...(whole && link), ...open(callBody(call, this.channel.label)) };
+    // Связь — только пока записи нет: потом её мог поправить человек. Запись, с карточки которой набрали, назвать нельзя — не уходит
+    // и её клиент: получив одного клиента, сервер контакт искать бы уже не стал.
+    const link = open(saving === 'create' && line.link ? line.link : {});
+    const main = line.link && ('contact_id' in line.link ? 'contact_id' : Object.keys(line.link)[0]);
+    const body = { ...(main !== undefined && main in link && link), ...open(callBody(call, this.channel.label)) };
     try {
       const record = await api.saveRecordByKey(CALL_OBJECT, CALL_KEY, recordKey(this.channel.key, line.key), body);
       line.recordId = record.id;
@@ -385,10 +397,11 @@ export class PhoneSession {
 
   /** Звонки, оборванные перезагрузкой: сами они уже не кончатся. */
   async #closeOrphans(): Promise<void> {
+    // Раньше списка: вкладка, открытая заодно с этой, успела бы закрыть запись и убрать время, пока эта ждёт ответа сервера.
+    const left = leftAt();
     const { records } = await api.listRecords(CALL_OBJECT, { filter: openCallsFilter(this.channel.key), limit: MAX_OPEN_CALLS });
     const describe = records.length > 0 ? await this.#described() : null;
-    const left = leftAt();
-    const kept: Record<string, string> = {};
+    const closed: string[] = [];
     const failures: string[] = [];
     for (const record of records) {
       if (this.#closed) return;
@@ -396,16 +409,18 @@ export class PhoneSession {
       // Каждый раз заново: пока закрывали прежние, мог начаться новый.
       const alive = new Set([...this.#elsewhere, ...this.#heard.calls.map((call) => recordKey(this.channel.key, call.key))]);
       const whole = orphanBody(record, alive, left[key]);
-      if (!whole) continue;
+      const body = whole && describe ? permitted(whole, describe, 'edit') : whole;
+      // Статус роль править не даёт: один конец запись не закрыл бы, а сдвигался бы с каждым открытием CRM.
+      if (!body || !('status' in body)) continue;
       try {
-        this.#remember(await api.updateRecord(CALL_OBJECT, record.id, describe ? permitted(whole, describe, 'edit') : whole));
+        this.#remember(await api.updateRecord(CALL_OBJECT, record.id, body));
+        closed.push(key);
       } catch (error) {
         // Один отказ не оставляет открытыми остальных; этот звонок попробуют закрыть при следующем открытии.
         failures.push(textOf(error));
-        if (left[key] !== undefined) kept[key] = left[key];
       }
     }
-    keepLeft(kept);
+    forgetLeft(closed, Date.now());
     if (failures.length > 0) this.#show({ error: t('Could not close a call that was left open: {reason}', { reason: failures[0]! }) });
   }
 
