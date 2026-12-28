@@ -30,7 +30,8 @@ use crate::search::escape_like;
 use crate::sets::Known;
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, action_plans, approvals, begin_as, board, bundles, configurator, currencies, quotes, views};
+use crate::after_write::{self, Written};
+use crate::{AppState, approvals, begin_as, board, currencies, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -445,26 +446,16 @@ pub async fn undelete_record(
         access.without_hidden_fields(&obj.name, error)
     })?;
     let mut record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-    if obj.name == quotes::LINE_OBJECT
-        && let Some(quote) = record["quote_id"].as_str()
-    {
-        // Бандл, пока компонент лежал в корзине, мог измениться.
-        let mut refused = bundles::settle(conn, &[quote.to_string()], &[]).await?.refused;
-        if refused.is_empty() {
-            refused = configurator::settle(conn, run, &[quote.to_string()], false, &[id]).await?;
-        }
-        // Вернувшаяся строка снова в счёт порогов — и у неё, и у остальных.
-        refused.extend(quotes::settle(conn, run, &[quote.to_string()], &[], false).await?);
-        if let Some(error) = refused.into_values().next() {
-            return Err(access.without_hidden_fields(&obj.name, error));
-        }
+    let written = [Written { id, index: 0, body: &record, old: None, pricing: None }];
+    let refused = after_write::recalculate(conn, run, obj, Event::Undelete, None, &written).await?;
+    if let Some(error) = refused.into_values().next() {
+        return Err(access.without_hidden_fields(&obj.name, error));
+    }
+    if obj.name == quotes::LINE_OBJECT {
+        // Триггер получает строку уже с новой ценой.
         record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
     }
-    approvals::withdraw(conn, run, family.iter().flatten(), None).await?;
-    if obj.name == action_plans::TASK {
-        action_plans::tasks_changed(conn, run, &[id]).await?;
-    }
-    action_plans::record_restored(conn, id).await?;
+    after_write::approvals(conn, run, obj, &family.iter().collect::<Vec<_>>(), None).await?;
     let saved = [rules::Saved { id, old: None, approving: false }];
     let errors = rules::failures(conn, run, obj, &saved, Moment::Restore).await?.concat();
     if !errors.is_empty() {

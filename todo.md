@@ -978,6 +978,8 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Пачка и импорт проверяют строки наборами (`sets.rs`, `docs/bulk-save.md`): записи с правами, ссылки, ключи и названия — одним
   запросом на все. На 200 строк: правка с тремя ссылками — 26 запросов вместо 1021, импорт по ключу с двумя названиями — 43 вместо 2230.
   Прежний и новый путь сверены на случайных пачках: ответы и база одинаковы.
+- [x] Что сервер делает после записи (планы, бандлы, правила состава, цены, принятие, согласование), — одна последовательность в
+  `after_write.rs` на сохранение, удаление и возврат из корзины. О каждом событии действие отвечает явно; забытое не компилируется.
 - [ ] По запросу на запись остались: приведение к типам того, что поставил триггер, ссылки, которые поставил флоу до сохранения,
   количество и атрибуты строк квоты, проверка роли при её удалении.
 
@@ -1668,7 +1670,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Return the raw record and rights flag from the lock query, then check references grouped by target object with `= ANY($1)`.
 - Effort: M
 
-### [R20261224-65] Give save and undelete one shared hook sequence
+### [R20261224-65] Give save and undelete one shared hook sequence [RESOLVED as of 2026-12-28]
+- Status: done, MC-91: `server/src/after_write.rs`
 - Severity: P4
 - Area: architecture
 - Location: server/src/batch.rs:931-1042, 810-838; server/src/records.rs:365-420

@@ -49,7 +49,8 @@ use crate::sets::Known;
 use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
 use crate::quotes::LinePrice;
-use crate::{AppState, action_plans, attributes, begin_as, bundles, configurator, formula, quotes};
+use crate::after_write::{self, Written};
+use crate::{AppState, attributes, begin_as, bundles, configurator, formula, quotes};
 
 /// Записей в одной пачке.
 pub const MAX_RECORDS: usize = 200;
@@ -924,10 +925,10 @@ impl Attempt<'_, '_> {
                 return Ok(Vec::new());
             }
             let mut savepoint = conn.begin().await?;
-            let written = write_rows(&mut savepoint, obj, event, conversion, defaults, &rows).await?;
+            let results = write_rows(&mut savepoint, obj, event, conversion, defaults, &rows).await?;
             let mut saved = Vec::with_capacity(rows.len());
             let mut refused = Vec::new();
-            for (item, result) in rows.into_iter().zip(written) {
+            for (item, result) in rows.into_iter().zip(results) {
                 match result {
                     Ok(id) => saved.push((item, id)),
                     Err(error) => refused.push((item.index, error)),
@@ -949,19 +950,12 @@ impl Attempt<'_, '_> {
             let settled = if saved.is_empty() || stop {
                 Ok(HashMap::new())
             } else {
-                match self.settle(&mut savepoint, run, obj, event, &saved).await {
+                match after_write::recalculate(&mut savepoint, run, obj, event, Some(self.options), &written(&saved)).await {
                     Ok(unsettled) => {
-                        let own = self.options.approval.and(saved.first()).map(|(_, id)| id.as_str());
-                        let families = saved.iter().flat_map(|(item, _)| &item.family);
-                        let withdrawn = approvals::withdraw(&mut savepoint, run, families, own).await;
+                        let own = self.options.approval.and_then(|step| Some((saved.first()?.1.as_str(), step)));
+                        let families: Vec<&Family> = saved.iter().map(|(item, _)| &item.family).collect();
                         // До after-триггеров: их правки — уже чужие.
-                        let carried = match (withdrawn, self.options.approval, own) {
-                            (Ok(()), Some(step), Some(id)) => {
-                                approvals::carry(&mut savepoint, run, obj, id, step.request, step.before).await
-                            }
-                            (withdrawn, ..) => withdrawn,
-                        };
-                        carried.map(|()| unsettled)
+                        after_write::approvals(&mut savepoint, run, obj, &families, own).await.map(|()| unsettled)
                     }
                     Err(error) => Err(error),
                 }
@@ -980,14 +974,8 @@ impl Attempt<'_, '_> {
                 rules::failures(&mut savepoint, run, obj, &list, Moment::Save).await
             };
             let verdicts = settled.and_then(|unsettled| {
-                let verdict = |((item, id), errors): (&(Item, String), Vec<_>)| match quote_of(obj, item, id) {
-                    // Бандл, который не собрать.
-                    _ if unsettled.contains_key(id) => unsettled.get(id).cloned(),
-                    _ if !errors.is_empty() => Some(ApiError::several("validation_failed", errors)),
-                    Some(quote) => unsettled.get(&quote).cloned(),
-                    None => None,
-                };
-                Ok(saved.iter().zip(fired?).map(verdict).collect::<Vec<Option<ApiError>>>())
+                let verdict = |(written, errors): (&Written, Vec<_>)| after_write::refusal(obj, written, &unsettled, errors);
+                Ok(written(&saved).iter().zip(fired?).map(verdict).collect::<Vec<Option<ApiError>>>())
             });
             let verdicts = match verdicts {
                 Ok(verdicts) => verdicts,
@@ -1067,121 +1055,6 @@ impl Attempt<'_, '_> {
         }
         self.check(run)?;
         Ok(kept)
-    }
-
-    /// Пересчитывает квоты, цены которых задела запись: её строк или шапки. Ответ — отказы по Id квоты.
-    async fn settle(
-        &self,
-        conn: &mut PgConnection,
-        run: &mut Run,
-        obj: &ObjectMeta,
-        event: Event,
-        saved: &[(Item, String)],
-    ) -> Result<HashMap<String, ApiError>, ApiError> {
-        if obj.name == action_plans::TASK && event != Event::Insert {
-            let ids: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
-            action_plans::tasks_changed(conn, run, &ids).await?;
-        }
-        let header = obj.name == quotes::QUOTE_OBJECT;
-        let line = obj.name == quotes::LINE_OBJECT;
-        // У новой группы строк ещё нет, у удалённой — уже.
-        let group = obj.name == quotes::GROUP_OBJECT && event == Event::Update;
-        let mut bundled = bundles::Settled::default();
-        if line {
-            if event != Event::Delete {
-                let fresh: Vec<(usize, &str, Option<&str>)> = saved
-                    .iter()
-                    .filter(|(item, _)| item.current.is_none() || item.body.get("pricebook_entry_id").is_some())
-                    .map(|(item, id)| (item.index, id.as_str(), item.current.as_ref().and_then(|old| old["product_id"].as_str())))
-                    .collect();
-                let refused = bundles::expand(conn, run, obj, self.options, &fresh).await?;
-                if !refused.is_empty() {
-                    return Ok(refused);
-                }
-            }
-            let mut quotes: Vec<String> = saved.iter().filter_map(|(item, id)| quote_of(obj, item, id)).collect();
-            quotes.sort();
-            quotes.dedup();
-            let lines: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
-            bundled = bundles::settle(conn, &quotes, &lines).await?;
-            quotes.retain(|quote| !bundled.failed.contains(quote));
-            // Удалённую строку правила не убирали: отказывать ей не в чем.
-            let kept: &[&str] = if event == Event::Delete { &[] } else { &lines };
-            let refused = self.rule(conn, run, &quotes, false, kept).await?;
-            if !refused.is_empty() {
-                return Ok(refused.into_iter().chain(bundled.refused).collect());
-            }
-        }
-        if header && event == Event::Update {
-            let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
-            let quotes = configurator::ruled_headers(conn, run, &olds).await?;
-            let refused = self.rule(conn, run, &quotes, true, &[]).await?;
-            if !refused.is_empty() {
-                return Ok(refused);
-            }
-        }
-        let mut moved = Vec::new();
-        let mut regrouped: Vec<String> = Vec::new();
-        if group {
-            let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
-            regrouped = quotes::repriced_groups(conn, run, &olds).await?;
-            // Даты строк периода — от группы.
-            bundled = bundles::settle(conn, &regrouped, &[]).await?;
-            regrouped.retain(|quote| !bundled.failed.contains(quote));
-            let mut ruled = configurator::ruled_groups(conn, run, &olds).await?;
-            ruled.retain(|quote| !bundled.failed.contains(quote));
-            let refused = self.rule(conn, run, &ruled, true, &[]).await?;
-            if !refused.is_empty() {
-                return Ok(refused.into_iter().chain(bundled.refused).collect());
-            }
-        }
-        let mut touched: Vec<String> = match event {
-            _ if group => regrouped,
-            Event::Update if header => {
-                let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
-                let changed = quotes::repriced_headers(conn, run, &olds).await?;
-                moved.extend(changed.iter().filter(|(_, moved)| *moved).map(|(id, _)| id.clone()));
-                changed.into_iter().map(|(id, _)| id).collect()
-            }
-            Event::Delete if line => {
-                saved.iter().filter_map(|(item, id)| quote_of(obj, item, id)).collect()
-            }
-            _ => saved.iter().filter_map(|(item, _)| item.pricing.as_ref()?.touched.clone()).collect(),
-        };
-        touched.extend(bundled.changed);
-        touched.sort();
-        touched.dedup();
-        touched.retain(|quote| !bundled.failed.contains(quote));
-        let mut refused = quotes::settle(conn, run, &touched, &moved, header || group).await?;
-        refused.extend(bundled.refused);
-        if header && event != Event::Delete {
-            let accepted: Vec<(&str, Option<&Value>)> = saved
-                .iter()
-                .filter(|(_, id)| !refused.contains_key(id))
-                .map(|(item, id)| (id.as_str(), item.current.as_ref()))
-                .collect();
-            refused.extend(quotes::accept(conn, run, &accepted).await?);
-        }
-        Ok(refused)
-    }
-
-    /// Приводит квоты к правилам состава — или запоминает их до конца правок, если те ещё идут.
-    async fn rule(
-        &self,
-        conn: &mut PgConnection,
-        run: &mut Run,
-        quotes: &[String],
-        header: bool,
-        lines: &[&str],
-    ) -> Result<HashMap<String, ApiError>, ApiError> {
-        if quotes.is_empty() {
-            return Ok(HashMap::new());
-        }
-        if run.held_rules > 0 {
-            run.unruled.extend(quotes.iter().cloned());
-            return Ok(HashMap::new());
-        }
-        configurator::settle(conn, run, quotes, header, lines).await
     }
 
     /// Ставит компонентам бандлов то, что считает сервер: цену по умолчанию, количество, даты.
@@ -1396,16 +1269,13 @@ impl Attempt<'_, '_> {
     }
 }
 
-/// Квота, к которой относится запись: сама шапка или квота строки.
-fn quote_of(obj: &ObjectMeta, item: &Item, id: &str) -> Option<String> {
-    match obj.name.as_str() {
-        quotes::QUOTE_OBJECT => Some(id.to_string()),
-        quotes::LINE_OBJECT | quotes::GROUP_OBJECT => {
-            let quote = item.current.as_ref().or(Some(&item.body))?.get("quote_id")?;
-            quote.as_str().map(str::to_string)
-        }
-        _ => None,
+/// Записанные записи — такими, какими их ждут действия после записи.
+fn written(saved: &[(Item, String)]) -> Vec<Written<'_>> {
+    let mut written = Vec::with_capacity(saved.len());
+    for (item, id) in saved {
+        written.push(Written { id, index: item.index, body: &item.body, old: item.current.as_ref(), pricing: item.pricing.as_ref() });
     }
+    written
 }
 
 /// Владельца записи меняет только тот, кто меняет её и без ручного доступа: иначе

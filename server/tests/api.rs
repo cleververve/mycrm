@@ -15065,7 +15065,7 @@ async fn a_batch_takes_the_same_number_of_queries_for_any_number_of_records(db: 
         count.push(("create", created.0));
         let edits: [(&str, &dyn Fn(usize) -> Value); 4] = [
             ("edit", &|n| json!({ "qty": n })),
-            ("links and an owner", &|n| json!({ "account_id": acc[n + 7], "buddy_id": ids[(n + 1) % size], "owner_id": u.ids["dana"] })),
+            ("links", &|n| json!({ "account_id": acc[n + 7], "buddy_id": ids[(n + 1) % size] })),
             ("links of a trigger", &|n| json!({ "qty": 99, "account_id": acc[n] })),
             ("refused links", &|_| json!({ "account_id": "001000000000000AAA" })),
         ];
@@ -15090,12 +15090,20 @@ async fn a_batch_takes_the_same_number_of_queries_for_any_number_of_records(db: 
             }),
             ("import by Id", json!({ "mode": "upsert" }), &|n| json!({ "id": ids[n], "qty": "6", "account_id": acc[n + 9] })),
         ];
+        let mut imported = Vec::new();
         for (what, mut body, one) in imports {
             body["rows"] = list(one);
             let (queries, results) = queries_of(&u, "records/part/import", body).await;
             assert!(results.iter().all(|r| r["id"].is_string()), "{what}: {results:?}");
             count.push((what, queries));
+            if imported.is_empty() {
+                imported = results;
+            }
         }
+        let records = list(&|n| json!({ "id": imported[n]["id"], "owner_id": u.ids["root"] }));
+        let (queries, results) = queries_of(&u, "records/part/batch", json!({ "records": records })).await;
+        assert!(results.iter().all(|r| r["action"] == "updated"), "{results:?}");
+        count.push(("new owner", queries));
         let (queries, results) = queries_of(&u, "records/part/batch-delete", json!({ "ids": ids })).await;
         assert!(results.iter().all(|r| r["action"] == "deleted"), "{results:?}");
         count.push(("delete", queries));
@@ -20990,6 +20998,25 @@ async fn a_rule_adds_what_a_line_needs(db: PgPool) {
 }
 
 /// Правило ставит компонент в тот бандл, где стоит строка, а двум правилам хватает одной строки.
+/// Правила состава смотрят и на возвращённую строку (MC-91): то, что она требует, возвращается с ней.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_restored_line_gets_what_its_rule_needs(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let need = json!({ "kind": "require", "product_id": s.products["Dock"], "per": "unit", "must": true });
+    add_config_rule(&u, "Dock for a screen", "line", need, of_product(&s.products["M24"])).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.entries["M24"], "quantity": 2 });
+    let screen = format!("records/quote_line/{}", u.create("root", "quote_line", line).await);
+    let both = ["M24 2.0 x 200.0 = 400.0", "Dock 2.0 x 80.0 = 160.0"];
+    assert_eq!(tree(&u, &read_lines(&u, &quote).await).await, both);
+    u.ok("root", "DELETE", &screen, None).await;
+    assert_eq!(read_lines(&u, &quote).await["lines"], json!([]));
+    u.ok("root", "POST", &format!("{screen}/undelete"), None).await;
+    assert_eq!(tree(&u, &read_lines(&u, &quote).await).await, both);
+    assert_eq!(u.ok("root", "GET", &format!("records/quote/{quote}"), None).await["total"], 560.0);
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_rule_adds_a_component_to_its_bundle(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
